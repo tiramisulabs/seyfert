@@ -78,6 +78,7 @@ import {
 	type MessageStructure,
 	type MetadataMiddleware,
 	type MiddlewareContext,
+	type MiddlewareStage,
 	Middlewares,
 	ModalCommand,
 	type ModalContext,
@@ -1046,7 +1047,7 @@ const economy = createPlugin({
 			onMiddlewaresError(context, error, metadata) {
 				expectType<PluginCommandObserverContext>(context);
 				expectType<string>(error);
-				expectType<{ middleware: string; scope: 'global' | 'command' }>(metadata);
+				expectType<{ middleware: string; scope: 'global' | 'command'; stage: MiddlewareStage }>(metadata);
 			},
 			onRunError(context, error) {
 				expectType<PluginCommandObserverContext>(context);
@@ -1230,17 +1231,30 @@ const auth: SeyfertPlugin<{}, {}, readonly [], { auth: AuthMiddleware; audit: Au
 	name: 'auth',
 	register(api) {
 		api.middlewares.add('auth', (({ next }) => next({ userId: '1' })) as AuthMiddleware);
-		api.middlewares.add('audit', (({ next }) => next()) as AuditMiddleware);
+		api.middlewares.add('audit', (({ next }) => next()) as AuditMiddleware, { stage: 'beforeOptions' });
 		// @ts-expect-error known middleware names must use their declared payload
 		api.middlewares.add('auth', (({ next }) => next()) as AuditMiddleware);
+		// @ts-expect-error stage only accepts the dispatch stages
+		api.middlewares.add('audit', (({ next }) => next()) as AuditMiddleware, { stage: 'beforeRun' });
 	},
 });
+
+const stagedMiddleware = createMiddleware<{ guildId: string }, CommandContext>(
+	({ context, next }) => next({ guildId: context.guildId ?? '' }),
+	{ stage: 'beforePermissions' },
+);
+expectType<MiddlewareContext<{ guildId: string }, CommandContext>>(stagedMiddleware);
+expectType<true>(true as Equal<MetadataMiddleware<typeof stagedMiddleware>, { guildId: string }>);
+expectType<true>(true as Equal<MiddlewareStage, 'beforePermissions' | 'beforeOptions' | 'afterOptions'>);
+// @ts-expect-error stage only accepts the dispatch stages
+createMiddleware<void>(({ next }) => next(), { stage: 'beforeRun' });
 
 createPlugin({
 	name: 'middleware-wrapper',
 	register(api) {
 		const dispose: PluginDisposer = api.middlewares.wrap((invocation, run) => {
 			expectType<PluginMiddlewareInvocation>(invocation);
+			expectType<MiddlewareStage>(invocation.stage);
 			expectType<PluginMiddlewareRun>(run);
 			return run({
 				...invocation,

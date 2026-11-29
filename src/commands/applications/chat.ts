@@ -34,10 +34,12 @@ import {
 import type { Groups, ResolvedRegisteredMiddlewares } from '../decorators';
 import type { CommandOptionWithType } from '../handle';
 import type { CommandContext } from './chatcontext';
+import { getMiddlewareStage, middlewareStages } from './middlewares';
 import type {
 	ExtraProps,
 	IgnoreCommand,
 	InferWithPrefix,
+	MiddlewareStage,
 	OnOptionsReturnObject,
 	SeyfertChannelMap,
 	StopFunction,
@@ -204,16 +206,25 @@ export class BaseCommand {
 		return [errored, data];
 	}
 
-	/** @internal */
+	/**
+	 * Runs the registered middlewares of one stage, or every stage in order when `stage` is omitted.
+	 * Unregistered middlewares are reported with the `afterOptions` stage.
+	 * @internal
+	 */
 	static __runMiddlewares(
 		context: CommandContext<{}, never> | ComponentContext | MenuCommandContext<any> | ModalContext | EntryPointContext,
 		middlewares: readonly (keyof ResolvedRegisteredMiddlewares)[],
 		global: boolean,
+		stage?: MiddlewareStage,
 	): Promise<{ error?: string; metadata?: PluginMiddlewareDenialMetadata; pass?: boolean }> {
 		if (!middlewares.length) {
 			return Promise.resolve({});
 		}
-		const missingMiddlewares = middlewares.filter(middleware => !context.client.middlewares?.[middleware]);
+		const registered = context.client.middlewares;
+		const missingMiddlewares =
+			stage === undefined || stage === 'afterOptions'
+				? middlewares.filter(middleware => !registered?.[middleware])
+				: [];
 		if (missingMiddlewares.length) {
 			const owner = BaseCommand.__getMiddlewareOwnerName(context);
 			const message = `${owner} has ${
@@ -223,7 +234,11 @@ export class BaseCommand {
 				.join(', ')} assigned, but ${missingMiddlewares.length === 1 ? 'it is' : 'they are'} not registered.`;
 			context.client.logger.warn(message);
 		}
-		const activeMiddlewares = middlewares.filter(middleware => context.client.middlewares?.[middleware]);
+		const stageOf = (middleware: keyof ResolvedRegisteredMiddlewares) => getMiddlewareStage(context.client, middleware);
+		const stages: readonly MiddlewareStage[] = stage === undefined ? middlewareStages : [stage];
+		const activeMiddlewares = stages.flatMap(current =>
+			middlewares.filter(middleware => registered?.[middleware] && stageOf(middleware) === current),
+		);
 		if (!activeMiddlewares.length) return Promise.resolve({});
 		let index = 0;
 
@@ -249,7 +264,11 @@ export class BaseCommand {
 				running = false;
 				return res({
 					error: err,
-					metadata: { middleware: String(middleware), scope: global ? 'global' : 'command' },
+					metadata: {
+						middleware: String(middleware),
+						scope: global ? 'global' : 'command',
+						stage: stageOf(middleware),
+					},
 				});
 			};
 			const stop: StopFunction = err => {
@@ -270,7 +289,14 @@ export class BaseCommand {
 						const handler = middlewares[middleware];
 						await runPluginMiddlewareWrappers(
 							client,
-							{ name: String(middleware), scope: global ? 'global' : 'command', context, next, stop },
+							{
+								name: String(middleware),
+								scope: global ? 'global' : 'command',
+								stage: stageOf(middleware),
+								context,
+								next,
+								stop,
+							},
 							({ context, next, stop }) => handler.call(middlewares, { context, next, stop }),
 						);
 					} else {

@@ -1,4 +1,5 @@
 import type { MiddlewareContext } from '../../commands';
+import { registerMiddlewareStages } from '../../commands/applications/middlewares';
 import { isPromiseLike } from '../../common/it/utils';
 import type { Awaitable } from '../../common/types/util';
 import { GatewayIntentBits } from '../../types';
@@ -895,6 +896,10 @@ export function installPluginMiddlewares(client: BaseClient, registry: PluginRun
 	);
 	client.middlewares = Object.fromEntries(
 		[...middlewares].map(([name, contribution]) => [name, contribution.middleware]),
+	);
+	registerMiddlewareStages(
+		client,
+		Object.fromEntries([...registry.installedMiddlewares].map(([name, { middleware }]) => [name, middleware])),
 	);
 }
 

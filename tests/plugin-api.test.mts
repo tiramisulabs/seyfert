@@ -931,11 +931,11 @@ describe('plugin api v3', () => {
 
 		await expect(BaseCommand.__runMiddlewares(context, ['stopGlobal' as never], true)).resolves.toEqual({
 			error: 'global denied',
-			metadata: { middleware: 'stopGlobal', scope: 'global' },
+			metadata: { middleware: 'stopGlobal', scope: 'global', stage: 'afterOptions' },
 		});
 		await expect(BaseCommand.__runMiddlewares(context, ['stopCommand' as never], false)).resolves.toEqual({
 			error: 'command denied',
-			metadata: { middleware: 'stopCommand', scope: 'command' },
+			metadata: { middleware: 'stopCommand', scope: 'command', stage: 'afterOptions' },
 		});
 	});
 
@@ -1141,7 +1141,7 @@ describe('plugin api v3', () => {
 			const context = { client, metadata: {}, globalMetadata: {} } as never;
 			await expect(BaseCommand.__runMiddlewares(context, ['auth', 'audit'] as never, false)).resolves.toEqual({
 				error: 'denied',
-				metadata: { middleware: 'audit', scope: 'command' },
+				metadata: { middleware: 'audit', scope: 'command', stage: 'afterOptions' },
 			});
 			expect(calls).toEqual(['command:auth', 'inner:auth', 'command:audit', 'inner:audit', 'audit']);
 			expect(client.middlewares).toMatchObject({ auth, audit });
@@ -1157,6 +1157,34 @@ describe('plugin api v3', () => {
 			),
 		).resolves.toMatchObject({ error: 'denied' });
 		expect(calls).toEqual(['audit']);
+	});
+
+	test('plugin middleware stages override the declared stage without restaging the shared handler', async () => {
+		const calls: string[] = [];
+		const shared = createMiddleware<void>(({ next }) => next(), { stage: 'beforePermissions' });
+		const plugin = createPlugin({
+			name: 'staged',
+			register(api) {
+				api.middlewares.add('declared', shared);
+				api.middlewares.add('restaged', shared, { stage: 'beforeOptions' });
+				api.middlewares.wrap((invocation, run) => {
+					calls.push(`${invocation.stage}:${invocation.name}`);
+					return run(invocation);
+				});
+			},
+		});
+		const client = createBaseClient([plugin]);
+		await client.start();
+		try {
+			const context = { client, metadata: {}, globalMetadata: {} } as never;
+			await expect(BaseCommand.__runMiddlewares(context, ['restaged', 'declared'] as never, false)).resolves.toEqual(
+				{},
+			);
+			expect(calls).toEqual(['beforePermissions:declared', 'beforeOptions:restaged']);
+			expect(client.middlewares?.declared).toBe(shared);
+		} finally {
+			await client.close();
+		}
 	});
 
 	test('runs command observers with middleware denial metadata and isolates observer failures', async () => {
@@ -1188,9 +1216,12 @@ describe('plugin api v3', () => {
 		await runPluginCommandObservers(client, 'onMiddlewaresError', {} as never, 'denied', {
 			middleware: 'auth',
 			scope: 'global',
+			stage: 'beforePermissions',
 		});
 
-		expect(calls).toEqual([{ error: 'denied', metadata: { middleware: 'auth', scope: 'global' } }]);
+		expect(calls).toEqual([
+			{ error: 'denied', metadata: { middleware: 'auth', scope: 'global', stage: 'beforePermissions' } },
+		]);
 		expect(logger.error).toHaveBeenCalledOnce();
 	});
 

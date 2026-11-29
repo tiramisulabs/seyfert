@@ -59,6 +59,27 @@ export type MiddlewareContext<T = any, C = any> = (context: {
 	stop: StopFunction;
 }) => any;
 export type AnyMiddlewareContext = (context: { context: any; next: any; stop: StopFunction }) => any;
+
+/**
+ * When a middleware runs during command dispatch.
+ *
+ * - `beforePermissions`: before the `botPermissions` and `defaultMemberPermissions` checks.
+ * - `beforeOptions`: after the permission checks, before `onBeforeOptions` and option parsing.
+ * - `afterOptions`: after the options are parsed, right before `run`. This is the default.
+ *
+ * Global middlewares of a stage run before the command middlewares of that stage, and each stage
+ * finishes before the next one starts. Components, modals, context menus, and entry points still
+ * run their middlewares in stage order even though they skip the phases they do not have.
+ *
+ * Prefix commands parse their arguments during the options phase, so their `context.resolver`
+ * holds no option values in the earlier stages or in `onBeforeOptions`.
+ */
+export type MiddlewareStage = 'beforePermissions' | 'beforeOptions' | 'afterOptions';
+
+export interface CreateMiddlewareOptions {
+	/** When the middleware runs. Defaults to `afterOptions`. */
+	stage?: MiddlewareStage;
+}
 export type MetadataMiddleware<T extends AnyMiddlewareContext> = T extends (context: infer Payload) => any
 	? Payload extends { next: (...args: infer Args) => unknown }
 		? IsStrictlyUndefined<Args[0]> extends true

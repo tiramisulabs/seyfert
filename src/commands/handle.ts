@@ -44,6 +44,7 @@ import {
 	IgnoreCommand,
 	MenuCommandContext,
 	type MessageCommandOptionErrors,
+	type MiddlewareStage,
 	type ResolvedRegisteredMiddlewares,
 	type SeyfertChannelOption,
 	type SeyfertIntegerOption,
@@ -52,10 +53,14 @@ import {
 	SubCommand,
 	type UsingClient,
 } from '.';
+import { hasMiddlewareInStage } from './applications/middlewares';
 
 export type CommandOptionWithType = CommandOption & {
 	type: ApplicationCommandOptionType;
 };
+
+// Lets overrides of runGlobalMiddlewares/runMiddlewares that drop `stage` still run the stage in progress.
+const activeMiddlewareStages = new WeakMap<object, MiddlewareStage>();
 
 export interface CommandFromContent {
 	command?: Command | SubCommand;
@@ -118,17 +123,16 @@ export class HandleCommand {
 	) {
 		return runContextScopes(this.client.options.contextScopes, context, async () => {
 			try {
+				if (!(await this.runMiddlewareStage(command, context, 'beforePermissions'))) return;
 				if (context.guildId && command.botPermissions) {
 					const permissions = await this.checkBotPermissions(command, context, interaction.appPermissions);
 					if (permissions) return await command.onBotPermissionsFail?.(context, permissions);
 				}
+				if (!(await this.runMiddlewareStage(command, context, 'beforeOptions'))) return;
 
 				await command.onBeforeMiddlewares?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
-				const resultGlobal = await this.runGlobalMiddlewares(command, context);
-				if (typeof resultGlobal === 'boolean') return;
-				const resultMiddle = await this.runMiddlewares(command, context);
-				if (typeof resultMiddle === 'boolean') return;
+				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 
 				try {
 					await command.run!(context);
@@ -170,17 +174,16 @@ export class HandleCommand {
 	async entryPoint(command: EntryPointCommand, interaction: EntryPointInteraction, context: EntryPointContext) {
 		return runContextScopes(this.client.options.contextScopes, context, async () => {
 			try {
+				if (!(await this.runMiddlewareStage(command, context, 'beforePermissions'))) return;
 				if (context.guildId && command.botPermissions) {
 					const permissions = await this.checkBotPermissions(command, context, interaction.appPermissions);
 					if (permissions) return await command.onBotPermissionsFail(context, permissions);
 				}
+				if (!(await this.runMiddlewareStage(command, context, 'beforeOptions'))) return;
 
 				await command.onBeforeMiddlewares?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
-				const resultGlobal = await this.runGlobalMiddlewares(command, context);
-				if (typeof resultGlobal === 'boolean') return;
-				const resultMiddle = await this.runMiddlewares(command, context);
-				if (typeof resultMiddle === 'boolean') return;
+				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 
 				try {
 					await command.run!(context);
@@ -211,6 +214,7 @@ export class HandleCommand {
 	) {
 		return runContextScopes(this.client.options.contextScopes, context, async () => {
 			try {
+				if (!(await this.runMiddlewareStage(command, context, 'beforePermissions'))) return;
 				if (context.guildId) {
 					if (command.botPermissions) {
 						const permissions = await this.checkBotPermissions(command, context, interaction.appPermissions);
@@ -222,6 +226,7 @@ export class HandleCommand {
 						if (permissions) return await command.onPermissionsFail?.(context, permissions);
 					}
 				}
+				if (!(await this.runMiddlewareStage(command, context, 'beforeOptions'))) return;
 
 				await command.onBeforeOptions?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeOptions', context);
@@ -229,10 +234,7 @@ export class HandleCommand {
 
 				await command.onBeforeMiddlewares?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
-				const resultGlobal = await this.runGlobalMiddlewares(command, context);
-				if (typeof resultGlobal === 'boolean') return;
-				const resultMiddle = await this.runMiddlewares(command, context);
-				if (typeof resultMiddle === 'boolean') return;
+				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 
 				try {
 					await command.run!(context);
@@ -391,53 +393,36 @@ export class HandleCommand {
 			members: {},
 			attachments: {},
 		};
+		const resolverOptions = (
+			options: APIApplicationCommandInteractionDataBasicOption[],
+		): APIApplicationCommandInteractionDataOption[] =>
+			command instanceof SubCommand
+				? [
+						command.group
+							? {
+									type: ApplicationCommandOptionType.SubcommandGroup,
+									name: command.group,
+									options: [{ type: ApplicationCommandOptionType.Subcommand, name: command.name, options }],
+								}
+							: { type: ApplicationCommandOptionType.Subcommand, name: command.name, options },
+					]
+				: options;
 
 		try {
-			const args = this.argsParser(argsContent, command, message);
-			const { options, errors } = await this.argsOptionsParser(command, rawMessage, args, resolved);
-			const resolverOptions: APIApplicationCommandInteractionDataOption[] =
-				command instanceof SubCommand
-					? [
-							command.group
-								? {
-										type: ApplicationCommandOptionType.SubcommandGroup,
-										name: command.group,
-										options: [{ type: ApplicationCommandOptionType.Subcommand, name: command.name, options }],
-									}
-								: { type: ApplicationCommandOptionType.Subcommand, name: command.name, options },
-						]
-					: options;
-			const optionsResolver = this.makeResolver(
+			// The arguments are parsed in the options phase, so this resolver only knows the command path until then.
+			const context = new CommandContext(
 				self,
-				resolverOptions,
-				parent as Command,
-				rawMessage.guild_id,
-				resolved,
+				message,
+				this.makeResolver(self, resolverOptions([]), parent as Command, rawMessage.guild_id, resolved),
+				shardId,
+				command,
 			);
-			const context = new CommandContext(self, message, optionsResolver, shardId, command);
 			//@ts-expect-error
 			const extendContext = self.options?.context?.(message) ?? {};
 			Object.assign(context, extendContext);
 
 			return await runContextScopes(self.options.contextScopes, context, async () => {
-				if (errors.length) {
-					return await command.onOptionsError?.(
-						context,
-						Object.fromEntries(
-							errors.map(x => {
-								return [
-									x.name,
-									{
-										failed: true,
-										value: x.error,
-										parseError: x.fullError,
-									},
-								];
-							}),
-						),
-					);
-				}
-
+				if (!(await this.runMiddlewareStage(command, context, 'beforePermissions'))) return;
 				if (rawMessage.guild_id) {
 					if (command.defaultMemberPermissions) {
 						const memberPermissions = await self.members.permissions(rawMessage.guild_id, rawMessage.author.id);
@@ -456,17 +441,43 @@ export class HandleCommand {
 						}
 					}
 				}
+				if (!(await this.runMiddlewareStage(command, context, 'beforeOptions'))) return;
 
 				await command.onBeforeOptions?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeOptions', context);
+
+				const args = this.argsParser(argsContent, command, message);
+				const { options, errors } = await this.argsOptionsParser(command, rawMessage, args, resolved);
+				if (errors.length) {
+					return await command.onOptionsError?.(
+						context,
+						Object.fromEntries(
+							errors.map(x => {
+								return [
+									x.name,
+									{
+										failed: true,
+										value: x.error,
+										parseError: x.fullError,
+									},
+								];
+							}),
+						),
+					);
+				}
+				const optionsResolver = this.makeResolver(
+					self,
+					resolverOptions(options),
+					parent as Command,
+					rawMessage.guild_id,
+					resolved,
+				);
+				(context as { resolver: OptionResolverStructure }).resolver = optionsResolver;
 				if (!(await this.runOptions(command, context, optionsResolver))) return;
 
 				await command.onBeforeMiddlewares?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
-				const resultGlobal = await this.runGlobalMiddlewares(command, context);
-				if (typeof resultGlobal === 'boolean') return;
-				const resultMiddle = await this.runMiddlewares(command, context);
-				if (typeof resultMiddle === 'boolean') return;
+				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 				try {
 					await command.run!(context);
 					await command.onAfterRun?.(context, undefined);
@@ -717,21 +728,64 @@ export class HandleCommand {
 		return null;
 	}
 
+	/**
+	 * Runs the global and command middlewares of one stage.
+	 *
+	 * @remarks
+	 * The `beforePermissions` and `beforeOptions` stages call `runGlobalMiddlewares` or `runMiddlewares`
+	 * only when a middleware is registered for them. An override that forwards to `super` without `stage`
+	 * still runs the stage in progress.
+	 *
+	 * @returns `false` when a middleware stopped the chain or failed.
+	 */
+	async runMiddlewareStage(
+		command: Command | ContextMenuCommand | SubCommand | EntryPointCommand,
+		context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
+		stage: MiddlewareStage,
+	) {
+		const always = stage === 'afterOptions';
+		const globalMiddlewares = this.client.options?.globalMiddlewares ?? [];
+		const previous = activeMiddlewareStages.get(context);
+		activeMiddlewareStages.set(context, stage);
+		try {
+			if (always || hasMiddlewareInStage(this.client, globalMiddlewares, stage)) {
+				if (typeof (await this.runGlobalMiddlewares(command, context, stage)) === 'boolean') return false;
+			}
+			if (always || hasMiddlewareInStage(this.client, command.middlewares, stage)) {
+				if (typeof (await this.runMiddlewares(command, context, stage)) === 'boolean') return false;
+			}
+			return true;
+		} finally {
+			if (previous) activeMiddlewareStages.set(context, previous);
+			else activeMiddlewareStages.delete(context);
+		}
+	}
+
+	/**
+	 * Runs the global middlewares of `stage`. Without `stage`, it runs the stage in progress for this context,
+	 * or every stage in order when called outside a dispatch.
+	 */
 	async runGlobalMiddlewares(
 		command: Command | ContextMenuCommand | SubCommand | EntryPointCommand,
 		context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
+		stage: MiddlewareStage | undefined = activeMiddlewareStages.get(context),
 	) {
 		try {
 			const resultRunGlobalMiddlewares = await BaseCommand.__runMiddlewares(
 				context,
 				(this.client.options?.globalMiddlewares ?? []) as readonly (keyof ResolvedRegisteredMiddlewares)[],
 				true,
+				stage,
 			);
 			if (resultRunGlobalMiddlewares.pass) {
 				return false;
 			}
 			if ('error' in resultRunGlobalMiddlewares) {
-				const metadata = resultRunGlobalMiddlewares.metadata ?? { middleware: 'unknown', scope: 'global' as const };
+				const metadata = resultRunGlobalMiddlewares.metadata ?? {
+					middleware: 'unknown',
+					scope: 'global' as const,
+					stage: stage ?? 'afterOptions',
+				};
 				await command.onMiddlewaresError?.(
 					context as never,
 					resultRunGlobalMiddlewares.error ?? 'Unknown error',
@@ -758,17 +812,26 @@ export class HandleCommand {
 		return false;
 	}
 
+	/**
+	 * Runs the command middlewares of `stage`. Without `stage`, it runs the stage in progress for this context,
+	 * or every stage in order when called outside a dispatch.
+	 */
 	async runMiddlewares(
 		command: Command | ContextMenuCommand | SubCommand | EntryPointCommand,
 		context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
+		stage: MiddlewareStage | undefined = activeMiddlewareStages.get(context),
 	) {
 		try {
-			const resultRunMiddlewares = await BaseCommand.__runMiddlewares(context, command.middlewares, false);
+			const resultRunMiddlewares = await BaseCommand.__runMiddlewares(context, command.middlewares, false, stage);
 			if (resultRunMiddlewares.pass) {
 				return false;
 			}
 			if ('error' in resultRunMiddlewares) {
-				const metadata = resultRunMiddlewares.metadata ?? { middleware: 'unknown', scope: 'command' as const };
+				const metadata = resultRunMiddlewares.metadata ?? {
+					middleware: 'unknown',
+					scope: 'command' as const,
+					stage: stage ?? 'afterOptions',
+				};
 				await command.onMiddlewaresError?.(context as never, resultRunMiddlewares.error ?? 'Unknown error', metadata);
 				await runPluginCommandObservers(
 					this.client,
