@@ -8,7 +8,8 @@ import type {
 } from '../builders/types';
 import { runContextScopes } from '../client/plugins';
 import { LimitedCollection } from '../collection';
-import { BaseCommand, type ResolvedRegisteredMiddlewares, type UsingClient } from '../commands';
+import { BaseCommand, type MiddlewareStage, type ResolvedRegisteredMiddlewares, type UsingClient } from '../commands';
+import { middlewareStages } from '../commands/applications/middlewares';
 import type { FileLoaded } from '../commands/handler';
 import {
 	BaseHandler,
@@ -438,33 +439,10 @@ export class ComponentHandler extends BaseHandler {
 	async execute(i: ComponentCommands, context: ComponentContext | ModalContext) {
 		return runContextScopes(context.client.options.contextScopes, context, async () => {
 			try {
-				await i.onBeforeMiddlewares?.(context as never);
-				const resultRunGlobalMiddlewares = await BaseCommand.__runMiddlewares(
-					context,
-					(context.client.options?.globalMiddlewares ?? []) as readonly (keyof ResolvedRegisteredMiddlewares)[],
-					true,
-				);
-				if (resultRunGlobalMiddlewares.pass) {
-					return;
-				}
-				if ('error' in resultRunGlobalMiddlewares) {
-					return await i.onMiddlewaresError?.(
-						context as never,
-						resultRunGlobalMiddlewares.error ?? 'Unknown error',
-						resultRunGlobalMiddlewares.metadata ?? { middleware: 'unknown', scope: 'global' },
-					);
-				}
-
-				const resultRunMiddlewares = await BaseCommand.__runMiddlewares(context, i.middlewares, false);
-				if (resultRunMiddlewares.pass) {
-					return;
-				}
-				if ('error' in resultRunMiddlewares) {
-					return await i.onMiddlewaresError?.(
-						context as never,
-						resultRunMiddlewares.error ?? 'Unknown error',
-						resultRunMiddlewares.metadata ?? { middleware: 'unknown', scope: 'command' },
-					);
+				for (const stage of middlewareStages) {
+					// Components have no permission or option phase; the hook keeps its place right before `afterOptions`.
+					if (stage === 'afterOptions') await i.onBeforeMiddlewares?.(context as never);
+					if (!(await this.runMiddlewareStage(i, context, stage))) return;
 				}
 
 				try {
@@ -482,6 +460,29 @@ export class ComponentHandler extends BaseHandler {
 				}
 			}
 		});
+	}
+
+	private async runMiddlewareStage(
+		i: ComponentCommands,
+		context: ComponentContext | ModalContext,
+		stage: MiddlewareStage,
+	): Promise<boolean> {
+		for (const [middlewares, global] of [
+			[(context.client.options?.globalMiddlewares ?? []) as readonly (keyof ResolvedRegisteredMiddlewares)[], true],
+			[i.middlewares, false],
+		] as const) {
+			const result = await BaseCommand.__runMiddlewares(context, middlewares, global, stage);
+			if (result.pass) return false;
+			if ('error' in result) {
+				await i.onMiddlewaresError?.(
+					context as never,
+					result.error ?? 'Unknown error',
+					result.metadata ?? { middleware: 'unknown', scope: global ? 'global' : 'command', stage },
+				);
+				return false;
+			}
+		}
+		return true;
 	}
 
 	async executeComponent(context: ComponentContext) {

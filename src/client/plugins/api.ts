@@ -1,4 +1,5 @@
 import type { MiddlewareContext } from '../../commands';
+import { stageMiddleware } from '../../commands/applications/middlewares';
 import type { HandleableCommand } from '../../commands/handler';
 import { createPluginConflictError } from './errors';
 import { nextPluginContributionSequence } from './order';
@@ -31,7 +32,7 @@ import type {
 	PluginHandlerKindsFromOptions,
 	PluginHandlerOptions,
 	PluginHandlerTransformer,
-	PluginOrderOpt,
+	PluginMiddlewareOptions,
 	SeyfertPluginApi,
 	SeyfertPluginOptions,
 	SeyfertPluginTeardownApi,
@@ -355,17 +356,13 @@ export function createPluginApi(
 			},
 		},
 		middlewares: {
-			add(
-				name: string,
-				middleware: MiddlewareContext,
-				opts?: { global?: boolean; order?: PluginOrderOpt; override?: boolean },
-			) {
+			add(name: string, middleware: MiddlewareContext, opts?: PluginMiddlewareOptions) {
 				assertCanMutate(`middlewares.${name}`);
 				assertSafePluginResourceName(record, `middlewares.${name}`, name, noReservedPluginKeys);
 				registry.middlewares.push({
 					record,
 					name,
-					middleware,
+					middleware: stageMiddleware(middleware, opts?.stage),
 					global: opts?.global === true,
 					override: opts?.override === true,
 					scope,

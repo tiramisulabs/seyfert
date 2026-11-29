@@ -15,6 +15,7 @@ import type {
 	UsingClient,
 } from '../commands';
 import { Command, ContextMenuCommand, EntryPointCommand, SubCommand } from '../commands';
+import { registerMiddlewareStages } from '../commands/applications/middlewares';
 import {
 	type AnyMiddlewareContext,
 	IgnoreCommand,
@@ -363,6 +364,7 @@ export class BaseClient {
 		}
 		if (middlewares) {
 			this.middlewares = { ...(this.middlewares ?? {}), ...middlewares };
+			registerMiddlewareStages(this, middlewares);
 		}
 		if (langs) {
 			this.langs ??= new LangsHandler(this.logger);

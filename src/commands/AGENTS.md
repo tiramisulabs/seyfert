@@ -19,6 +19,11 @@ routing table for every affected path and verification step.
 - Middleware flow is `next()` or `stop()`. `stop()`/`stop(null)` is a silent
   skip; `stop(reason)` is a middleware denial; thrown/rejected errors go to the
   internal-error path.
+- Middlewares run by stage: `beforePermissions`, then `beforeOptions`, then
+  `afterOptions` (the default), global before command within each stage. The
+  stage is marked on the function by `createMiddleware`/plugin `add` options and
+  recorded per client when middlewares are registered, so handler wrappers keep
+  it. Every dispatcher, including components and modals, must honor this order.
 - `@AutoLoad()` scans the parent command directory recursively. Keep helpers
   outside an auto-loaded subcommand tree and preserve inherited parent
   defaults/middlewares when changing subcommand resolution.

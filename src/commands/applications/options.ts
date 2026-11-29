@@ -18,7 +18,15 @@ import type {
 	ReturnOptionsTypes,
 } from '..';
 import type { CommandContext } from './chatcontext';
-import type { DefaultLocale, MiddlewareContext, OKFunction, SeyfertChannelMap, StopFunction } from './shared';
+import { stageMiddleware } from './middlewares';
+import type {
+	CreateMiddlewareOptions,
+	DefaultLocale,
+	MiddlewareContext,
+	OKFunction,
+	SeyfertChannelMap,
+	StopFunction,
+} from './shared';
 
 export interface SeyfertBasicOption<T extends keyof ReturnOptionsTypes, R = true | false> {
 	required?: R;
@@ -214,6 +222,29 @@ export type AnyContext =
 	| ModalContext
 	| EntryPointContext;
 
-export function createMiddleware<T = any, C extends AnyContext = AnyContext>(data: MiddlewareContext<T, C>) {
-	return data;
+/**
+ * Defines a middleware.
+ *
+ * @param data - The middleware function. Call `next()` to continue or `stop()` to end the chain.
+ * @param options - Pass `stage` to run it before the permission checks or before option parsing.
+ *
+ * @example
+ * ```ts
+ * import { createMiddleware } from 'seyfert';
+ *
+ * export const guildConfig = createMiddleware<{ disabled: boolean }>(
+ * 	({ context, next, stop }) => {
+ * 		const disabled = context.guildId === '123';
+ * 		if (disabled) return stop('This command is disabled here.');
+ * 		next({ disabled });
+ * 	},
+ * 	{ stage: 'beforePermissions' },
+ * );
+ * ```
+ */
+export function createMiddleware<T = any, C extends AnyContext = AnyContext>(
+	data: MiddlewareContext<T, C>,
+	options?: CreateMiddlewareOptions,
+): MiddlewareContext<T, C> {
+	return stageMiddleware(data, options?.stage);
 }

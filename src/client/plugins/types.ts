@@ -16,6 +16,7 @@ import type {
 	EntryPointContext,
 	MenuCommandContext,
 	MiddlewareContext,
+	MiddlewareStage,
 	StopFunction,
 	SubCommand,
 	UsingClient,
@@ -66,12 +67,15 @@ export interface PluginCommandContributionOptions extends PluginContributionOpti
 export interface PluginMiddlewareDenialMetadata {
 	middleware: string;
 	scope: 'global' | 'command';
+	/** The stage in which the middleware stopped the chain. */
+	stage: MiddlewareStage;
 }
 
-/** The arguments and scope of one middleware call. */
+/** The arguments, scope, and stage of one middleware call. */
 export interface PluginMiddlewareInvocation {
 	readonly name: string;
 	readonly scope: PluginMiddlewareDenialMetadata['scope'];
+	readonly stage: MiddlewareStage;
 	readonly context: AnyContext;
 	readonly next: (...args: [] | [data: unknown]) => void;
 	readonly stop: StopFunction;
@@ -375,6 +379,8 @@ export interface PluginContributionOptions {
 export interface PluginMiddlewareOptions extends PluginContributionOptions {
 	global?: boolean;
 	order?: PluginOrderOpt;
+	/** Overrides the stage declared with `createMiddleware`. */
+	stage?: MiddlewareStage;
 }
 export type PluginCommandObserverContext = CommandContext | MenuCommandContext<any, never> | EntryPointContext;
 export type PluginCommandObserverCommand = Command | SubCommand | ContextMenuCommand | EntryPointCommand;
