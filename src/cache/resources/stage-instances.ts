@@ -1,4 +1,3 @@
-import type { CacheFrom } from '../..';
 import type { StageInstanceStructure } from '../../client/transformers';
 import { Transformers } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
@@ -8,11 +7,6 @@ import { GuildRelatedResource } from './default/guild-related';
 
 export class StageInstances extends GuildRelatedResource<any, APIStageInstance> {
 	namespace = 'stage_instance';
-
-	//@ts-expect-error
-	filter(data: APIStageInstance, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	// Discord addresses instances by channel, so the cache is keyed by
 	// channel_id while the payload keeps its own instance id around.

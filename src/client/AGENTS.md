@@ -15,7 +15,8 @@ for every affected path and verification step.
 | `src/client/workerclient.ts`     | Worker client, manager messaging, worker proxying, and worker-side gateway handling                               |
 | `src/client/collectors.ts`       | RAW, gateway-event, and custom-event collectors; distinct from component collectors                               |
 | `src/client/transformers.ts`     | Converts Discord payloads into Seyfert structures                                                                 |
-| `src/client/plugins.ts`          | Resolves plugins, binds them to clients, runs lifecycle/hooks, and applies contributions                          |
+| `src/client/plugins.ts`          | Public plugin authoring API (`createPlugin`, `definePlugins`, context scopes) and public plugin re-exports        |
+| `src/client/plugins/runtime.ts`  | Internal runtime: resolves plugins, binds them to clients, runs lifecycle/hooks, and applies contributions        |
 | `src/client/plugins/types.ts`    | Public plugin contract, `SeyfertRegistry`, extensions, hooks, diagnostics, and contribution types                 |
 | `src/client/plugins/api.ts`      | Mutation API exposed during plugin lifecycle phases                                                               |
 | `src/client/plugins/registry.ts` | Runtime registry, requirements, diagnostics, ownership, and cleanup bookkeeping                                   |

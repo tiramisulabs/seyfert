@@ -1,4 +1,4 @@
-import type { CacheFrom, ReturnCache } from '../..';
+import type { ReturnCache } from '../..';
 import { Transformers, type UserStructure } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APIUser } from '../../types';
@@ -6,11 +6,6 @@ import { BaseResource } from './default/base';
 
 export class Users extends BaseResource<any, APIUser> {
 	namespace = 'user';
-
-	//@ts-expect-error
-	filter(data: APIUser, id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override get(id: string): ReturnCache<UserStructure | undefined> {
 		return fakePromise(super.get(id)).then(rawUser => (rawUser ? Transformers.User(this.client, rawUser) : undefined));

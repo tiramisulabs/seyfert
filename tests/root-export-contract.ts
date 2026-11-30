@@ -1,14 +1,20 @@
+import type * as SeyfertRoot from 'seyfert';
 import {
 	type Adapter,
 	type AdapterIncrementOptions,
 	type APIApplication,
+	type APIBan,
 	type APIChannelBase,
 	type APIGroupDMChannel,
 	type APIInteractionDataResolvedChannel,
+	type APIRole,
 	type APIRoutes,
+	type APIUser,
 	ApplicationIntegrationType,
 	type ApplicationStructure,
+	BaseResource,
 	type BotConfig,
+	type Cache,
 	type ChannelLink,
 	ChannelType,
 	type CommandOptionChannel,
@@ -17,6 +23,7 @@ import {
 	type DMChannelStructure,
 	EmbedColors,
 	Formatter,
+	type GatewayGuildBanModifyDispatchData,
 	type GatewayMessageCreateDispatchData,
 	type GatewayPresenceClientStatus,
 	type GroupDMChannelStructure,
@@ -31,6 +38,7 @@ import {
 	type ManagerMessages,
 	type ManagerSendCacheResult,
 	type MaybeResolvedChannel,
+	type MessageData,
 	type MessageLink,
 	type MessageStructure,
 	OAuth2Scopes,
@@ -295,3 +303,25 @@ declare const routes: APIRoutes;
 expectType<Promise<RESTDeleteAPICurrentUserApplicationRoleConnectionResult>>(
 	routes.users('@me').applications('application-id')['role-connection'].delete(),
 );
+
+declare const root: typeof SeyfertRoot;
+// @ts-expect-error The plugin runtime that resolves and runs plugins for a client is internal, not root API.
+root.resolveClientPlugins;
+// @ts-expect-error Plugin lifecycle and hook dispatch are driven by the client, not called by applications.
+root.setupClientPlugins;
+// @ts-expect-error The unused RequestMethod enum was removed from the root API.
+root.RequestMethod;
+
+type SameType<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+declare function assertSame<T extends true>(): void;
+// A cache resource's filter receives the same payload type the resource stores.
+assertSame<SameType<Parameters<NonNullable<Cache['roles']>['filter']>[0], APIRole>>();
+assertSame<SameType<Parameters<NonNullable<Cache['messages']>['filter']>[0], MessageData>>();
+assertSame<SameType<Parameters<NonNullable<Cache['bans']>['filter']>[0], GatewayGuildBanModifyDispatchData | APIBan>>();
+
+// Custom resources can still override filter to skip entries.
+export class BotlessUsers extends BaseResource<APIUser, APIUser> {
+	override filter(data: APIUser) {
+		return !data.bot;
+	}
+}

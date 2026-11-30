@@ -11,8 +11,8 @@ export class BaseResource<T = any, S = any> {
 		readonly client: UsingClient,
 	) {}
 
-	//@ts-expect-error
-	filter(data: any, id: string, from: CacheFrom) {
+	/** Decides whether an entry is cached. Override it in a subclass to skip entries. */
+	filter(_data: S, _id: string, _from: CacheFrom): boolean {
 		return true;
 	}
 

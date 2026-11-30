@@ -23,6 +23,10 @@ import { MessageFlags, type RESTGetAPIGuildQuery } from '../types';
 
 export interface InteractionResponseContext<I> extends BaseContext, ExtendContext {}
 
+/**
+ * Shared base of the contexts that answer an interaction: entry point, context menu, component, and modal.
+ * It owns the response methods and the guild/channel/member accessors they have in common.
+ */
 export abstract class InteractionResponseContext<
 	I = unknown,
 	M extends keyof RegisteredMiddlewares = never,
@@ -37,70 +41,107 @@ export abstract class InteractionResponseContext<
 	metadata: CommandMetadata<UnionToTuple<M>> = {} as never;
 	globalMetadata: GlobalMetadata = {};
 
-	private get _interaction() {
-		return this.interaction as unknown as Interaction & { customId: string };
-	}
-
+	/**
+	 * Gets the language object for the interaction's locale, or the guild locale when `preferGuildLocale` is set.
+	 */
 	get t() {
-		return this.client.t(this._interaction.locale ?? this.client.langs?.defaultLang ?? 'en-US');
+		const interaction = responseInteraction(this);
+		return this.client.t(
+			this.client.langs.preferGuildLocale
+				? (interaction.guildLocale ?? interaction.locale ?? this.client.langs.defaultLang ?? 'en-US')
+				: (interaction.locale ?? this.client.langs.defaultLang ?? 'en-US'),
+		);
 	}
 
-	get customId() {
-		return this._interaction.customId;
-	}
-
+	/**
+	 * Writes a response to the interaction.
+	 * @param body - The body of the response.
+	 * @param fetchReply - Whether to fetch the reply or not.
+	 */
 	write<FR extends boolean = false>(
 		body: InteractionCreateBodyRequest,
 		fetchReply?: FR,
 	): Promise<When<FR, WebhookMessageStructure, void>> {
-		return this._interaction.write<FR>(body, fetchReply);
+		return responseInteraction(this).write<FR>(body, fetchReply);
 	}
 
+	/**
+	 * Defers the reply to the interaction.
+	 * @param ephemeral - Whether the reply should be ephemeral or not.
+	 */
 	deferReply<FR extends boolean = false>(
 		ephemeral = false,
 		fetchReply?: FR,
 	): Promise<When<FR, WebhookMessageStructure, undefined>> {
-		return this._interaction.deferReply<FR>(ephemeral ? MessageFlags.Ephemeral : undefined, fetchReply);
+		return responseInteraction(this).deferReply<FR>(ephemeral ? MessageFlags.Ephemeral : undefined, fetchReply);
 	}
 
+	/**
+	 * Edits the response of the interaction.
+	 * @param body - The updated body of the response.
+	 */
 	editResponse(body: InteractionMessageUpdateBodyRequest): Promise<WebhookMessageStructure> {
-		return this._interaction.editResponse(body);
+		return responseInteraction(this).editResponse(body);
 	}
 
+	/**
+	 * Edits the response or replies to the interaction.
+	 * @param body - The body of the response or updated body of the interaction.
+	 * @param fetchReply - Whether to fetch the reply or not.
+	 */
 	editOrReply<FR extends boolean = false>(
 		body: InteractionCreateBodyRequest | InteractionMessageUpdateBodyRequest,
 		fetchReply?: FR,
 	): Promise<When<FR, WebhookMessageStructure, void>> {
-		return this._interaction.editOrReply<FR>(body as InteractionCreateBodyRequest, fetchReply);
+		return responseInteraction(this).editOrReply<FR>(body as InteractionCreateBodyRequest, fetchReply);
 	}
 
 	followup(body: MessageWebhookCreateBodyRequest): Promise<WebhookMessageStructure> {
-		return this._interaction.followup(body);
+		return responseInteraction(this).followup(body);
 	}
 
+	/**
+	 * @returns A Promise that resolves to the fetched message
+	 */
 	fetchResponse(): Promise<WebhookMessageStructure> {
-		return this._interaction.fetchResponse();
+		return responseInteraction(this).fetchResponse();
 	}
 
+	/**
+	 * Deletes the response of the interaction.
+	 * @returns A promise that resolves when the response is deleted.
+	 */
 	deleteResponse() {
-		return this._interaction.deleteResponse();
+		return responseInteraction(this).deleteResponse();
 	}
 
 	modal(body: ModalCreateBodyRequest, options?: undefined): Promise<undefined>;
 	modal(body: ModalCreateBodyRequest, options: ModalCreateOptions): Promise<ModalSubmitInteraction | null>;
 	modal(body: ModalCreateBodyRequest, options?: ModalCreateOptions | undefined) {
-		if (options === undefined) return this._interaction.modal(body);
-		return this._interaction.modal(body, options);
+		if (options === undefined) return responseInteraction(this).modal(body);
+		return responseInteraction(this).modal(body, options);
 	}
 
+	/**
+	 * Gets the channel of the interaction.
+	 * @param mode - The mode to fetch the channel.
+	 * @returns A promise that resolves to the channel.
+	 */
 	channel(mode?: 'rest' | 'flow'): Promise<AllChannels>;
 	channel(mode: 'cache'): ReturnCache<AllChannels>;
 	channel(mode: 'cache' | 'rest' | 'flow' = 'flow') {
 		if (mode === 'cache')
-			return this.client.cache.adapter.isAsync ? Promise.resolve(this._interaction.channel) : this._interaction.channel;
+			return this.client.cache.adapter.isAsync
+				? Promise.resolve(responseInteraction(this).channel)
+				: responseInteraction(this).channel;
 		return this.client.channels.fetch(this.channelId, mode === 'rest');
 	}
 
+	/**
+	 * Gets the bot member in the guild of the interaction.
+	 * @param mode - The mode to fetch the member.
+	 * @returns A promise that resolves to the bot member.
+	 */
 	me(mode?: 'rest' | 'flow'): Promise<GuildMemberStructure | undefined>;
 	me(mode: 'cache'): ReturnCache<GuildMemberStructure | undefined>;
 	me(mode: 'cache' | 'rest' | 'flow' = 'flow'): any {
@@ -114,13 +155,17 @@ export abstract class InteractionResponseContext<
 		}
 	}
 
+	/**
+	 * Gets the guild of the interaction.
+	 * @param mode - The mode to fetch the guild.
+	 * @param query - Optional query used in fetch mode.
+	 * @returns A promise that resolves to the guild.
+	 */
 	guild(mode?: 'rest' | 'flow', query?: RESTGetAPIGuildQuery): Promise<GuildStructure<'cached' | 'api'> | undefined>;
 	guild(mode: 'cache', query?: RESTGetAPIGuildQuery): ReturnCache<GuildStructure<'cached'> | undefined>;
 	guild(mode: 'cache' | 'rest' | 'flow' = 'flow', query?: RESTGetAPIGuildQuery) {
 		if (!this.guildId)
-			return (
-				mode === 'cache' ? (this.client.cache.adapter.isAsync ? Promise.resolve() : undefined) : Promise.resolve()
-			) as any;
+			return mode === 'cache' ? (this.client.cache.adapter.isAsync ? Promise.resolve() : undefined) : Promise.resolve();
 		switch (mode) {
 			case 'cache':
 				return (
@@ -132,25 +177,42 @@ export abstract class InteractionResponseContext<
 		}
 	}
 
+	/**
+	 * Gets the ID of the guild of the interaction.
+	 */
 	get guildId() {
-		return this._interaction.guildId;
+		return responseInteraction(this).guildId;
 	}
 
+	/**
+	 * Gets the ID of the channel of the interaction.
+	 */
 	get channelId() {
-		return (this._interaction as { channelId?: string }).channelId ?? this._interaction.channel!.id;
+		return responseInteraction(this).channel.id;
 	}
 
+	/**
+	 * Gets the author of the interaction.
+	 */
 	get author(): UserStructure {
-		return this._interaction.user;
+		return responseInteraction(this).user;
 	}
 
+	/**
+	 * Gets the member of the interaction.
+	 */
 	get member(): InteractionGuildMemberStructure | undefined {
-		return this._interaction.member;
+		return responseInteraction(this).member;
 	}
 
 	inGuild(): boolean {
 		return !!this.guildId;
 	}
+}
+
+// A private accessor would make the class nominal and break the structural `Guild*Context` views of subclasses.
+function responseInteraction(context: InteractionResponseContext<unknown, never>) {
+	return context.interaction as Interaction;
 }
 
 export interface GuildInteractionResponseContext<M extends keyof RegisteredMiddlewares = never>

@@ -5,7 +5,7 @@ import type { Awaitable } from '../../common/types/util';
 import { GatewayIntentBits } from '../../types';
 import type { BaseClient, BaseClientOptions } from '../base';
 import { createPluginApi } from './api';
-import { createPluginConflictError, wrapPluginError } from './errors';
+import { createPluginConflictError, recordConflictError, wrapRecordError } from './errors';
 import {
 	nextPluginContributionSequence,
 	orderedPluginContributions,
@@ -33,7 +33,6 @@ import type {
 	PluginLifecycleStatus,
 	PluginMiddlewareWrapper,
 	PluginModalLoadable,
-	PluginOrderOpt,
 	PluginRequirement,
 	PluginRequirementDiagnostic,
 	PluginRequirementInput,
@@ -55,88 +54,75 @@ export interface PluginRuntimeRecord {
 
 export type PluginEventContributionScope = 'register' | 'setup' | 'teardown';
 
-export interface PluginCommandContribution {
+/** A contribution owned by a plugin record and released according to the phase that added it. */
+export interface PluginScopedContribution {
 	record: PluginRuntimeRecord;
-	commands: readonly PluginCommandLoadable[];
 	scope: PluginEventContributionScope;
+}
+
+/** An ordered contribution that can also be mutated against existing registrations. */
+export interface PluginMutationContribution extends PluginScopedContribution, PluginOrderedContribution {}
+
+/**
+ * A runtime listener. Register-phase listeners stay registered and are only toggled between
+ * setup and teardown; setup-phase listeners are dropped on teardown.
+ */
+export interface PluginListenerContribution extends PluginMutationContribution {
+	active: boolean;
+}
+
+export interface PluginCommandContribution extends PluginMutationContribution {
+	commands: readonly PluginCommandLoadable[];
 	override: boolean;
 	guilds?: readonly string[];
-	sequence: number;
 }
 
-export interface PluginCommandRemovalContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginCommandRemovalContribution extends PluginMutationContribution {
 	names: readonly string[];
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginComponentContribution {
-	record: PluginRuntimeRecord;
+export interface PluginComponentContribution extends PluginMutationContribution {
 	components: readonly PluginComponentLoadable[];
-	scope: PluginEventContributionScope;
 	override: boolean;
-	sequence: number;
 }
 
-export interface PluginComponentRemovalContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginComponentRemovalContribution extends PluginMutationContribution {
 	customIds: readonly string[];
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginModalContribution {
-	record: PluginRuntimeRecord;
+export interface PluginModalContribution extends PluginMutationContribution {
 	modals: readonly PluginModalLoadable[];
-	scope: PluginEventContributionScope;
 	override: boolean;
-	sequence: number;
 }
 
-export interface PluginModalRemovalContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginModalRemovalContribution extends PluginMutationContribution {
 	customIds: readonly string[];
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginEventContribution {
-	record: PluginRuntimeRecord;
+export interface PluginEventContribution extends PluginListenerContribution {
 	name: string;
 	handler: (...args: unknown[]) => unknown;
-	scope: PluginEventContributionScope;
-	active: boolean;
-	order?: PluginOrderOpt;
-	sequence: number;
 	once?: boolean;
 	fired?: boolean;
 }
 
-export interface PluginAnyEventContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginAnyEventContribution extends PluginListenerContribution {
 	handler: (name: string, ...args: unknown[]) => unknown;
-	scope: PluginEventContributionScope;
-	active: boolean;
 }
 
-export interface PluginEventErrorContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginEventErrorContribution extends PluginListenerContribution {
 	handler: PluginEventErrorHandler;
-	scope: PluginEventContributionScope;
-	active: boolean;
 }
 
-export interface PluginMiddlewareContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginMiddlewareContribution extends PluginMutationContribution {
 	name: string;
 	middleware: MiddlewareContext;
 	global: boolean;
 	override: boolean;
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginMiddlewareRemovalContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginMiddlewareRemovalContribution extends PluginMutationContribution {
 	names: readonly string[];
-	scope: PluginEventContributionScope;
 }
 
 export interface PluginGlobalMiddlewareContribution extends PluginOrderedContribution {
@@ -149,127 +135,89 @@ export interface PluginInstalledMiddleware {
 	owner: PluginRuntimeRecord;
 }
 
-export interface PluginOptionContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginOptionContribution extends PluginMutationContribution {
 	fragment: SeyfertPluginOptions;
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginGlobalMiddlewareOptionSources {
+export interface PluginOptionSources {
 	defaults: BaseClientOptions;
 	pluginOptions: PluginOptionContribution[];
 	userOptions: SeyfertPluginOptions;
 }
 
-export interface PluginSharedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginSharedContribution extends PluginScopedContribution {
 	factory: (client: BaseClient) => unknown;
 	dispose?: (value: unknown) => Awaitable<void>;
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginSharedMutation {
-	record: PluginRuntimeRecord;
+export interface PluginSharedMutation extends PluginScopedContribution {
 	name: string;
-	scope: PluginEventContributionScope;
 	previous?: PluginSharedContribution;
 	previousOwner?: PluginRuntimeRecord;
 }
 
-export interface PluginLangContribution {
-	record: PluginRuntimeRecord;
+export interface PluginLangContribution extends PluginMutationContribution {
 	locale: string;
 	prefix: string;
 	values: Record<string, unknown>;
-	scope: PluginEventContributionScope;
-	sequence: number;
 }
 
-export interface PluginGatewayIntentContribution {
-	record: PluginRuntimeRecord;
+export interface PluginGatewayIntentContribution extends PluginScopedContribution {
 	intents: readonly number[];
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginMiddlewareWrapperContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginMiddlewareWrapperContribution extends PluginListenerContribution {
 	wrapper: PluginMiddlewareWrapper;
-	scope: PluginEventContributionScope;
-	active: boolean;
 }
 
-export interface PluginAutocompleteWrapperContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginAutocompleteWrapperContribution extends PluginMutationContribution {
 	wrapper: PluginAutocompleteWrapper;
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginGatewaySendPayloadWrapperContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginGatewaySendPayloadWrapperContribution extends PluginMutationContribution {
 	wrapper: PluginGatewaySendPayloadWrapper;
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginGatewayDispatchInterceptorContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginGatewayDispatchInterceptorContribution extends PluginMutationContribution {
 	interceptor: PluginGatewayDispatchInterceptor;
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginRestObserverContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginRestObserverContribution extends PluginListenerContribution {
 	observer: PluginRestObserver;
-	scope: PluginEventContributionScope;
-	active: boolean;
 }
 
-export interface PluginHookContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginHookContribution extends PluginListenerContribution {
 	name: string;
 	handler: (...args: unknown[]) => Awaitable<unknown>;
-	scope: PluginEventContributionScope;
-	active: boolean;
 }
 
-export interface PluginCacheResourceContribution {
-	record: PluginRuntimeRecord;
+export interface PluginCacheResourceContribution extends PluginMutationContribution {
 	name: string;
 	resource: PluginCacheResourceConstructor;
-	scope: PluginEventContributionScope;
 	onPacket?: (
 		event: import('../../types').GatewayDispatchPayload,
 		cache: import('../../cache').Cache,
 	) => Awaitable<void>;
-	sequence: number;
 }
 
-export interface PluginCommandObserverContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginCommandObserverContribution extends PluginListenerContribution {
 	observer: PluginCommandObserver;
-	scope: PluginEventContributionScope;
-	active: boolean;
 }
 
-export interface PluginDefaultsContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginDefaultsContribution extends PluginMutationContribution {
 	kind: 'commands' | 'components' | 'modals';
 	hooks: Record<string, unknown> | undefined;
 	suppressDefault?: boolean | readonly string[];
-	scope: PluginEventContributionScope;
 }
 
-export interface PluginHandlerCreatorContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginHandlerCreatorContribution extends PluginMutationContribution {
 	creator: PluginHandlerCreator;
-	scope: PluginEventContributionScope;
 	kinds?: readonly PluginHandlerKind[];
 }
 
-export interface PluginHandlerTransformerContribution extends PluginOrderedContribution {
-	record: PluginRuntimeRecord;
+export interface PluginHandlerTransformerContribution extends PluginMutationContribution {
 	// Registrations may narrow their callback by `kinds`; the pipeline restores that relation before invocation.
 	transformer: (...args: never[]) => unknown;
-	scope: PluginEventContributionScope;
 	kinds?: readonly PluginHandlerKind[];
 }
 
@@ -292,7 +240,7 @@ export interface PluginRuntimeRegistry extends PluginOrderSequence {
 	middlewares: PluginMiddlewareContribution[];
 	middlewareRemovals: PluginMiddlewareRemovalContribution[];
 	globalMiddlewares: PluginGlobalMiddlewareContribution[];
-	globalMiddlewareOptions?: PluginGlobalMiddlewareOptionSources;
+	optionSources?: PluginOptionSources;
 	installedMiddlewares: Map<string, PluginInstalledMiddleware>;
 	contributionMutationDiagnostics: Set<string>;
 	middlewareWrappers: PluginMiddlewareWrapperContribution[];
@@ -319,16 +267,7 @@ export interface PluginRuntimeRegistry extends PluginOrderSequence {
 
 export function createPluginRuntimeRegistry(plugins: readonly AnySeyfertPlugin[] = []): PluginRuntimeRegistry {
 	const ordered = resolvePluginOrder(plugins);
-	const records = ordered.map<PluginRuntimeRecord>((plugin, index) => ({
-		plugin,
-		identity: pluginIdentity(plugin),
-		index,
-		imports: plugin.imports ?? [],
-		clientKeys: Object.keys(plugin.client ?? {}),
-		ctxKeys: Object.keys(plugin.ctx ?? {}),
-		optionFragments: [],
-		status: 'registered',
-	}));
+	const records = ordered.map(createPluginRecord);
 	assertSafePluginIdentities(records);
 	assertSafeStaticKeys(records, 'clientKeys', 'client');
 	assertSafeStaticKeys(records, 'ctxKeys', 'ctx');
@@ -395,125 +334,101 @@ export function runPluginRegister(record: PluginRuntimeRecord, registry: PluginR
 		const result = record.plugin.register?.(createPluginApi(record, registry));
 		if (isPromiseLike(result)) {
 			Promise.resolve(result).catch(() => undefined);
-			throw createPluginConflictError(
-				record.plugin.name,
-				'register',
-				record.index,
-				'register(api) must be synchronous.',
-				record.plugin.instanceId,
-			);
+			throw recordConflictError(record, 'register', 'register(api) must be synchronous.');
 		}
 	} catch (error) {
-		throw wrapPluginError(record.plugin.name, 'register', record.index, error, undefined, record.plugin.instanceId);
+		throw wrapRecordError(record, 'register', error);
 	}
+}
+
+export function createPluginRecord(plugin: AnySeyfertPlugin, index: number): PluginRuntimeRecord {
+	return {
+		plugin,
+		identity: pluginIdentity(plugin),
+		index,
+		imports: plugin.imports ?? [],
+		clientKeys: Object.keys(plugin.client ?? {}),
+		ctxKeys: Object.keys(plugin.ctx ?? {}),
+		optionFragments: [],
+		status: 'registered',
+	};
 }
 
 export function bindPluginClient(registry: PluginRuntimeRegistry, client: BaseClient) {
 	registry.client = client;
 }
 
-export function removePluginEventContribution(registry: PluginRuntimeRegistry, contribution: PluginEventContribution) {
-	removeContribution(registry.events, contribution);
+/** Detaches one contribution; used by the disposers returned from the plugin API. */
+export function detachPluginContribution<T>(contributions: T[], contribution: T) {
+	const index = contributions.indexOf(contribution);
+	if (index !== -1) contributions.splice(index, 1);
 }
 
-export function removePluginAnyEventContribution(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginAnyEventContribution,
-) {
-	removeContribution(registry.anyEvents, contribution);
+function listenerContributions(registry: PluginRuntimeRegistry): PluginListenerContribution[][] {
+	return [
+		registry.events,
+		registry.anyEvents,
+		registry.eventErrors,
+		registry.middlewareWrappers,
+		registry.commandObservers,
+		registry.restObservers,
+		registry.hooks,
+	];
 }
 
-export function removePluginEventErrorContribution(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginEventErrorContribution,
-) {
-	removeContribution(registry.eventErrors, contribution);
-}
-
-export function removePluginMiddlewareWrapperContribution(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginMiddlewareWrapperContribution,
-) {
-	removeContribution(registry.middlewareWrappers, contribution);
-}
-
-export function removePluginCommandObserverContribution(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginCommandObserverContribution,
-) {
-	removeContribution(registry.commandObservers, contribution);
-}
-
-export function removePluginRestObserverContribution(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginRestObserverContribution,
-) {
-	removeContribution(registry.restObservers, contribution);
-}
-
-export function removePluginGatewayDispatchInterceptorContribution(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginGatewayDispatchInterceptorContribution,
-) {
-	removeContribution(registry.gatewayDispatchInterceptors, contribution);
-}
-
-export function removePluginHookContribution(registry: PluginRuntimeRegistry, contribution: PluginHookContribution) {
-	removeContribution(registry.hooks, contribution);
+function mutationContributions(registry: PluginRuntimeRegistry): PluginScopedContribution[][] {
+	return [
+		registry.commands,
+		registry.commandRemovals,
+		registry.components,
+		registry.componentRemovals,
+		registry.modals,
+		registry.modalRemovals,
+		registry.handlerCreators,
+		registry.handlerTransformers,
+		registry.autocompleteWrappers,
+		registry.gatewaySendPayloadWrappers,
+		registry.gatewayDispatchInterceptors,
+		registry.gatewayIntents,
+		registry.pluginDefaults,
+		registry.middlewares,
+		registry.middlewareRemovals,
+		registry.langs,
+		registry.cacheResources,
+	];
 }
 
 export function activatePluginEventListeners(registry: PluginRuntimeRegistry, record: PluginRuntimeRecord) {
-	for (const contribution of eventContributions(registry)) {
-		if (contribution.record === record && contribution.scope === 'register') contribution.active = true;
-	}
-	for (const contribution of registry.middlewareWrappers) {
-		if (contribution.record === record && contribution.scope === 'register') contribution.active = true;
-	}
-	for (const contribution of registry.commandObservers) {
-		if (contribution.record === record && contribution.scope === 'register') contribution.active = true;
-	}
-	for (const contribution of registry.restObservers) {
-		if (contribution.record === record && contribution.scope === 'register') contribution.active = true;
-	}
-	for (const contribution of registry.hooks) {
-		if (contribution.record === record && contribution.scope === 'register') contribution.active = true;
+	for (const contributions of listenerContributions(registry)) {
+		for (const contribution of contributions) {
+			if (contribution.record === record && contribution.scope === 'register') contribution.active = true;
+		}
 	}
 }
 
 export function cleanupPluginEventListeners(registry: PluginRuntimeRegistry, record: PluginRuntimeRecord) {
-	cleanupEventContributions(registry.events, record);
-	cleanupEventContributions(registry.anyEvents, record);
-	cleanupEventContributions(registry.eventErrors, record);
-	cleanupActiveContributions(registry.middlewareWrappers, record);
-	cleanupActiveContributions(registry.commandObservers, record);
-	cleanupRestObserverContributions(registry.restObservers, record);
-	cleanupHookContributions(registry.hooks, record);
+	for (const contributions of listenerContributions(registry)) {
+		for (let index = contributions.length - 1; index >= 0; index--) {
+			const contribution = contributions[index]!;
+			if (contribution.record !== record) continue;
+			if (contribution.scope === 'setup') contributions.splice(index, 1);
+			else contribution.active = false;
+		}
+	}
 }
 
+/** Drops contributions added after register; register-phase contributions survive a restart. */
 export function cleanupPluginDynamicContributionMutations(
 	registry: PluginRuntimeRegistry,
 	record: PluginRuntimeRecord,
 ) {
-	cleanupScopedContributions(registry.commands, record);
-	cleanupScopedContributions(registry.commandRemovals, record);
-	cleanupScopedContributions(registry.components, record);
-	cleanupScopedContributions(registry.componentRemovals, record);
-	cleanupScopedContributions(registry.modals, record);
-	cleanupScopedContributions(registry.modalRemovals, record);
-	cleanupScopedContributions(registry.handlerCreators, record);
-	cleanupScopedContributions(registry.handlerTransformers, record);
-	cleanupScopedContributions(registry.autocompleteWrappers, record);
-	cleanupScopedContributions(registry.gatewaySendPayloadWrappers, record);
-	cleanupScopedContributions(registry.gatewayDispatchInterceptors, record);
-	cleanupScopedContributions(registry.gatewayIntents, record);
-	cleanupScopedContributions(registry.pluginDefaults, record);
-	cleanupScopedContributions(registry.middlewares, record);
-	cleanupScopedContributions(registry.middlewareRemovals, record);
-	cleanupScopedContributions(registry.langs, record);
-	cleanupScopedContributions(registry.cacheResources, record);
-	cleanupScopedContributions(record.optionFragments, record);
-	if (registry.globalMiddlewareOptions) {
-		cleanupScopedContributions(registry.globalMiddlewareOptions.pluginOptions, record);
+	const lists: PluginScopedContribution[][] = [...mutationContributions(registry), record.optionFragments];
+	if (registry.optionSources) lists.push(registry.optionSources.pluginOptions);
+	for (const contributions of lists) {
+		for (let index = contributions.length - 1; index >= 0; index--) {
+			const contribution = contributions[index]!;
+			if (contribution.record === record && contribution.scope !== 'register') contributions.splice(index, 1);
+		}
 	}
 }
 
@@ -545,7 +460,7 @@ export function addPluginGlobalMiddlewares(
 		registry.globalMiddlewares.push({
 			record,
 			name,
-			sequence: registry.nextContributionSequence++,
+			sequence: nextPluginContributionSequence(registry),
 		});
 	}
 }
@@ -563,7 +478,7 @@ export function addPluginOptionFragment(
 		scope,
 	};
 	record.optionFragments.push(contribution);
-	registry.globalMiddlewareOptions?.pluginOptions.push(contribution);
+	registry.optionSources?.pluginOptions.push(contribution);
 }
 
 export function addPluginDiagnostic(
@@ -600,13 +515,7 @@ export function assertSafePluginResourceName(
 	reserved: ReadonlySet<string>,
 ) {
 	if (!isSafePluginKey(name) || reserved.has(name)) {
-		throw createPluginConflictError(
-			record.plugin.name,
-			phase,
-			record.index,
-			`Plugin key "${name}" is reserved or unsafe.`,
-			record.plugin.instanceId,
-		);
+		throw recordConflictError(record, phase, `Plugin key "${name}" is reserved or unsafe.`);
 	}
 }
 
@@ -620,23 +529,33 @@ export function assertCanMutatePluginContribution(
 	phase: string,
 ) {
 	if (!owner) {
-		throw createPluginConflictError(
-			record.plugin.name,
+		throw recordConflictError(
+			record,
 			phase,
-			record.index,
 			`${capitalize(kind)} "${name}" is already registered outside the plugin registry and cannot be ${action}d by a plugin.`,
-			record.plugin.instanceId,
 		);
 	}
 	if (owner === record) return;
 	if (hasSatisfiedPluginRequirement(registry, record, owner)) return;
-	throw createPluginConflictError(
-		record.plugin.name,
+	throw recordConflictError(
+		record,
 		phase,
-		record.index,
 		`${capitalize(kind)} "${name}" is owned by plugin "${owner.identity}"; ${action} requires plugin "${owner.identity}".`,
-		record.plugin.instanceId,
 	);
+}
+
+/** Checks that a plugin may override or remove an entry, then records the mutation once. */
+export function authorizePluginMutation(
+	registry: PluginRuntimeRegistry,
+	contribution: PluginOrderedContribution & { record: PluginRuntimeRecord },
+	action: 'override' | 'remove',
+	kind: string,
+	name: string,
+	owner: PluginRuntimeRecord | undefined,
+	phase: string,
+) {
+	assertCanMutatePluginContribution(registry, contribution.record, action, kind, name, owner, phase);
+	recordContributionMutationDiagnostic(registry, contribution, action, kind, name, owner, phase);
 }
 
 export function recordContributionMutationDiagnostic(
@@ -732,27 +651,14 @@ export function createPluginContextFragment(
 	return {
 		context(interaction: PluginContextInteraction) {
 			if (!registry.client) {
-				throw createPluginConflictError(
-					record.plugin.name,
-					'ctx',
-					record.index,
-					'Plugin context used before client bind.',
-					record.plugin.instanceId,
-				);
+				throw recordConflictError(record, 'ctx', 'Plugin context used before client bind.');
 			}
 			const context: Record<string, unknown> = {};
 			for (const [key, factory] of Object.entries(map)) {
 				try {
 					context[key] = factory(interaction, registry.client);
 				} catch (error) {
-					throw wrapPluginError(
-						record.plugin.name,
-						`ctx.${key}`,
-						record.index,
-						error,
-						undefined,
-						record.plugin.instanceId,
-					);
+					throw wrapRecordError(record, `ctx.${key}`, error);
 				}
 			}
 			return context;
@@ -766,22 +672,14 @@ export function installPluginClientMaps(client: BaseClient, registry: PluginRunt
 	for (const record of registry.records) {
 		for (const [key, factory] of Object.entries(record.plugin.client ?? {})) {
 			if (key in client) {
-				throw createPluginConflictError(
-					record.plugin.name,
-					`client.${key}`,
-					record.index,
-					`Client key "${key}" is reserved or already exists.`,
-					record.plugin.instanceId,
-				);
+				throw recordConflictError(record, `client.${key}`, `Client key "${key}" is reserved or already exists.`);
 			}
 			const owner = claimed.get(key);
 			if (owner) {
-				throw createPluginConflictError(
-					record.plugin.name,
+				throw recordConflictError(
+					record,
 					`client.${key}`,
-					record.index,
 					`Client key "${key}" is already claimed by plugin "${owner.plugin.name}".`,
-					record.plugin.instanceId,
 				);
 			}
 			claimed.set(key, record);
@@ -793,14 +691,7 @@ export function installPluginClientMaps(client: BaseClient, registry: PluginRunt
 					writable: false,
 				});
 			} catch (error) {
-				throw wrapPluginError(
-					record.plugin.name,
-					`client.${key}`,
-					record.index,
-					error,
-					undefined,
-					record.plugin.instanceId,
-				);
+				throw wrapRecordError(record, `client.${key}`, error);
 			}
 		}
 	}
@@ -836,9 +727,9 @@ export function installPluginMiddlewares(client: BaseClient, registry: PluginRun
 			for (const name of contribution.names) {
 				const existing = middlewares.get(name);
 				if (!existing) continue;
-				assertCanMutatePluginContribution(
+				authorizePluginMutation(
 					registry,
-					contribution.record,
+					contribution,
 					'remove',
 					'middleware',
 					name,
@@ -846,41 +737,23 @@ export function installPluginMiddlewares(client: BaseClient, registry: PluginRun
 					`middlewares.${name}`,
 				);
 				middlewares.delete(name);
-				recordMiddlewareMutationDiagnostic(
-					registry,
-					contribution,
-					'remove',
-					name,
-					existing.owner,
-					`middlewares.${name}`,
-				);
 			}
 			continue;
 		}
 		const existing = middlewares.get(contribution.name);
 		if (existing && !contribution.override) {
-			throw createPluginConflictError(
-				contribution.record.plugin.name,
+			throw recordConflictError(
+				contribution.record,
 				`middlewares.${contribution.name}`,
-				contribution.record.index,
 				`Middleware "${contribution.name}" is already registered.`,
-				contribution.record.plugin.instanceId,
 			);
 		}
 		if (existing) {
-			assertCanMutatePluginContribution(
-				registry,
-				contribution.record,
-				'override',
-				'middleware',
-				contribution.name,
-				existing.owner,
-				`middlewares.${contribution.name}`,
-			);
-			recordMiddlewareMutationDiagnostic(
+			authorizePluginMutation(
 				registry,
 				contribution,
 				'override',
+				'middleware',
 				contribution.name,
 				existing.owner,
 				`middlewares.${contribution.name}`,
@@ -901,17 +774,6 @@ export function installPluginMiddlewares(client: BaseClient, registry: PluginRun
 		client,
 		Object.fromEntries([...registry.installedMiddlewares].map(([name, { middleware }]) => [name, middleware])),
 	);
-}
-
-function recordMiddlewareMutationDiagnostic(
-	registry: PluginRuntimeRegistry,
-	contribution: PluginMiddlewareContribution | PluginMiddlewareRemovalContribution,
-	action: 'override' | 'remove',
-	name: string,
-	owner: PluginRuntimeRecord | undefined,
-	phase: string,
-) {
-	recordContributionMutationDiagnostic(registry, contribution, action, 'middleware', name, owner, phase);
 }
 
 function resolvePluginOrder(plugins: readonly AnySeyfertPlugin[]) {
@@ -966,12 +828,10 @@ function assertUniqueStaticKeys(
 		for (const value of record[key]) {
 			const owner = owners.get(value);
 			if (owner) {
-				throw createPluginConflictError(
-					record.plugin.name,
+				throw recordConflictError(
+					record,
 					`${phase}.${value}`,
-					record.index,
 					`${phase} key "${value}" is already claimed by plugin "${owner.plugin.name}".`,
-					record.plugin.instanceId,
 				);
 			}
 			owners.set(value, record);
@@ -990,38 +850,15 @@ function createPluginDiagnostics(registry: PluginRuntimeRegistry): readonly Plug
 	return Object.freeze(
 		registry.records.map(record => {
 			const truncated: Record<string, number> = {};
-			const events = registry.events
-				.filter(contribution => contribution.record === record)
-				.map(contribution => contribution.name);
-			const eventErrors = registry.eventErrors.filter(contribution => contribution.record === record).length;
-			const middlewares = registry.middlewares
-				.filter(contribution => contribution.record === record)
-				.map(contribution => contribution.name)
-				.concat(Object.keys(record.plugin.middlewares ?? {}));
-			const requirements = registry.requirements
-				.filter(contribution => contribution.record === record)
-				.map(({ kind, req, range, resolvedVersion, optional, satisfied }) =>
-					Object.freeze({
-						kind,
-						req,
-						range,
-						resolvedVersion,
-						optional,
-						satisfied,
-					}),
-				);
-			const shared = [...registry.shared.entries()]
-				.filter(([, contribution]) => contribution.record === record)
-				.map(([name]) => name);
-			const cacheResources = registry.cacheResources
-				.filter(contribution => contribution.record === record)
-				.map(contribution => contribution.name);
-			const langs = registry.langs
-				.filter(contribution => contribution.record === record)
-				.map(contribution => `${contribution.locale}:${contribution.prefix}`);
-			const hooks = registry.hooks
-				.filter(contribution => contribution.record === record)
-				.map(contribution => contribution.name);
+			const owned = <T extends { record: PluginRuntimeRecord }>(contributions: Iterable<T>) =>
+				[...contributions].filter(contribution => contribution.record === record);
+			const count = (contributions: readonly { record: PluginRuntimeRecord }[]) => owned(contributions).length;
+			const list = <T>(key: string, values: readonly T[]) => snapshotDiagnosticList(values, truncated, key);
+
+			const requirements = owned(registry.requirements).map(
+				({ kind, req, range, resolvedVersion, optional, satisfied }) =>
+					Object.freeze({ kind, req, range, resolvedVersion, optional, satisfied }),
+			);
 			const messages = registry.diagnostics
 				.filter(message => message.index === record.index)
 				.map(message =>
@@ -1036,39 +873,51 @@ function createPluginDiagnostics(registry: PluginRuntimeRegistry): readonly Plug
 				instanceId: record.plugin.instanceId,
 				index: record.index,
 				status: record.status,
-				imports: snapshotDiagnosticList(record.imports.map(pluginIdentity), truncated, 'imports'),
-				clientKeys: snapshotDiagnosticList(record.clientKeys, truncated, 'clientKeys'),
-				ctxKeys: snapshotDiagnosticList(record.ctxKeys, truncated, 'ctxKeys'),
-				commands: registry.commands.filter(contribution => contribution.record === record).flatMap(c => c.commands)
-					.length,
-				components: registry.components
-					.filter(contribution => contribution.record === record)
-					.flatMap(c => c.components).length,
-				modals: registry.modals.filter(contribution => contribution.record === record).flatMap(c => c.modals).length,
-				events: snapshotDiagnosticList(events, truncated, 'events'),
-				anyEvents: registry.anyEvents.filter(contribution => contribution.record === record).length,
-				eventErrors,
-				middlewares: snapshotDiagnosticList(middlewares, truncated, 'middlewares'),
-				middlewareWrappers: registry.middlewareWrappers.filter(contribution => contribution.record === record).length,
-				autocompleteWrappers: registry.autocompleteWrappers.filter(contribution => contribution.record === record)
-					.length,
-				gatewayIntents: registry.gatewayIntents.filter(contribution => contribution.record === record).length,
-				gatewaySendPayloadWrappers: registry.gatewaySendPayloadWrappers.filter(
-					contribution => contribution.record === record,
-				).length,
-				gatewayDispatchInterceptors: registry.gatewayDispatchInterceptors.filter(
-					contribution => contribution.record === record,
-				).length,
-				requirements: snapshotDiagnosticList(requirements, truncated, 'requirements'),
-				shared: snapshotDiagnosticList(shared, truncated, 'shared'),
-				cacheResources: snapshotDiagnosticList(cacheResources, truncated, 'cacheResources'),
-				langs: snapshotDiagnosticList(langs, truncated, 'langs'),
-				hooks: snapshotDiagnosticList(hooks, truncated, 'hooks'),
-				restObservers: registry.restObservers.filter(contribution => contribution.record === record).length,
-				commandObservers: registry.commandObservers.filter(contribution => contribution.record === record).length,
-				handlerCreators: registry.handlerCreators.filter(contribution => contribution.record === record).length,
-				handlerTransformers: registry.handlerTransformers.filter(contribution => contribution.record === record).length,
-				messages: snapshotDiagnosticList(messages, truncated, 'messages'),
+				imports: list('imports', record.imports.map(pluginIdentity)),
+				clientKeys: list('clientKeys', record.clientKeys),
+				ctxKeys: list('ctxKeys', record.ctxKeys),
+				commands: owned(registry.commands).flatMap(c => c.commands).length,
+				components: owned(registry.components).flatMap(c => c.components).length,
+				modals: owned(registry.modals).flatMap(c => c.modals).length,
+				events: list(
+					'events',
+					owned(registry.events).map(c => c.name),
+				),
+				anyEvents: count(registry.anyEvents),
+				eventErrors: count(registry.eventErrors),
+				middlewares: list(
+					'middlewares',
+					owned(registry.middlewares)
+						.map(c => c.name)
+						.concat(Object.keys(record.plugin.middlewares ?? {})),
+				),
+				middlewareWrappers: count(registry.middlewareWrappers),
+				autocompleteWrappers: count(registry.autocompleteWrappers),
+				gatewayIntents: count(registry.gatewayIntents),
+				gatewaySendPayloadWrappers: count(registry.gatewaySendPayloadWrappers),
+				gatewayDispatchInterceptors: count(registry.gatewayDispatchInterceptors),
+				requirements: list('requirements', requirements),
+				shared: list(
+					'shared',
+					[...registry.shared].filter(([, c]) => c.record === record).map(([name]) => name),
+				),
+				cacheResources: list(
+					'cacheResources',
+					owned(registry.cacheResources).map(c => c.name),
+				),
+				langs: list(
+					'langs',
+					owned(registry.langs).map(c => `${c.locale}:${c.prefix}`),
+				),
+				hooks: list(
+					'hooks',
+					owned(registry.hooks).map(c => c.name),
+				),
+				restObservers: count(registry.restObservers),
+				commandObservers: count(registry.commandObservers),
+				handlerCreators: count(registry.handlerCreators),
+				handlerTransformers: count(registry.handlerTransformers),
+				messages: list('messages', messages),
 				truncated: Object.keys(truncated).length ? Object.freeze({ ...truncated }) : undefined,
 			});
 		}),
@@ -1089,12 +938,10 @@ export function unknownGatewayIntentBits(intent: PluginIntentResolvable): number
 function normalizeRequirement(input: PluginRequirementInput, record: PluginRuntimeRecord): PluginRequirementDiagnostic {
 	if (typeof input === 'string') return { kind: 'plugin', req: input, optional: false, satisfied: false };
 	if ('capability' in input && 'req' in input && input.req !== undefined) {
-		throw createPluginConflictError(
-			record.plugin.name,
+		throw recordConflictError(
+			record,
 			'requires',
-			record.index,
 			'Plugin requirement objects must use either "req" or "capability", not both.',
-			record.plugin.instanceId,
 		);
 	}
 	const capability = 'capability' in input ? input.capability : undefined;
@@ -1107,13 +954,7 @@ function normalizeRequirement(input: PluginRequirementInput, record: PluginRunti
 		};
 	}
 	if (!input.req) {
-		throw createPluginConflictError(
-			record.plugin.name,
-			'requires',
-			record.index,
-			'Plugin requirement objects must include "req" or "capability".',
-			record.plugin.instanceId,
-		);
+		throw recordConflictError(record, 'requires', 'Plugin requirement objects must include "req" or "capability".');
 	}
 	return {
 		kind: 'plugin',
@@ -1152,18 +993,12 @@ export function validatePluginRequirements(
 					phase: 'requires',
 					severity: 'warn',
 					code: 'missing-optional-requirement',
-					message: optionalRequirementMessage(requirement),
+					message: requirementMessage(requirement, true),
 					data: requirementDiagnosticData(requirement),
 				});
 				continue;
 			}
-			throw createPluginConflictError(
-				record.plugin.name,
-				'requires',
-				record.index,
-				requiredRequirementMessage(requirement),
-				record.plugin.instanceId,
-			);
+			throw recordConflictError(record, 'requires', requirementMessage(requirement, false));
 		}
 	}
 }
@@ -1182,30 +1017,15 @@ function resolveRequirement(registry: PluginRuntimeRegistry, requirement: Plugin
 	requirement.satisfied = requirement.range ? !!version && satisfiesSemverRange(version, requirement.range) : true;
 }
 
-function optionalRequirementMessage(requirement: PluginRequirementDiagnostic) {
-	if (requirement.kind === 'capability') {
-		return `Optional capability requirement "${requirement.req}" is not registered.`;
+function requirementMessage(requirement: PluginRequirementDiagnostic, optional: boolean) {
+	const kind = requirement.kind === 'capability' ? 'capability' : 'plugin';
+	const subject = `${optional ? `Optional ${kind}` : capitalize(kind)} requirement "${requirement.req}"`;
+	if (requirement.kind === 'plugin' && requirement.range) {
+		return requirement.resolvedVersion
+			? `${subject} does not satisfy range "${requirement.range}" (resolved "${requirement.resolvedVersion}").`
+			: `${subject} is missing version range "${requirement.range}".`;
 	}
-	if (requirement.range && requirement.resolvedVersion) {
-		return `Optional plugin requirement "${requirement.req}" does not satisfy range "${requirement.range}" (resolved "${requirement.resolvedVersion}").`;
-	}
-	if (requirement.range) {
-		return `Optional plugin requirement "${requirement.req}" is missing version range "${requirement.range}".`;
-	}
-	return `Optional plugin requirement "${requirement.req}" is not registered.`;
-}
-
-function requiredRequirementMessage(requirement: PluginRequirementDiagnostic) {
-	if (requirement.kind === 'capability') {
-		return `Capability requirement "${requirement.req}" is not registered.`;
-	}
-	if (requirement.range && requirement.resolvedVersion) {
-		return `Plugin requirement "${requirement.req}" does not satisfy range "${requirement.range}" (resolved "${requirement.resolvedVersion}").`;
-	}
-	if (requirement.range) {
-		return `Plugin requirement "${requirement.req}" is missing version range "${requirement.range}".`;
-	}
-	return `Plugin requirement "${requirement.req}" is not registered.`;
+	return `${subject} is not registered.`;
 }
 
 function requirementDiagnosticData(requirement: PluginRequirementDiagnostic): Record<string, unknown> {
@@ -1280,83 +1100,6 @@ function compareSemver(
 const knownGatewayIntentMask = Object.values(GatewayIntentBits)
 	.filter((value): value is number => typeof value === 'number')
 	.reduce((mask, value) => mask | value, 0);
-
-type PluginEventLikeContribution = PluginEventContribution | PluginAnyEventContribution | PluginEventErrorContribution;
-
-function eventContributions(registry: PluginRuntimeRegistry): PluginEventLikeContribution[] {
-	return [...registry.events, ...registry.anyEvents, ...registry.eventErrors];
-}
-
-function cleanupEventContributions<T extends PluginEventLikeContribution>(
-	contributions: T[],
-	record: PluginRuntimeRecord,
-) {
-	for (let index = contributions.length - 1; index >= 0; index--) {
-		const contribution = contributions[index]!;
-		if (contribution.record !== record) continue;
-		if (contribution.scope === 'setup') {
-			contributions.splice(index, 1);
-			continue;
-		}
-		contribution.active = false;
-	}
-}
-
-function cleanupActiveContributions<
-	T extends { record: PluginRuntimeRecord; scope: PluginEventContributionScope; active: boolean },
->(contributions: T[], record: PluginRuntimeRecord) {
-	for (let index = contributions.length - 1; index >= 0; index--) {
-		const contribution = contributions[index]!;
-		if (contribution.record !== record) continue;
-		if (contribution.scope === 'setup') {
-			contributions.splice(index, 1);
-			continue;
-		}
-		contribution.active = false;
-	}
-}
-
-function cleanupRestObserverContributions(
-	contributions: PluginRestObserverContribution[],
-	record: PluginRuntimeRecord,
-) {
-	for (let index = contributions.length - 1; index >= 0; index--) {
-		const contribution = contributions[index]!;
-		if (contribution.record !== record) continue;
-		if (contribution.scope === 'setup') {
-			contributions.splice(index, 1);
-			continue;
-		}
-		contribution.active = false;
-	}
-}
-
-function cleanupHookContributions(contributions: PluginHookContribution[], record: PluginRuntimeRecord) {
-	for (let index = contributions.length - 1; index >= 0; index--) {
-		const contribution = contributions[index]!;
-		if (contribution.record !== record) continue;
-		if (contribution.scope === 'setup') {
-			contributions.splice(index, 1);
-			continue;
-		}
-		contribution.active = false;
-	}
-}
-
-function cleanupScopedContributions<T extends { record: PluginRuntimeRecord; scope: PluginEventContributionScope }>(
-	contributions: T[],
-	record: PluginRuntimeRecord,
-) {
-	for (let index = contributions.length - 1; index >= 0; index--) {
-		const contribution = contributions[index]!;
-		if (contribution.record === record && contribution.scope !== 'register') contributions.splice(index, 1);
-	}
-}
-
-function removeContribution<T>(contributions: T[], contribution: T) {
-	const index = contributions.indexOf(contribution);
-	if (index !== -1) contributions.splice(index, 1);
-}
 
 function declaresPluginRequirement(record: PluginRuntimeRecord, owner: PluginRuntimeRecord) {
 	const requirement = `plugin:${owner.identity}`;

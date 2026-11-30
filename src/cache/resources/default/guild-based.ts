@@ -11,8 +11,8 @@ export class GuildBasedResource<T = any, S = any> {
 		readonly client: UsingClient,
 	) {}
 
-	//@ts-expect-error
-	filter(data: any, id: string, guild_id: string, from: CacheFrom) {
+	/** Decides whether an entry is cached. Override it in a subclass to skip entries. */
+	filter(_data: S, _id: string, _guild_id: string, _from: CacheFrom): boolean {
 		return true;
 	}
 
@@ -50,31 +50,13 @@ export class GuildBasedResource<T = any, S = any> {
 	set(from: CacheFrom, __keys: string, guild: string, data: S): ReturnCache<void>;
 	set(from: CacheFrom, __keys: [string, S][], guild: string): ReturnCache<void>;
 	set(from: CacheFrom, __keys: string | [string, S][], guild: string, data?: S): ReturnCache<void> {
-		const keys = (Array.isArray(__keys) ? __keys : [[__keys, data]]).filter(x =>
-			this.filter(x[1], x[0] as string, guild, from),
-		) as [string, any][];
-
-		if (!keys.length) return fakePromise(undefined).then(() => {}) as void;
-
-		const relationship = this.hashId(guild);
-		return this.adapter.bulkSet(
-			keys.map(([key, value]) => [this.hashGuildId(guild, key), this.parse(value, key, guild), [relationship, key]]),
-		) as void;
+		return writeEntries(this, 'bulkSet', from, __keys, guild, data);
 	}
 
 	patch(from: CacheFrom, __keys: string, guild: string, data: S): ReturnCache<void>;
 	patch(from: CacheFrom, __keys: [string, any][], guild: string): ReturnCache<void>;
 	patch(from: CacheFrom, __keys: string | [string, any][], guild: string, data?: any): ReturnCache<void> {
-		const keys = (Array.isArray(__keys) ? __keys : [[__keys, data]]).filter(x =>
-			this.filter(x[1], x[0], guild, from),
-		) as [string, any][];
-
-		if (!keys.length) return fakePromise(undefined).then(() => {}) as void;
-
-		const relationship = this.hashId(guild);
-		return this.adapter.bulkPatch(
-			keys.map(([key, value]) => [this.hashGuildId(guild, key), this.parse(value, key, guild), [relationship, key]]),
-		) as void;
+		return writeEntries(this, 'bulkPatch', from, __keys, guild, data);
 	}
 
 	remove(id: string | string[], guild: string) {
@@ -121,4 +103,28 @@ export class GuildBasedResource<T = any, S = any> {
 	flush(guild: '*' | (string & {})) {
 		return fakePromise(this.keys(guild)).then(keys => this.adapter.bulkRemove(keys));
 	}
+}
+
+function writeEntries(
+	resource: GuildBasedResource<any, any>,
+	method: 'bulkSet' | 'bulkPatch',
+	from: CacheFrom,
+	__keys: string | [string, any][],
+	guild: string,
+	data?: any,
+): ReturnCache<void> {
+	const keys = (Array.isArray(__keys) ? __keys : [[__keys, data]]).filter(x =>
+		resource.filter(x[1], x[0] as string, guild, from),
+	) as [string, any][];
+
+	if (!keys.length) return fakePromise(undefined).then(() => {}) as void;
+
+	const relationship = resource.hashId(guild);
+	return resource.adapter[method](
+		keys.map(([key, value]) => [
+			resource.hashGuildId(guild, key),
+			resource.parse(value, key, guild),
+			[relationship, key],
+		]),
+	) as void;
 }

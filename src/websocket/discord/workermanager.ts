@@ -1,5 +1,4 @@
 import cluster, { type Worker as ClusterWorker } from 'node:cluster';
-import { randomUUID, type UUID } from 'node:crypto';
 import type { Worker as WorkerThreadsWorker } from 'node:worker_threads';
 import {
 	ApiHandler,
@@ -28,16 +27,16 @@ import { DynamicBucket } from '../structures';
 import { ConnectQueue } from '../structures/timeout';
 import { Heartbeater, type WorkerHeartbeaterMessages } from './heartbeater';
 import type { ShardData, ShardOptions, WorkerData, WorkerManagerOptions } from './shared';
-import {
-	WORKER_TIMEOUT_MS,
-	type WorkerHotReloadAck,
-	type WorkerHotReloadRequestOptions,
-	type WorkerInfo,
-	type WorkerMessages,
-	type WorkerRequestHotReload,
-	type WorkerShardInfo,
+import type {
+	WorkerHotReloadAck,
+	WorkerHotReloadRequestOptions,
+	WorkerInfo,
+	WorkerMessages,
+	WorkerRequestHotReload,
+	WorkerShardInfo,
 } from './worker';
 import { deserializeWorkerError, serializeWorkerError } from './worker-errors';
+import { createRequestNonce, resolveWorkerRequest, sendWorkerRequest } from './worker-requests';
 
 type WorkerManagerConstructorOptionalKeys = 'token' | 'intents' | 'info' | 'handlePayload' | 'handleWorkerMessage';
 type WorkerManagerConstructorOptions = WorkerManagerOptions extends infer Options
@@ -637,38 +636,18 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 				break;
 			case 'RESULT_PAYLOAD':
 			case 'HOT_RELOAD_ACK':
-				{
-					const resultPayload = this.promises.get(message.nonce);
-					if (!resultPayload) {
-						return;
-					}
-					this.promises.delete(message.nonce);
-					clearTimeout(resultPayload.timeout);
-					resultPayload.resolve(message.type === 'HOT_RELOAD_ACK' ? message : true);
-				}
+				resolveWorkerRequest(this.promises, message.nonce, message.type === 'HOT_RELOAD_ACK' ? message : true);
 				break;
 			case 'SHARD_INFO':
 				{
 					const { nonce, type, ...data } = message;
-					const shardInfo = this.promises.get(nonce);
-					if (!shardInfo) {
-						return;
-					}
-					this.promises.delete(nonce);
-					clearTimeout(shardInfo.timeout);
-					shardInfo.resolve(data);
+					resolveWorkerRequest(this.promises, nonce, data);
 				}
 				break;
 			case 'WORKER_INFO':
 				{
 					const { nonce, type, ...data } = message;
-					const workerInfo = this.promises.get(nonce);
-					if (!workerInfo) {
-						return;
-					}
-					this.promises.delete(nonce);
-					clearTimeout(workerInfo.timeout);
-					workerInfo.resolve(data);
+					resolveWorkerRequest(this.promises, nonce, data);
 				}
 				break;
 			case 'WORKER_READY':
@@ -723,20 +702,11 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 				}
 				break;
 			case 'EVAL_RESPONSE':
-				{
-					const { nonce, response } = message;
-					const evalResponse = this.promises.get(nonce);
-					if (!evalResponse) {
-						return;
-					}
-					this.promises.delete(nonce);
-					clearTimeout(evalResponse.timeout);
-					evalResponse.resolve(response);
-				}
+				resolveWorkerRequest(this.promises, message.nonce, message.response);
 				break;
 			case 'EVAL_TO_WORKER':
 				{
-					const nonce = this.generateNonce();
+					const nonce = createRequestNonce(this.promises);
 					const target = {
 						nonce,
 						func: message.func,
@@ -747,7 +717,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					// A replacement can evaluate itself from a readiness handler before it is promoted.
 					const evaluateSelf =
 						standby && this.switchingWorkerId === message.workerId && message.toWorkerId === message.workerId;
-					const response = await this.sendRequest(nonce, 'Worker evaluation', () =>
+					const response = await sendWorkerRequest(this.promises, nonce, 'Worker evaluation', () =>
 						evaluateSelf
 							? this.postToInstance(message.toWorkerId, generation, target)
 							: this.postMessage(message.toWorkerId, target),
@@ -769,52 +739,6 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		}
 	}
 
-	private generateNonce(): UUID {
-		const uuid = randomUUID();
-		if (this.promises.has(uuid)) return this.generateNonce();
-		return uuid;
-	}
-
-	private generateSendPromise<T = unknown>(
-		nonce: string,
-		operation = 'Worker request',
-		timeoutMs = WORKER_TIMEOUT_MS,
-	): Promise<T> {
-		return new Promise<T>((res, rej) => {
-			const timeout = setTimeout(() => {
-				this.promises.delete(nonce);
-				rej(
-					new SeyfertError('WORKER_TIMEOUT', {
-						metadata: { nonce, operation, detail: `${operation} timed out (nonce: ${nonce}).` },
-					}),
-				);
-			}, timeoutMs);
-			this.promises.set(nonce, { resolve: res, timeout });
-		});
-	}
-
-	private async sendRequest<T>(
-		nonce: string,
-		operation: string,
-		send: () => Awaitable<unknown>,
-		timeoutMs?: number,
-		interrupted?: Promise<never>,
-	): Promise<T> {
-		const response = this.generateSendPromise<T>(nonce, operation, timeoutMs);
-		try {
-			const request = Promise.all([response, send()]);
-			const [result] = await (interrupted ? Promise.race([request, interrupted]) : request);
-			return result;
-		} catch (error) {
-			const pending = this.promises.get(nonce);
-			if (pending) {
-				this.promises.delete(nonce);
-				clearTimeout(pending.timeout);
-			}
-			throw error;
-		}
-	}
-
 	async send(data: GatewaySendPayload, shardId: number) {
 		const workerId = this.calculateWorkerId(shardId);
 		const worker = this.has(workerId);
@@ -826,9 +750,9 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		const payload = await this.resolveSendPayload(shardId, data);
 		if (!payload) return false;
 
-		const nonce = this.generateNonce();
+		const nonce = createRequestNonce(this.promises);
 
-		return this.sendRequest<true>(nonce, 'Shard payload send', () =>
+		return sendWorkerRequest<true>(this.promises, nonce, 'Shard payload send', () =>
 			this.postMessage(workerId, {
 				type: 'SEND_PAYLOAD',
 				shardId,
@@ -852,9 +776,9 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 			throw this.createWorkerNotFoundError(workerId);
 		}
 
-		const nonce = this.generateNonce();
+		const nonce = createRequestNonce(this.promises);
 
-		return this.sendRequest<WorkerShardInfo>(nonce, 'Shard info request', () =>
+		return sendWorkerRequest<WorkerShardInfo>(this.promises, nonce, 'Shard info request', () =>
 			this.postMessage(workerId, { shardId, nonce, type: 'SHARD_INFO' } satisfies ManagerRequestShardInfo),
 		);
 	}
@@ -866,9 +790,9 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 			throw this.createWorkerNotFoundError(workerId);
 		}
 
-		const nonce = this.generateNonce();
+		const nonce = createRequestNonce(this.promises);
 
-		return this.sendRequest<WorkerInfo>(nonce, 'Worker info request', () =>
+		return sendWorkerRequest<WorkerInfo>(this.promises, nonce, 'Worker info request', () =>
 			this.postMessage(workerId, { nonce, type: 'WORKER_INFO' } satisfies ManagerRequestWorkerInfo),
 		);
 	}
@@ -878,8 +802,8 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		func: (_: WorkerClient & UsingClient, vars: V) => R,
 		vars: V,
 	) {
-		const nonce = this.generateNonce();
-		return this.sendRequest<R>(nonce, 'Worker request', () =>
+		const nonce = createRequestNonce(this.promises);
+		return sendWorkerRequest<R>(this.promises, nonce, 'Worker request', () =>
 			this.postMessage(workerId, {
 				type: 'EXECUTE_EVAL',
 				func: func.toString(),
@@ -1326,8 +1250,9 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		timeoutMs?: number,
 		interrupted?: Promise<never>,
 	) {
-		const nonce = this.generateNonce();
-		const ack = await this.sendRequest<WorkerHotReloadAck>(
+		const nonce = createRequestNonce(this.promises);
+		const ack = await sendWorkerRequest<WorkerHotReloadAck>(
+			this.promises,
 			nonce,
 			operation,
 			() => this.postToInstance(workerId, generation, { ...body, nonce } as ManagerMessages),

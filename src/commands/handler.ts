@@ -1,7 +1,14 @@
 import { promises } from 'node:fs';
 import { dirname } from 'node:path';
 import type { HandlerReloadResult, Logger, NulleableCoalising, OmitInsert } from '../common';
-import { BaseHandler, isCloudflareWorker, magicImport, SeyfertError } from '../common';
+import {
+	assertReloadSupported,
+	BaseHandler,
+	importForReload,
+	reloadEachFile,
+	replaceFileEntries,
+	SeyfertError,
+} from '../common';
 import { PermissionsBitField } from '../structures/extra/Permissions';
 import {
 	type APIApplicationCommandAttachmentOption,
@@ -40,11 +47,7 @@ export class CommandHandler extends BaseHandler {
 	}
 
 	async reload(resolve: string | Command) {
-		if (isCloudflareWorker()) {
-			throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
-				metadata: { detail: 'Reload in Cloudflare worker is not supported' },
-			});
-		}
+		assertReloadSupported();
 		const command = typeof resolve === 'string' ? this.values.find(x => x.name === resolve) : resolve;
 		if (!command?.__filePath) return null;
 		const filePath = command.__filePath;
@@ -71,15 +74,14 @@ export class CommandHandler extends BaseHandler {
 	 * directory is not scanned again, so the reloaded command comes back without its auto-loaded subcommands.
 	 */
 	private async reloadFile(filePath: string) {
-		delete require.cache[require.resolve(filePath)];
-		const imported = await magicImport(filePath);
-		// Preserve direct CommonJS exports for files registered before the handler sees them.
-		const direct =
-			typeof imported === 'function' ||
-			imported instanceof Command ||
-			imported instanceof ContextMenuCommand ||
-			imported instanceof EntryPointCommand;
-		const file = direct && imported.default == null ? { ...imported, default: imported } : (imported ?? {});
+		const { file } = await importForReload(
+			filePath,
+			imported =>
+				typeof imported === 'function' ||
+				imported instanceof Command ||
+				imported instanceof ContextMenuCommand ||
+				imported instanceof EntryPointCommand,
+		);
 		const options = (this.client as PluginCommandLoadOptionsProvider).createPluginCommandLoadOptions?.() ?? {};
 		const commands: (Command | ContextMenuCommand | EntryPointCommand)[] = [];
 		let exported = 0;
@@ -118,17 +120,13 @@ export class CommandHandler extends BaseHandler {
 			throw new SeyfertError('RELOAD_EMPTY', { metadata: { path: filePath } });
 		}
 
-		const index = this.values.findIndex(x => x.__filePath === filePath);
-		for (let i = this.values.length - 1; i >= 0; i--) {
-			if (this.values[i].__filePath === filePath) this.values.splice(i, 1);
-		}
 		if (this.entryPoint?.__filePath === filePath) this.entryPoint = null;
 		const reloaded: (Command | ContextMenuCommand)[] = [];
 		for (const prepared of commands) {
 			if ('handler' in prepared && prepared.handler) this.entryPoint = prepared as EntryPointCommand;
 			else reloaded.push(prepared as Command | ContextMenuCommand);
 		}
-		this.values.splice(index === -1 ? this.values.length : index, 0, ...reloaded);
+		replaceFileEntries(this.values, filePath, reloaded);
 		return { commands, exported };
 	}
 
@@ -137,31 +135,9 @@ export class CommandHandler extends BaseHandler {
 	 * Failed files keep their previous commands. With `stopIfFail`, it stops at the first failed file and throws a
 	 * `RELOAD_FAILED` error carrying the report instead of returning it.
 	 */
-	async reloadFiles(stopIfFail = true): Promise<HandlerReloadResult> {
-		if (isCloudflareWorker()) {
-			throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
-				metadata: { detail: 'Reload in Cloudflare worker is not supported' },
-			});
-		}
-		const result: HandlerReloadResult = { reloaded: [], failed: [] };
+	reloadFiles(stopIfFail = true): Promise<HandlerReloadResult> {
 		const files = new Set([...this.values, this.entryPoint].flatMap(x => (x?.__filePath ? [x.__filePath] : [])));
-		for (const path of files) {
-			try {
-				await this.reloadFile(path);
-				result.reloaded.push(path);
-			} catch (error) {
-				result.failed.push({ path, error });
-				if (stopIfFail) break;
-				this.logger.warn('Command file could not be reloaded; keeping its previous commands', path, error);
-			}
-		}
-		if (stopIfFail && result.failed.length) {
-			throw new SeyfertError('RELOAD_FAILED', {
-				metadata: { ...result, detail: `${result.failed.length} command file(s) could not be reloaded.` },
-				cause: result.failed[0].error,
-			});
-		}
-		return result;
+		return reloadEachFile(this.logger, files, path => this.reloadFile(path), stopIfFail, 'command');
 	}
 
 	async reloadAll(stopIfFail = true) {

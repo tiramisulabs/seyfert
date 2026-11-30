@@ -12,12 +12,14 @@ import { BaseCommand, type MiddlewareStage, type ResolvedRegisteredMiddlewares, 
 import { middlewareStages } from '../commands/applications/middlewares';
 import type { FileLoaded } from '../commands/handler';
 import {
+	assertReloadSupported,
 	BaseHandler,
 	type HandlerReloadResult,
-	isCloudflareWorker,
+	importForReload,
 	type Logger,
-	magicImport,
 	type OnFailCallback,
+	reloadEachFile,
+	replaceFileEntries,
 	SeyfertError,
 } from '../common';
 import type { ComponentInteraction, ModalSubmitInteraction, StringSelectMenuInteraction } from '../structures';
@@ -336,11 +338,7 @@ export class ComponentHandler extends BaseHandler {
 
 	async reload(path: string) {
 		if (!this.client.components) return;
-		if (isCloudflareWorker()) {
-			throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
-				metadata: { detail: 'Reload in Cloudflare worker is not supported' },
-			});
-		}
+		assertReloadSupported();
 		const component = this.client.components.commands.find(
 			x =>
 				x.__filePath?.endsWith(`${path}.js`) ||
@@ -366,12 +364,11 @@ export class ComponentHandler extends BaseHandler {
 	 * import or exports nothing loadable keeps its previous entries.
 	 */
 	private async reloadFile(filePath: string) {
-		delete require.cache[require.resolve(filePath)];
-		const imported = await magicImport(filePath);
-		// Preserve direct CommonJS exports for files registered before the handler sees them.
-		const direct =
-			typeof imported === 'function' || imported instanceof ComponentCommand || imported instanceof ModalCommand;
-		const file = direct && imported.default == null ? { ...imported, default: imported } : (imported ?? {});
+		const { imported, file } = await importForReload(
+			filePath,
+			imported =>
+				typeof imported === 'function' || imported instanceof ComponentCommand || imported instanceof ModalCommand,
+		);
 		const options = (this.client as PluginComponentLoadOptionsProvider).createPluginComponentLoadOptions?.() ?? {};
 		const components: ComponentCommands[] = [];
 		let exported = 0;
@@ -392,11 +389,7 @@ export class ComponentHandler extends BaseHandler {
 		if (!exported) {
 			throw new SeyfertError('RELOAD_EMPTY', { metadata: { path: filePath } });
 		}
-		const index = this.commands.findIndex(x => x.__filePath === filePath);
-		for (let i = this.commands.length - 1; i >= 0; i--) {
-			if (this.commands[i].__filePath === filePath) this.commands.splice(i, 1);
-		}
-		this.commands.splice(index === -1 ? this.commands.length : index, 0, ...components);
+		replaceFileEntries(this.commands, filePath, components);
 		return { imported: imported.default ?? imported, components };
 	}
 
@@ -405,31 +398,9 @@ export class ComponentHandler extends BaseHandler {
 	 * Failed files keep their previous components. With `stopIfFail`, it stops at the first failed file and throws a
 	 * `RELOAD_FAILED` error carrying the report instead of returning it.
 	 */
-	async reloadFiles(stopIfFail = true): Promise<HandlerReloadResult> {
-		if (isCloudflareWorker()) {
-			throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
-				metadata: { detail: 'Reload in Cloudflare worker is not supported' },
-			});
-		}
-		const result: HandlerReloadResult = { reloaded: [], failed: [] };
+	reloadFiles(stopIfFail = true): Promise<HandlerReloadResult> {
 		const files = new Set(this.commands.flatMap(x => (x.__filePath ? [x.__filePath] : [])));
-		for (const path of files) {
-			try {
-				await this.reloadFile(path);
-				result.reloaded.push(path);
-			} catch (error) {
-				result.failed.push({ path, error });
-				if (stopIfFail) break;
-				this.logger.warn('Component file could not be reloaded; keeping its previous components', path, error);
-			}
-		}
-		if (stopIfFail && result.failed.length) {
-			throw new SeyfertError('RELOAD_FAILED', {
-				metadata: { ...result, detail: `${result.failed.length} component file(s) could not be reloaded.` },
-				cause: result.failed[0].error,
-			});
-		}
-		return result;
+		return reloadEachFile(this.logger, files, path => this.reloadFile(path), stopIfFail, 'component');
 	}
 
 	async reloadAll(stopIfFail = true) {

@@ -10,7 +10,7 @@ import type {
 	SeyfertChoice,
 } from '../..';
 import type { Attachment } from '../../builders';
-import { runPluginMiddlewareWrappers } from '../../client/plugins';
+import { runPluginMiddlewareWrappers } from '../../client/plugins/runtime';
 import type { PluginMiddlewareDenialMetadata } from '../../client/plugins/types';
 import type {
 	GuildMemberStructure,

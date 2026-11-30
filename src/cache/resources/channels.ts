@@ -1,21 +1,11 @@
 import { fakePromise } from '../../common/it/fake-promise';
 import { type AllChannels, channelFrom } from '../../structures';
 import type { APIChannel } from '../../types';
-import type { CacheFrom, ReturnCache } from '../index';
+import type { ReturnCache } from '../index';
 import { GuildRelatedResource } from './default/guild-related';
 
 export class Channels extends GuildRelatedResource<any, APIChannel> {
 	namespace = 'channel';
-
-	//@ts-expect-error
-	filter(data: APIChannel, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
-
-	parse(data: APIChannel, id: string, guild_id: string) {
-		const { permission_overwrites, ...rest } = super.parse(data, id, guild_id);
-		return rest;
-	}
 
 	override get(id: string): ReturnCache<AllChannels | undefined> {
 		return fakePromise(super.get(id)).then(rawChannel =>

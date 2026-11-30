@@ -6,11 +6,6 @@ import { GuildBasedResource } from './default/guild-based';
 export class Members extends GuildBasedResource<any, APIGuildMember> {
 	namespace = 'member';
 
-	//@ts-expect-error
-	filter(data: APIGuildMember, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
-
 	override parse(data: any, key: string, guild_id: string) {
 		const { user, ...rest } = super.parse(data, data.user?.id ?? key, guild_id);
 		return rest;

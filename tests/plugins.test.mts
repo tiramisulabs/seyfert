@@ -2,14 +2,12 @@ import { assert, describe, test } from 'vitest';
 import { BaseClient, type BaseClientOptions } from '../lib/client/base';
 import {
 	type ResolvedPluginList,
-	resolveClientPlugins,
 	type SeyfertPlugin,
 	SeyfertPluginAggregateError,
 	type SeyfertPluginClient,
 	SeyfertPluginError,
-	setupClientPlugins,
-	teardownClientPlugins,
 } from '../lib/client/plugins';
+import { resolveClientPlugins, setupClientPlugins, teardownClientPlugins } from '../lib/client/plugins/runtime';
 import { Command, SubCommand } from '../lib/commands';
 import { HandleCommand } from '../lib/commands/handle';
 import { SeyfertError } from '../lib/common';

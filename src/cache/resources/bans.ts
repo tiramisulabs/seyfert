@@ -1,15 +1,10 @@
-import type { CacheFrom, ReturnCache } from '../..';
+import type { ReturnCache } from '../..';
 import { type GuildBanStructure, Transformers } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APIBan, GatewayGuildBanModifyDispatchData } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
 export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchData | APIBan> {
 	namespace = 'ban';
-
-	//@ts-expect-error
-	filter(data: APIBan, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override parse(data: any, key: string, guild_id: string) {
 		const { user, ...rest } = super.parse(data, data.user?.id ?? key, guild_id);
