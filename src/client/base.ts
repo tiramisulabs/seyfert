@@ -1165,8 +1165,8 @@ export class BaseClient {
 		 * for development; omit it to upload globally.
 		 *
 		 * Limits:
-		 * - The global scope is not written or cleared. Commands already registered globally stay and show up twice
-		 *   in the guild; the client warns about the ones `cachePath` records as global.
+		 * - The global scope is not written or cleared. Commands already registered globally stay, and the ones also
+		 *   sent to the guild show up twice there; the client warns about those when `cachePath` records them.
 		 * - The entry point command is not uploaded, because Discord only accepts it globally.
 		 * - The commands are guild commands there, so they are not available in DMs or user installs: Discord applies
 		 *   `contexts` and `integrationTypes` to global commands only.
