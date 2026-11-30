@@ -624,16 +624,29 @@ export class HandleCommand {
 		return guildId ? command.guildId.includes(guildId) : false;
 	}
 
+	/**
+	 * Resolves the command behind an application command interaction, among the commands with its name and, when
+	 * `data.type` is given, its type. Commands ignored for slash only count when none of the others match.
+	 *
+	 * `data.guild_id` is the guild the command is registered in, absent for a global command. A command declared for
+	 * that guild wins; otherwise a command without `guildId` matches, which is how commands registered through
+	 * `uploadCommands({ guildId })` are found. A command declared for other guilds never matches a guild command,
+	 * and only matches a global one when no command without `guildId` does.
+	 */
 	getCommand<T extends Command | ContextMenuCommand | EntryPointCommand>(data: {
 		guild_id?: string;
 		name: string;
+		type?: ApplicationCommandType;
 	}): T | undefined {
-		return this.client.commands.values.find(command => {
-			if (data.guild_id) {
-				return command.guildId?.includes(data.guild_id) && command.name === data.name;
-			}
-			return command.name === data.name;
-		}) as T;
+		const named = this.client.commands.values.filter(
+			command => command.name === data.name && (data.type === undefined || command.type === data.type),
+		);
+		const uploaded = named.filter(command => !('ignore' in command) || command.ignore !== IgnoreCommand.Slash);
+		const candidates = uploaded.length ? uploaded : named;
+		const unscoped = candidates.find(command => !command.guildId?.length);
+		if (!data.guild_id) return (unscoped ?? candidates[0]) as T | undefined;
+		const guildId = data.guild_id;
+		return (candidates.find(command => command.guildId?.includes(guildId)) ?? unscoped) as T | undefined;
 	}
 
 	/**

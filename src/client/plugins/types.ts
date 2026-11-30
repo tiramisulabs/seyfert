@@ -163,12 +163,23 @@ export interface PluginLoadedMetadata<TKind extends 'commands' | 'components', T
 	};
 }
 
+/** What `uploadCommands()` did with one scope: the global one, or one guild. */
 export interface PluginUploadCommandsMetadata {
 	applicationId: string;
 	cachePath?: string;
+	/** Commands the scope holds in this upload, sent or not; `0` for a `redirected` scope, which gets none. */
 	commands: number;
+	/** The guild of a `guild` scope. */
 	guildId?: string;
-	reason: 'cache-hit' | 'cache-miss' | 'forced';
+	/**
+	 * Why the scope was uploaded or skipped:
+	 * - `forced`: uploaded, no `cachePath` to compare with.
+	 * - `cache-miss`: uploaded, the cache records other commands for it or does not exist yet.
+	 * - `cache-hit`: skipped, the cache already records these commands.
+	 * - `redirected`: skipped, only for the global scope when `uploadCommands({ guildId })` sent its commands to
+	 *   guilds instead. What is registered globally was left as it is, which is not the same as being up to date.
+	 */
+	reason: 'cache-hit' | 'cache-miss' | 'forced' | 'redirected';
 	scope: 'global' | 'guild';
 	status: 'skipped' | 'uploaded';
 }

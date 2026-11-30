@@ -290,20 +290,31 @@ export class CommandHandler extends BaseHandler {
 		return false;
 	}
 
-	async shouldUpload(file: string, guildId?: string) {
-		const values = this.values.filter(x => {
-			if ('ignore' in x && x.ignore === IgnoreCommand.Slash) return false;
-			if (!guildId) return !x.guildId;
+	/**
+	 * Tells whether a scope has to be uploaded again, comparing its commands with the ones the cache file recorded
+	 * for it. `commands` are the commands expected in the scope and default to the ones declared for it;
+	 * `uploadCommands({ guildId })` passes them because it registers commands without a `guildId` in a guild. A
+	 * missing cache file is created, but with `commands` it stays empty and recording the upload is left to the caller.
+	 */
+	async shouldUpload(file: string, guildId?: string, commands?: readonly (Command | ContextMenuCommand)[]) {
+		const values =
+			commands ??
+			this.values.filter(x => {
+				if ('ignore' in x && x.ignore === IgnoreCommand.Slash) return false;
+				if (!guildId) return !x.guildId?.length;
 
-			return x.guildId?.includes(guildId);
-		});
+				return x.guildId?.includes(guildId);
+			});
 		if (
 			!(await promises.access(file).then(
 				() => true,
 				() => false,
 			))
 		) {
-			await promises.writeFile(file, JSON.stringify(values.map(x => x.toJSON())));
+			// With explicit commands the caller records the upload once it is done, so nothing is recorded yet. Writing
+			// them here would list them under every scope they are declared for and hide the upload still pending in a
+			// guild checked afterwards.
+			await promises.writeFile(file, JSON.stringify(commands ? [] : values.map(x => x.toJSON())));
 			return true;
 		}
 
@@ -313,7 +324,7 @@ export class CommandHandler extends BaseHandler {
 				| ReturnType<ContextMenuCommand['toJSON']>
 			)[]
 		).filter(x => {
-			if (!guildId) return !x.guild_id;
+			if (!guildId) return !x.guild_id?.length;
 			return x.guild_id?.includes(guildId);
 		});
 

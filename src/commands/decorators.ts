@@ -38,6 +38,10 @@ export interface DecoratorDeclareOptions {
 	description: string;
 	botPermissions?: PermissionStrings;
 	defaultMemberPermissions?: PermissionStrings;
+	/**
+	 * Guilds the command belongs to: it is registered in each of them instead of globally. To put every command in
+	 * a development server for a while, leave this out and use `client.uploadCommands({ guildId })` instead.
+	 */
 	guildId?: readonly string[];
 	nsfw?: boolean;
 	integrationTypes?: (keyof typeof ApplicationIntegrationType)[] | ApplicationIntegrationType[];

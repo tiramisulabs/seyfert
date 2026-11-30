@@ -99,6 +99,37 @@ class DuplicatePing extends Command {
 	run() {}
 }
 
+class GlobalEcho extends Command {
+	name = 'global-echo';
+	description = 'Global echo';
+	run() {}
+}
+
+class GuildOnly extends Command {
+	name = 'guild-only';
+	description = 'Guild only';
+	run() {}
+}
+
+function captureCommandUploads(client: BaseClient) {
+	const uploaded: unknown[] = [];
+	client.rest = {
+		proxy: {
+			applications: (applicationId: string) => ({
+				commands: {
+					put: (data: unknown) => uploaded.push({ applicationId, data, scope: 'global' }),
+				},
+				guilds: (guildId: string) => ({
+					commands: {
+						put: (data: unknown) => uploaded.push({ applicationId, data, guildId, scope: 'guild' }),
+					},
+				}),
+			}),
+		},
+	} as never;
+	return { uploaded };
+}
+
 class PluginButton extends ComponentCommand {
 	componentType = 'Button' as const;
 	customId = 'plugin-button';
@@ -435,6 +466,127 @@ describe('plugin api v3', () => {
 		await client.uploadCommands({ applicationId: 'app', cachePath });
 
 		expect(uploaded).toEqual([{ applicationId: 'app', data: { body: [] }, guildId: 'guild-1', scope: 'guild' }]);
+	});
+
+	test('uploads commands without guildId to the requested guild and leaves the global scope alone', async () => {
+		const client = createBaseClient();
+		const { uploaded } = captureCommandUploads(client);
+		const scopedPing = new DuplicatePing();
+		scopedPing.guildId = ['dev-guild'];
+		const other = new GuildOnly();
+		other.guildId = ['guild-1'];
+		client.commands.values = [new PluginPing(), scopedPing, new GlobalEcho(), other];
+
+		const events: unknown[] = [];
+		(client as unknown as { events: unknown }).events = {
+			runCustom: (_name: string, metadata: unknown) => events.push(metadata),
+		};
+
+		await client.uploadCommands({ applicationId: 'app', guildId: 'dev-guild' });
+
+		expect(events).toEqual([
+			{ applicationId: 'app', commands: 0, reason: 'redirected', scope: 'global', status: 'skipped' },
+			expect.objectContaining({ commands: 2, guildId: 'dev-guild', reason: 'forced', status: 'uploaded' }),
+			expect.objectContaining({ commands: 1, guildId: 'guild-1', reason: 'forced', status: 'uploaded' }),
+		]);
+		expect(uploaded).toEqual([
+			{
+				applicationId: 'app',
+				data: {
+					body: [
+						expect.objectContaining({ name: 'plugin-ping', description: 'Duplicate ping' }),
+						expect.objectContaining({ name: 'global-echo' }),
+					],
+				},
+				guildId: 'dev-guild',
+				scope: 'guild',
+			},
+			{
+				applicationId: 'app',
+				data: { body: [expect.objectContaining({ name: 'guild-only' })] },
+				guildId: 'guild-1',
+				scope: 'guild',
+			},
+		]);
+	});
+
+	test('remembers a requested guild when a later scope fails to upload', async () => {
+		const client = createBaseClient();
+		const { uploaded } = captureCommandUploads(client);
+		const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-upload-'));
+		tempDirs.push(dir);
+		const cachePath = join(dir, 'commands.json');
+		const other = new GuildOnly();
+		other.guildId = ['guild-1'];
+		client.commands.values = [new PluginPing(), other];
+		const proxy = client.rest.proxy;
+		client.rest = {
+			proxy: {
+				applications: (applicationId: string) => ({
+					...proxy.applications(applicationId),
+					guilds: (guildId: string) =>
+						guildId === 'guild-1'
+							? { commands: { put: () => Promise.reject(new Error('rejected')) } }
+							: proxy.applications(applicationId).guilds(guildId),
+				}),
+			},
+		} as never;
+
+		await expect(client.uploadCommands({ applicationId: 'app', cachePath, guildId: 'dev-guild' })).rejects.toThrow(
+			'rejected',
+		);
+		client.rest = { proxy } as never;
+		uploaded.length = 0;
+		await client.uploadCommands({ applicationId: 'app', cachePath });
+
+		expect(uploaded).toContainEqual({ applicationId: 'app', data: { body: [] }, guildId: 'dev-guild', scope: 'guild' });
+	});
+
+	test('rejects an empty guild list instead of uploading globally', async () => {
+		const client = createBaseClient();
+		const { uploaded } = captureCommandUploads(client);
+		client.commands.values = [new PluginPing()];
+
+		for (const guildId of [[], [''], '']) {
+			await expect(client.uploadCommands({ applicationId: 'app', guildId })).rejects.toMatchObject({
+				code: 'BAD_OPTION',
+				metadata: { received: guildId },
+			});
+		}
+		expect(uploaded).toEqual([]);
+	});
+
+	test('tracks commands uploaded to a requested guild in the upload cache', async () => {
+		const client = createBaseClient();
+		const { uploaded } = captureCommandUploads(client);
+		const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-upload-'));
+		tempDirs.push(dir);
+		const cachePath = join(dir, 'commands.json');
+		client.commands.values = [new PluginPing()];
+		const ping = { body: [expect.objectContaining({ name: 'plugin-ping' })] };
+		const devGuild = { applicationId: 'app', guildId: 'dev-guild', scope: 'guild' };
+		const upload = async (guildId?: string[]) => {
+			uploaded.length = 0;
+			await client.uploadCommands({ applicationId: 'app', cachePath, ...(guildId ? { guildId } : {}) });
+			return [...uploaded];
+		};
+		const warn = vi.spyOn(client.logger, 'warn').mockImplementation(() => {});
+
+		expect(await upload()).toEqual([{ applicationId: 'app', data: ping, scope: 'global' }]);
+		expect(warn).not.toHaveBeenCalled();
+		expect(await upload(['dev-guild'])).toEqual([{ ...devGuild, data: ping }]);
+		// The command is now registered both globally and in the guild.
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(await upload(['dev-guild'])).toEqual([]);
+		// The global scope was not written in between, so it is still up to date and only the guild is cleared.
+		expect(await upload()).toEqual([{ ...devGuild, data: { body: [] } }]);
+
+		expect(await upload(['dev-guild'])).toEqual([{ ...devGuild, data: ping }]);
+		client.commands.values = [];
+		expect(await upload()).toEqual([
+			{ applicationId: 'app', data: { body: [] }, scope: 'global' },
+			{ ...devGuild, data: { body: [] } },
+		]);
 	});
 
 	test('keeps component and modal customId identity separate', async () => {

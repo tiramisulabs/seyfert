@@ -34,8 +34,8 @@ import {
 	ApplicationShorter,
 	assertString,
 	ChannelShorter,
+	createValidationMetadata,
 	EmojiShorter,
-	filterSplit,
 	GuildShorter,
 	InteractionShorter,
 	InvitesShorter,
@@ -1063,8 +1063,12 @@ export class BaseClient {
 		});
 	}
 
-	private async shouldUploadCommands(cachePath: string, guildId?: string) {
-		const should = await this.commands.shouldUpload(cachePath, guildId);
+	private async shouldUploadCommands(
+		cachePath: string,
+		guildId: string | undefined,
+		commands: readonly (Command | ContextMenuCommand)[],
+	) {
+		const should = await this.commands.shouldUpload(cachePath, guildId, commands);
 		this.logger.debug(
 			should
 				? `[${guildId ?? 'global'}] Change(s) detected, uploading commands`
@@ -1073,102 +1077,235 @@ export class BaseClient {
 		return should;
 	}
 
-	private syncCachePath(cachePath: string) {
-		return promises.writeFile(
-			cachePath,
-			JSON.stringify(
-				this.commands.values
-					.filter(cmd => !('ignore' in cmd) || cmd.ignore !== IgnoreCommand.Slash)
-					.map(x => x.toJSON()),
-			),
-		);
+	/**
+	 * Records what each scope holds, which is what the next upload compares against. `settled` are the scopes this
+	 * upload wrote or found up to date, `null` being the global one; every other scope keeps its cached entries. A
+	 * command is recorded under the guilds it was registered in, which for `uploadCommands({ guildId })` are not the
+	 * ones it declares.
+	 */
+	private syncCachePath(
+		cachePath: string,
+		settled: ReadonlyMap<string | null, readonly (Command | ContextMenuCommand)[]>,
+		cached: readonly { guild_id?: string | readonly string[] | null }[],
+	) {
+		const cache: unknown[] = [];
+		for (const entry of cached) {
+			const guilds = typeof entry.guild_id === 'string' ? [entry.guild_id] : (entry.guild_id ?? []);
+			if (!guilds.length) {
+				if (!settled.has(null)) cache.push(entry);
+				continue;
+			}
+			const pending = guilds.filter(guildId => !settled.has(guildId));
+			if (pending.length) cache.push({ ...entry, guild_id: pending });
+		}
+		const registeredIn = new Map<Command | ContextMenuCommand, string[]>();
+		for (const [guildId, commands] of settled) {
+			for (const command of commands) {
+				if (guildId === null) cache.push({ ...command.toJSON(), guild_id: undefined });
+				else registeredIn.set(command, [...(registeredIn.get(command) ?? []), guildId]);
+			}
+		}
+		for (const [command, guilds] of registeredIn) cache.push({ ...command.toJSON(), guild_id: guilds });
+		return promises.writeFile(cachePath, JSON.stringify(cache));
 	}
 
-	private async cachedCommandGuilds(cachePath: string) {
+	private async readCommandsCache(cachePath: string) {
 		const guilds = new Set<string>();
+		const entries: { guild_id?: string | readonly string[] | null; name?: string; type?: number }[] = [];
 		const cached = await promises.readFile(cachePath, 'utf8').catch(() => undefined);
-		if (!cached) return guilds;
+		if (!cached) return { entries, guilds };
 		try {
-			const commands = JSON.parse(cached) as { guild_id?: string | readonly string[] | null }[];
-			for (const command of commands) {
+			for (const command of JSON.parse(cached) as typeof entries) {
 				const guildId = command.guild_id;
 				if (Array.isArray(guildId)) {
 					for (const id of guildId) guilds.add(id);
 				} else if (typeof guildId === 'string') {
 					guilds.add(guildId);
 				}
+				entries.push(command);
 			}
 		} catch {
-			return guilds;
+			return { entries: [], guilds: new Set<string>() };
 		}
-		return guilds;
+		return { entries, guilds };
 	}
 
-	async uploadCommands({ applicationId, cachePath }: { applicationId?: string; cachePath?: string } = {}) {
+	/**
+	 * Registers the loaded commands in Discord. Nothing is registered until this is called.
+	 *
+	 * Where each command goes:
+	 * - A command declared with `guildId` goes to those guilds and nowhere else, whatever is passed here.
+	 * - A command without `guildId` is global, unless `guildId` is passed here. Then it goes to those guilds instead
+	 *   and this call does not write the global scope at all.
+	 *
+	 * Pass `guildId` to try the commands in a development server without publishing them. Its limits are listed on
+	 * the option.
+	 *
+	 * ```ts
+	 * await client.uploadCommands({ guildId: '1003825077969764412', cachePath: './commands.json' });
+	 * ```
+	 *
+	 * An interaction coming from a guild command runs the command declared for that guild, or else the one without
+	 * `guildId`, so the commands sent there this way need no `guildId` of their own.
+	 *
+	 * With `cachePath`, a scope is uploaded when the file records other commands for it, or does not exist yet, and
+	 * a guild that no longer gets commands is cleared. Use the same file for uploads with and without `guildId`.
+	 *
+	 * Plugins receive one `uploadCommands` event per scope, described by `PluginUploadCommandsMetadata`.
+	 */
+	async uploadCommands({
+		applicationId,
+		cachePath,
+		guildId,
+	}: {
+		applicationId?: string;
+		cachePath?: string;
+		/**
+		 * Guild or guilds that get the commands without a `guildId` of their own, instead of the global scope. Meant
+		 * for development; omit it to upload globally.
+		 *
+		 * Limits:
+		 * - The global scope is not written or cleared. Commands already registered globally stay and show up twice
+		 *   in the guild; the client warns about the ones `cachePath` records as global.
+		 * - The entry point command is not uploaded, because Discord only accepts it globally.
+		 * - The commands are guild commands there, so they are not available in DMs or user installs: Discord applies
+		 *   `contexts` and `integrationTypes` to global commands only.
+		 * - Commands declared with `guildId` are not moved. In a guild that gets both, they replace a command with
+		 *   the same name and type.
+		 * - A later upload without it clears the guild only when it uses the same `cachePath`.
+		 * - An empty list or an empty id throws `BAD_OPTION`.
+		 */
+		guildId?: string | readonly string[];
+	} = {}) {
 		applicationId ??= await this.getRC().then(x => x.applicationId ?? this.applicationId);
 		assertString(applicationId, 'applicationId is not a string');
-
-		const commands = this.commands.values;
-		const filter = filterSplit<
-			Omit<Command | ContextMenuCommand, 'guildId'> | EntryPointCommand,
-			MakeRequired<Command | ContextMenuCommand, 'guildId'>
-		>(commands, command => ('guildId' in command ? !((command.guildId ?? []).length > 0) : true));
-
-		if (this.commands.entryPoint) {
-			filter.expect.push(this.commands.entryPoint);
-		}
-
-		const globalCommands = filter.expect
-			.filter(cmd => !('ignore' in cmd) || cmd.ignore !== IgnoreCommand.Slash)
-			.map(x => x.toJSON());
-		const shouldUploadGlobal = !cachePath || (await this.shouldUploadCommands(cachePath));
-		if (shouldUploadGlobal) {
-			await this.proxy.applications(applicationId).commands.put({
-				body: globalCommands,
+		const requested = typeof guildId === 'string' ? [guildId] : guildId;
+		if (
+			requested !== undefined &&
+			(!Array.isArray(requested) || !requested.length || requested.some(id => typeof id !== 'string' || !id))
+		) {
+			throw new SeyfertError('BAD_OPTION', {
+				metadata: createValidationMetadata('a guild id or a non-empty list of guild ids', guildId, {
+					detail: 'uploadCommands guildId has no guild to upload to; omit it to upload the commands globally',
+				}),
 			});
 		}
-		await this.emitUploadCommandsMetadata({
-			applicationId,
-			cachePath,
-			commands: globalCommands.length,
-			reason: cachePath ? (shouldUploadGlobal ? 'cache-miss' : 'cache-hit') : 'forced',
-			scope: 'global',
-			status: shouldUploadGlobal ? 'uploaded' : 'skipped',
-		});
+		const targets = new Set<string>(requested);
 
-		const guilds = new Set<string>();
-		if (cachePath) {
-			for (const guildId of await this.cachedCommandGuilds(cachePath)) guilds.add(guildId);
-		}
+		const commands = this.commands.values.filter(cmd => !('ignore' in cmd) || cmd.ignore !== IgnoreCommand.Slash);
+		const unscoped = commands.filter(cmd => !cmd.guildId?.length);
+		const cached = cachePath ? await this.readCommandsCache(cachePath) : undefined;
+		const settled = new Map<string | null, (Command | ContextMenuCommand)[]>();
 
-		for (const command of filter.never) {
-			for (const guild_id of command.guildId) {
-				guilds.add(guild_id);
-			}
-		}
-
-		for (const guildId of guilds) {
-			const guildCommands = filter.never
-				.filter(cmd => cmd.guildId.includes(guildId) && (!('ignore' in cmd) || cmd.ignore !== IgnoreCommand.Slash))
-				.map(x => x.toJSON());
-			const shouldUploadGuild = !cachePath || (await this.shouldUploadCommands(cachePath, guildId));
-			if (shouldUploadGuild) {
-				await this.proxy.applications(applicationId).guilds(guildId).commands.put({
-					body: guildCommands,
+		try {
+			if (targets.size) {
+				await this.emitUploadCommandsMetadata({
+					applicationId,
+					cachePath,
+					commands: 0,
+					reason: 'redirected',
+					scope: 'global',
+					status: 'skipped',
+				});
+			} else {
+				const globalCommands = [...unscoped, ...(this.commands.entryPoint ? [this.commands.entryPoint] : [])].map(x =>
+					x.toJSON(),
+				);
+				const shouldUploadGlobal = !cachePath || (await this.shouldUploadCommands(cachePath, undefined, unscoped));
+				if (shouldUploadGlobal) {
+					await this.proxy.applications(applicationId).commands.put({
+						body: globalCommands,
+					});
+				}
+				settled.set(null, unscoped);
+				await this.emitUploadCommandsMetadata({
+					applicationId,
+					cachePath,
+					commands: globalCommands.length,
+					reason: cachePath ? (shouldUploadGlobal ? 'cache-miss' : 'cache-hit') : 'forced',
+					scope: 'global',
+					status: shouldUploadGlobal ? 'uploaded' : 'skipped',
 				});
 			}
-			await this.emitUploadCommandsMetadata({
-				applicationId,
-				cachePath,
-				commands: guildCommands.length,
-				guildId,
-				reason: cachePath ? (shouldUploadGuild ? 'cache-miss' : 'cache-hit') : 'forced',
-				scope: 'guild',
-				status: shouldUploadGuild ? 'uploaded' : 'skipped',
-			});
-		}
 
-		if (cachePath) await this.syncCachePath(cachePath);
+			const guilds = new Set<string>(targets);
+			for (const guildId of cached?.guilds ?? []) guilds.add(guildId);
+
+			for (const command of this.commands.values) {
+				for (const guildId of command.guildId ?? []) {
+					guilds.add(guildId);
+				}
+			}
+
+			for (const guildId of guilds) {
+				const declared = commands.filter(cmd => cmd.guildId?.includes(guildId));
+				const registered = targets.has(guildId)
+					? commands.filter(cmd =>
+							cmd.guildId?.length
+								? declared.includes(cmd)
+								: !declared.some(x => x.name === cmd.name && x.type === cmd.type),
+						)
+					: declared;
+				const guildCommands = registered.map(x => x.toJSON());
+				const shouldUploadGuild = !cachePath || (await this.shouldUploadCommands(cachePath, guildId, registered));
+				if (shouldUploadGuild) {
+					await this.proxy.applications(applicationId).guilds(guildId).commands.put({
+						body: guildCommands,
+					});
+				}
+				settled.set(guildId, registered);
+				await this.emitUploadCommandsMetadata({
+					applicationId,
+					cachePath,
+					commands: guildCommands.length,
+					guildId,
+					reason: cachePath ? (shouldUploadGuild ? 'cache-miss' : 'cache-hit') : 'forced',
+					scope: 'guild',
+					status: shouldUploadGuild ? 'uploaded' : 'skipped',
+				});
+			}
+		} catch (error) {
+			// The scopes already written are recorded anyway: a guild that got its commands through `guildId` is in
+			// no declaration, so only this record lets a later upload clear it. The upload error is the one to surface.
+			if (cachePath && settled.size) {
+				await this.syncCachePath(cachePath, settled, cached?.entries ?? []).catch((cacheError: unknown) =>
+					this.logger.warn('The commands cache could not be written after a failed upload', cacheError),
+				);
+			}
+			throw error;
+		}
+		if (cachePath) await this.syncCachePath(cachePath, settled, cached?.entries ?? []);
+
+		if (targets.size) this.logRedirectedUpload(targets, settled, cached?.entries ?? []);
+	}
+
+	/**
+	 * Tells the user that `uploadCommands({ guildId })` leaves the global scope as it is. When the cache records
+	 * global commands that the guilds now hold as well, it warns about those instead: they show up twice there.
+	 */
+	private logRedirectedUpload(
+		targets: ReadonlySet<string>,
+		settled: ReadonlyMap<string | null, readonly (Command | ContextMenuCommand)[]>,
+		cached: readonly { guild_id?: string | readonly string[] | null; name?: string; type?: number }[],
+	) {
+		const guilds = [...targets].join(', ');
+		const duplicated = new Set<string>();
+		for (const entry of cached) {
+			if (entry.guild_id?.length || !entry.name) continue;
+			for (const guildId of targets) {
+				const redirected = settled.get(guildId)?.filter(x => !x.guildId?.length) ?? [];
+				if (redirected.some(x => x.name === entry.name && x.type === entry.type)) duplicated.add(entry.name);
+			}
+		}
+		if (duplicated.size) {
+			this.logger.warn(
+				`[${guilds}] Still registered globally by a previous upload, so they show up twice in these guilds: ${[...duplicated].join(', ')}. Upload without guildId to keep only the global ones, or clear the global scope.`,
+			);
+			return;
+		}
+		this.logger.info(
+			`[${guilds}] Commands without guildId are registered in these guilds only. The global scope is not written, so commands already registered there stay and show up next to them.`,
+		);
 	}
 
 	private async emitUploadCommandsMetadata(metadata: PluginUploadCommandsMetadata) {
