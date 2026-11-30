@@ -1077,12 +1077,8 @@ export class BaseClient {
 		return should;
 	}
 
-	/**
-	 * Records what each scope holds, which is what the next upload compares against. `settled` are the scopes this
-	 * upload wrote or found up to date, `null` being the global one; every other scope keeps its cached entries. A
-	 * command is recorded under the guilds it was registered in, which for `uploadCommands({ guildId })` are not the
-	 * ones it declares.
-	 */
+	// Merges `settled` scopes into the cache file while keeping entries for untouched scopes (`null` is global).
+	// Guild entries are stored under the guilds they are registered in, which differs from `command.guildId` for redirected commands.
 	private syncCachePath(
 		cachePath: string,
 		settled: ReadonlyMap<string | null, readonly (Command | ContextMenuCommand)[]>,
@@ -1131,27 +1127,21 @@ export class BaseClient {
 	}
 
 	/**
-	 * Registers the loaded commands in Discord. Nothing is registered until this is called.
+	 * Uploads loaded application commands (excluding `IgnoreCommand.Slash`) to Discord.
 	 *
-	 * Where each command goes:
-	 * - A command declared with `guildId` goes to those guilds and nowhere else, whatever is passed here.
-	 * - A command without `guildId` is global, unless `guildId` is passed here. Then it goes to those guilds instead
-	 *   and this call does not write the global scope at all.
+	 * Commands declared with `guildId` are uploaded only to those guilds. Commands without `guildId`
+	 * are uploaded globally (along with `entryPoint`), unless the `guildId` option is provided to
+	 * redirect them to specific guilds instead.
 	 *
-	 * Pass `guildId` to try the commands in a development server without publishing them. Its limits are listed on
-	 * the option.
+	 * When `cachePath` is set, each scope is uploaded only if its commands differ from the cache file
+	 * (or the file does not exist yet), and previously cached guilds with no remaining commands are
+	 * cleared. Use the same `cachePath` across uploads with and without `guildId`.
+	 *
+	 * Emits the `uploadCommands` custom event with `PluginUploadCommandsMetadata` for each scope.
 	 *
 	 * ```ts
 	 * await client.uploadCommands({ guildId: '1003825077969764412', cachePath: './commands.json' });
 	 * ```
-	 *
-	 * An interaction coming from a guild command runs the command declared for that guild, or else the one without
-	 * `guildId`, so the commands sent there this way need no `guildId` of their own.
-	 *
-	 * With `cachePath`, a scope is uploaded when the file records other commands for it, or does not exist yet, and
-	 * a guild that no longer gets commands is cleared. Use the same file for uploads with and without `guildId`.
-	 *
-	 * Plugins receive one `uploadCommands` event per scope, described by `PluginUploadCommandsMetadata`.
 	 */
 	async uploadCommands({
 		applicationId,
@@ -1161,19 +1151,20 @@ export class BaseClient {
 		applicationId?: string;
 		cachePath?: string;
 		/**
-		 * Guild or guilds that get the commands without a `guildId` of their own, instead of the global scope. Meant
-		 * for development; omit it to upload globally.
+		 * Guild ID(s) to upload unscoped commands to instead of the global scope (useful for development).
+		 * Omit to upload globally.
 		 *
-		 * Limits:
-		 * - The global scope is not written or cleared. Commands already registered globally stay, and the ones also
-		 *   sent to the guild show up twice there; the client warns about those when `cachePath` records them.
-		 * - The entry point command is not uploaded, because Discord only accepts it globally.
-		 * - The commands are guild commands there, so they are not available in DMs or user installs: Discord applies
-		 *   `contexts` and `integrationTypes` to global commands only.
-		 * - Commands declared with `guildId` are not moved. In a guild that gets both, they replace a command with
-		 *   the same name and type.
-		 * - A later upload without it clears the guild only when it uses the same `cachePath`.
-		 * - An empty list or an empty id throws `BAD_OPTION`.
+		 * Limitations:
+		 * - The global scope is neither written nor cleared, so commands already registered globally
+		 *   remain and any also sent to the guild appear twice there (a warning is logged when
+		 *   `cachePath` records those global commands).
+		 * - The entry point command is not uploaded, as Discord only accepts it as a global command.
+		 * - Redirected commands become guild commands, and Discord applies `contexts` and
+		 *   `integrationTypes` only to globally-scoped commands.
+		 * - Commands declared with their own `guildId` are not moved; in a guild that receives both,
+		 *   they replace a redirected command with the same name and type.
+		 * - A later upload without `guildId` clears the guild only when using the same `cachePath`.
+		 * - Passing an empty list or an empty ID throws `SeyfertError` (`BAD_OPTION`).
 		 */
 		guildId?: string | readonly string[];
 	} = {}) {
@@ -1265,8 +1256,8 @@ export class BaseClient {
 				});
 			}
 		} catch (error) {
-			// The scopes already written are recorded anyway: a guild that got its commands through `guildId` is in
-			// no declaration, so only this record lets a later upload clear it. The upload error is the one to surface.
+			// Persist already-settled scopes so guilds targeted via `guildId` (which are not declared on
+			// any command) can still be cleared on a later upload, while rethrowing the upload error.
 			if (cachePath && settled.size) {
 				await this.syncCachePath(cachePath, settled, cached?.entries ?? []).catch((cacheError: unknown) =>
 					this.logger.warn('The commands cache could not be written after a failed upload', cacheError),
@@ -1279,10 +1270,6 @@ export class BaseClient {
 		if (targets.size) this.logRedirectedUpload(targets, settled, cached?.entries ?? []);
 	}
 
-	/**
-	 * Tells the user that `uploadCommands({ guildId })` leaves the global scope as it is. When the cache records
-	 * global commands that the guilds now hold as well, it warns about those instead: they show up twice there.
-	 */
 	private logRedirectedUpload(
 		targets: ReadonlySet<string>,
 		settled: ReadonlyMap<string | null, readonly (Command | ContextMenuCommand)[]>,

@@ -625,13 +625,13 @@ export class HandleCommand {
 	}
 
 	/**
-	 * Resolves the command behind an application command interaction, among the commands with its name and, when
-	 * `data.type` is given, its type. Commands ignored for slash only count when none of the others match.
+	 * Resolves a loaded command by `data.name` (and `data.type`, if provided).
 	 *
-	 * `data.guild_id` is the guild the command is registered in, absent for a global command. A command declared for
-	 * that guild wins; otherwise a command without `guildId` matches, which is how commands registered through
-	 * `uploadCommands({ guildId })` are found. A command declared for other guilds never matches a guild command,
-	 * and only matches a global one when no command without `guildId` does.
+	 * Commands with `IgnoreCommand.Slash` are excluded unless no other command matches the name and type.
+	 * When `data.guild_id` is set, a command declared for that guild takes precedence over an unscoped
+	 * command (matching commands uploaded via `uploadCommands({ guildId })`), and commands scoped to other
+	 * guilds are ignored. When `data.guild_id` is omitted, an unscoped command is preferred, falling back
+	 * to the first matching candidate.
 	 */
 	getCommand<T extends Command | ContextMenuCommand | EntryPointCommand>(data: {
 		guild_id?: string;

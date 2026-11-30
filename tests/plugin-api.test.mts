@@ -575,10 +575,9 @@ describe('plugin api v3', () => {
 		expect(await upload()).toEqual([{ applicationId: 'app', data: ping, scope: 'global' }]);
 		expect(warn).not.toHaveBeenCalled();
 		expect(await upload(['dev-guild'])).toEqual([{ ...devGuild, data: ping }]);
-		// The command is now registered both globally and in the guild.
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(await upload(['dev-guild'])).toEqual([]);
-		// The global scope was not written in between, so it is still up to date and only the guild is cleared.
+		// Global cache stayed intact during redirected uploads, so only the guild is cleared.
 		expect(await upload()).toEqual([{ ...devGuild, data: { body: [] } }]);
 
 		expect(await upload(['dev-guild'])).toEqual([{ ...devGuild, data: ping }]);

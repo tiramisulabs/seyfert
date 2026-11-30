@@ -418,7 +418,6 @@ describe('handle command resolution', () => {
 		client.handleCommand = new HandleCommand(client as never);
 		const chatInput = ApplicationCommandType.ChatInput;
 
-		// A command without guildId registered in a guild, as uploadCommands({ guildId }) does.
 		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput, guild_id: 'guild-2' }), ping);
 		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput, guild_id: 'guild-1' }), scopedPing);
 		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput }), ping);

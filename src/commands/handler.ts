@@ -291,10 +291,12 @@ export class CommandHandler extends BaseHandler {
 	}
 
 	/**
-	 * Tells whether a scope has to be uploaded again, comparing its commands with the ones the cache file recorded
-	 * for it. `commands` are the commands expected in the scope and default to the ones declared for it;
-	 * `uploadCommands({ guildId })` passes them because it registers commands without a `guildId` in a guild. A
-	 * missing cache file is created, but with `commands` it stays empty and recording the upload is left to the caller.
+	 * Returns whether the commands for a scope (`guildId`, or global when omitted) differ from `file`
+	 * or `file` does not exist yet.
+	 *
+	 * Defaults to loaded commands declared for that scope (excluding `IgnoreCommand.Slash`). Passing
+	 * `commands` overrides that list (used by `uploadCommands({ guildId })` for redirected commands)
+	 * and creates an empty `[]` cache file when `file` is missing, leaving cache updates to the caller.
 	 */
 	async shouldUpload(file: string, guildId?: string, commands?: readonly (Command | ContextMenuCommand)[]) {
 		const values =
@@ -311,9 +313,9 @@ export class CommandHandler extends BaseHandler {
 				() => false,
 			))
 		) {
-			// With explicit commands the caller records the upload once it is done, so nothing is recorded yet. Writing
-			// them here would list them under every scope they are declared for and hide the upload still pending in a
-			// guild checked afterwards.
+			// Write an empty cache when `commands` is passed explicitly: the caller persists settled scopes
+			// after uploading, whereas `toJSON()` uses declared `guild_id`s and could cause later scopes in
+			// the same upload to cache-hit prematurely.
 			await promises.writeFile(file, JSON.stringify(commands ? [] : values.map(x => x.toJSON())));
 			return true;
 		}
