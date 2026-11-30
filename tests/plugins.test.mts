@@ -10,9 +10,10 @@ import {
 	setupClientPlugins,
 	teardownClientPlugins,
 } from '../lib/client/plugins';
-import { Command, SubCommand } from '../lib/commands';
+import { Command, ContextMenuCommand, IgnoreCommand, SubCommand } from '../lib/commands';
 import { HandleCommand } from '../lib/commands/handle';
 import { SeyfertError } from '../lib/common';
+import { ApplicationCommandType } from '../lib/types';
 
 function createRuntimeConfig() {
 	return {
@@ -395,8 +396,46 @@ describe('handle command resolution', () => {
 		assert.equal(outsideGuild.command, undefined);
 		assert.equal(directMessage.command, undefined);
 	});
+
+	test('resolves interaction commands by the guild they are registered in', () => {
+		const client = new BaseClient({
+			getRC: createRuntimeConfig,
+		});
+		const create = (name: string, guildId?: string[]) => {
+			const command = new Command();
+			command.name = name;
+			command.guildId = guildId;
+			return command;
+		};
+		const scopedPing = create('ping', ['guild-1']);
+		const ping = create('ping');
+		const deploy = create('deploy', ['guild-1']);
+		const menuPing = new PingMenu();
+		menuPing.guildId = ['guild-2'];
+		const prefixPing = create('ping', ['guild-3']);
+		prefixPing.ignore = IgnoreCommand.Slash;
+		client.commands.values.push(menuPing, prefixPing, scopedPing, ping, deploy);
+		client.handleCommand = new HandleCommand(client as never);
+		const chatInput = ApplicationCommandType.ChatInput;
+
+		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput, guild_id: 'guild-2' }), ping);
+		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput, guild_id: 'guild-1' }), scopedPing);
+		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput }), ping);
+		assert.equal(client.handleCommand.getCommand({ name: 'ping', type: chatInput, guild_id: 'guild-3' }), ping);
+		assert.equal(client.handleCommand.getCommand({ name: 'deploy', type: chatInput, guild_id: 'guild-2' }), undefined);
+		assert.equal(
+			client.handleCommand.getCommand({ name: 'ping', type: ApplicationCommandType.User, guild_id: 'guild-2' }),
+			menuPing,
+		);
+	});
 });
 
 class TranscodeCommand extends SubCommand {
+	run() {}
+}
+
+class PingMenu extends ContextMenuCommand {
+	name = 'ping';
+	type = ApplicationCommandType.User as const;
 	run() {}
 }

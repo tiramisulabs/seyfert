@@ -290,20 +290,33 @@ export class CommandHandler extends BaseHandler {
 		return false;
 	}
 
-	async shouldUpload(file: string, guildId?: string) {
-		const values = this.values.filter(x => {
-			if ('ignore' in x && x.ignore === IgnoreCommand.Slash) return false;
-			if (!guildId) return !x.guildId;
+	/**
+	 * Returns whether the commands for a scope (`guildId`, or global when omitted) differ from `file`
+	 * or `file` does not exist yet.
+	 *
+	 * Defaults to loaded commands declared for that scope (excluding `IgnoreCommand.Slash`). Passing
+	 * `commands` overrides that list (used by `uploadCommands({ guildId })` for redirected commands)
+	 * and creates an empty `[]` cache file when `file` is missing, leaving cache updates to the caller.
+	 */
+	async shouldUpload(file: string, guildId?: string, commands?: readonly (Command | ContextMenuCommand)[]) {
+		const values =
+			commands ??
+			this.values.filter(x => {
+				if ('ignore' in x && x.ignore === IgnoreCommand.Slash) return false;
+				if (!guildId) return !x.guildId?.length;
 
-			return x.guildId?.includes(guildId);
-		});
+				return x.guildId?.includes(guildId);
+			});
 		if (
 			!(await promises.access(file).then(
 				() => true,
 				() => false,
 			))
 		) {
-			await promises.writeFile(file, JSON.stringify(values.map(x => x.toJSON())));
+			// Write an empty cache when `commands` is passed explicitly: the caller persists settled scopes
+			// after uploading, whereas `toJSON()` uses declared `guild_id`s and could cause later scopes in
+			// the same upload to cache-hit prematurely.
+			await promises.writeFile(file, JSON.stringify(commands ? [] : values.map(x => x.toJSON())));
 			return true;
 		}
 
@@ -313,7 +326,7 @@ export class CommandHandler extends BaseHandler {
 				| ReturnType<ContextMenuCommand['toJSON']>
 			)[]
 		).filter(x => {
-			if (!guildId) return !x.guild_id;
+			if (!guildId) return !x.guild_id?.length;
 			return x.guild_id?.includes(guildId);
 		});
 

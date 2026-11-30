@@ -38,6 +38,11 @@ export interface DecoratorDeclareOptions {
 	description: string;
 	botPermissions?: PermissionStrings;
 	defaultMemberPermissions?: PermissionStrings;
+	/**
+	 * Restricts registration (and prefix dispatch) to these guild IDs instead of uploading globally.
+	 * For temporary development uploads of unscoped commands, omit this and pass `guildId` to
+	 * `client.uploadCommands()`.
+	 */
 	guildId?: readonly string[];
 	nsfw?: boolean;
 	integrationTypes?: (keyof typeof ApplicationIntegrationType)[] | ApplicationIntegrationType[];
