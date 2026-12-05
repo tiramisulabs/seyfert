@@ -13,7 +13,11 @@ export class Overwrites extends GuildRelatedResource<any, APIOverwrite[]> {
 	}
 
 	parse(data: any[], _id: string, guild_id: string) {
-		return data.map(x => ({ ...x, guild_id }));
+		const result = new Array(data.length);
+		for (let i = 0; i < data.length; i++) {
+			result[i] = { ...data[i], guild_id };
+		}
+		return result;
 	}
 
 	raw(id: string): ReturnCache<(APIOverwrite & { guild_id: string })[] | undefined> {

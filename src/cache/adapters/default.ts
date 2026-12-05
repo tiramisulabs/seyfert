@@ -1,16 +1,99 @@
-import { needsCacheStorageIndex, prepareIncrement } from './shared';
+import { type CacheResourceLayout, getCacheResourceLayout, prepareIncrement } from './shared';
 import type { Adapter, AdapterEntry, AdapterIncrementOptions, AdapterRelationship } from './types';
+
+const RELATIONSHIP_SET_THRESHOLD = 128;
 
 export interface MemoryAdapterOptions<T> {
 	encode(data: any): T;
 	decode(data: T): unknown;
 }
 
+function inferScope(layout: CacheResourceLayout, encoded: unknown): string | undefined {
+	if (layout === 'guild-indexed') {
+		if (Array.isArray(encoded)) {
+			const first = encoded[0];
+			return first && typeof first === 'object' && typeof first.guild_id === 'string' ? first.guild_id : undefined;
+		}
+		if (encoded && typeof encoded === 'object') {
+			const guildId = (encoded as { guild_id?: unknown }).guild_id;
+			return typeof guildId === 'string' ? guildId : undefined;
+		}
+		return undefined;
+	}
+	if (layout === 'message') {
+		if (encoded && typeof encoded === 'object' && !Array.isArray(encoded)) {
+			const channelId = (encoded as { channel_id?: unknown }).channel_id;
+			return typeof channelId === 'string' ? channelId : undefined;
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+function matchesScopedKey(bucketKey: string, scope: string, id: string): boolean {
+	return (
+		scope.length > 0 &&
+		bucketKey.length === scope.length + 1 + id.length &&
+		bucketKey.startsWith(scope) &&
+		bucketKey.charCodeAt(scope.length) === 46 &&
+		bucketKey.endsWith(id)
+	);
+}
+
+function scanBucket<T>(
+	resource: string,
+	bucket: Map<string, T>,
+	sq: string[],
+	keys: boolean,
+	options: MemoryAdapterOptions<T>,
+	values: (string | unknown)[],
+) {
+	const sqLen = sq.length;
+	if (sqLen === 2) {
+		const target = sq[1];
+		const wildcard = target === '*';
+		for (const [bucketKey, value] of bucket) {
+			if (bucketKey.length === 0 || bucketKey.indexOf('.') !== -1) continue;
+			if (wildcard || bucketKey === target) values.push(keys ? `${resource}.${bucketKey}` : options.decode(value));
+		}
+		return;
+	}
+	if (sqLen === 3) {
+		const seg1Target = sq[1];
+		const seg2Target = sq[2];
+		const seg1Wildcard = seg1Target === '*';
+		const seg2Wildcard = seg2Target === '*';
+		for (const [bucketKey, value] of bucket) {
+			const subDot = bucketKey.indexOf('.');
+			if (subDot <= 0 || subDot + 1 >= bucketKey.length || bucketKey.indexOf('.', subDot + 1) !== -1) continue;
+			if (
+				(seg1Wildcard || (subDot === seg1Target.length && bucketKey.startsWith(seg1Target))) &&
+				(seg2Wildcard || (bucketKey.length - subDot - 1 === seg2Target.length && bucketKey.endsWith(seg2Target)))
+			) {
+				values.push(keys ? `${resource}.${bucketKey}` : options.decode(value));
+			}
+		}
+		return;
+	}
+	for (const [bucketKey, value] of bucket) {
+		const fullKey = `${resource}.${bucketKey}`;
+		const keySplit = fullKey.split('.');
+		if (
+			keySplit.length === sqLen &&
+			keySplit.every((segment, index) => (sq[index] === '*' ? !!segment : sq[index] === segment))
+		) {
+			values.push(keys ? fullKey : options.decode(value));
+		}
+	}
+}
+
 export class MemoryAdapter<T> implements Adapter {
 	isAsync = false;
 
-	readonly storage = new Map<string, Map<string, T>>();
-	readonly keyToStorage = new Map<string, string>();
+	readonly buckets = new Map<string, Map<string, T>>();
+	readonly relationships = new Map<string, Map<string, string[] | Set<string>>>();
+	private readonly reverseScope = new Map<string, AdapterRelationship>();
+	private relKeyOverrides?: Map<string, string>;
 
 	constructor(
 		public options: MemoryAdapterOptions<T> = {
@@ -32,69 +115,253 @@ export class MemoryAdapter<T> implements Adapter {
 	scan(query: string, keys = false) {
 		const values: (string | unknown)[] = [];
 		const sq = query.split('.');
-		for (const storageEntry of this.storage.values()) {
-			for (const [key, value] of storageEntry) {
-				const keySplit = key.split('.');
-				if (
-					keySplit.length === sq.length &&
-					keySplit.every((segment, i) => (sq[i] === '*' ? !!segment : sq[i] === segment))
-				) {
-					values.push(keys ? key : this.options.decode(value));
-				}
+		if (sq.length < 2) return values;
+		const first = sq[0];
+		if (first === '*') {
+			for (const [resource, bucket] of this.buckets) {
+				scanBucket(resource, bucket, sq, keys, this.options, values);
 			}
+		} else {
+			const bucket = this.buckets.get(first);
+			if (bucket) scanBucket(first, bucket, sq, keys, this.options, values);
 		}
-
 		return values;
 	}
 
 	bulkGet(keys: string[]) {
 		const result: unknown[] = [];
-		for (const key of keys) {
-			const storageEntry = this._getStorageEntry(key);
-			if (!storageEntry) continue;
-			const data = storageEntry.get(key);
-			if (data !== undefined || storageEntry.has(key)) result.push(this.options.decode(data!));
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i];
+			const dot = key.indexOf('.');
+			if (dot === -1) continue;
+			const bucket = this.buckets.get(key.slice(0, dot));
+			if (!bucket) continue;
+			const bucketKey = key.slice(dot + 1);
+			const data = bucket.get(bucketKey);
+			if (data !== undefined || bucket.has(bucketKey)) result.push(this.options.decode(data!));
 		}
 		return result;
 	}
 
 	get(key: string) {
-		const storageEntry = this._getStorageEntry(key);
-		if (!storageEntry) return null;
-		const data = storageEntry.get(key);
-		if (data === undefined && !storageEntry.has(key)) return null;
+		const dot = key.indexOf('.');
+		if (dot === -1) return null;
+		const bucket = this.buckets.get(key.slice(0, dot));
+		if (!bucket) return null;
+		const bucketKey = key.slice(dot + 1);
+		const data = bucket.get(bucketKey);
+		if (data === undefined && !bucket.has(bucketKey)) return null;
 		return this.options.decode(data!);
 	}
 
-	private _getStorageNamespace(key: string) {
-		const indexed = this.keyToStorage.get(key);
-		if (indexed !== undefined) return indexed;
-		const resourceEnd = key.indexOf('.');
-		if (resourceEnd === -1) return undefined;
-		const idStart = key.lastIndexOf('.');
-		return key.slice(0, resourceEnd === idStart ? resourceEnd : idStart);
+	private _addRelationshipId(resource: string, scope: string, relId: string, checkDuplicate: boolean) {
+		let resourceRels = this.relationships.get(resource);
+		if (!resourceRels) {
+			resourceRels = new Map();
+			this.relationships.set(resource, resourceRels);
+		}
+		const relList = resourceRels.get(scope);
+		if (!relList) {
+			resourceRels.set(scope, [relId]);
+			return;
+		}
+		if (Array.isArray(relList)) {
+			if (checkDuplicate && relList.includes(relId)) return;
+			if (relList.length >= RELATIONSHIP_SET_THRESHOLD) {
+				const set = new Set(relList);
+				set.add(relId);
+				resourceRels.set(scope, set);
+			} else {
+				relList.push(relId);
+			}
+		} else {
+			relList.add(relId);
+		}
 	}
 
-	private _getStorageEntry(key: string) {
-		const namespace = this._getStorageNamespace(key);
-		if (namespace === undefined) return undefined;
-		const storageEntry = this.storage.get(namespace);
-		if (!storageEntry && this.keyToStorage.get(key) === namespace) this.keyToStorage.delete(key);
-		return storageEntry;
+	private _removeRelationshipId(resource: string, scope: string, relId: string): boolean {
+		const resourceRels = this.relationships.get(resource);
+		if (!resourceRels) return false;
+		const relList = resourceRels.get(scope);
+		if (!relList) return false;
+		if (Array.isArray(relList)) {
+			const idx = relList.indexOf(relId);
+			if (idx === -1) return false;
+			if (relList.length === 1) {
+				resourceRels.delete(scope);
+				if (resourceRels.size === 0) this.relationships.delete(resource);
+			} else {
+				const last = relList.pop()!;
+				if (idx < relList.length) relList[idx] = last;
+			}
+			return true;
+		}
+		if (!relList.delete(relId)) return false;
+		if (relList.size === 0) {
+			resourceRels.delete(scope);
+			if (resourceRels.size === 0) this.relationships.delete(resource);
+		}
+		return true;
+	}
+
+	private _resolveBucketKey(
+		resource: string,
+		layout: CacheResourceLayout,
+		scope: string,
+		relId: string,
+		bucket: Map<string, T>,
+	) {
+		if (this.relKeyOverrides?.size) {
+			const override = this.relKeyOverrides.get(`${resource}\0${scope}\0${relId}`);
+			if (override !== undefined) return override;
+		}
+		if (layout === 'guild-keyed') return `${scope}.${relId}`;
+		if (layout === 'custom' && scope.length > 0) {
+			const scoped = `${scope}.${relId}`;
+			return bucket.has(scoped) ? scoped : relId;
+		}
+		return relId;
+	}
+
+	private _isStandardRoot(layout: CacheResourceLayout, scope: string, bucketKey: string, relId: string) {
+		return layout === 'root' && scope.length === 0 && relId === bucketKey;
+	}
+
+	private _matchesExpectedKey(layout: CacheResourceLayout, scope: string, bucketKey: string, relId: string) {
+		if (layout === 'guild-keyed') return matchesScopedKey(bucketKey, scope, relId);
+		if (layout === 'custom') return bucketKey === relId || matchesScopedKey(bucketKey, scope, relId);
+		return bucketKey === relId;
+	}
+
+	private _canInferScope(layout: CacheResourceLayout, scope: string, bucketKey: string, relId: string, encoded: T) {
+		if (layout === 'guild-keyed') return matchesScopedKey(bucketKey, scope, relId);
+		if (layout === 'guild-indexed' || layout === 'message') {
+			return bucketKey === relId && scope.length > 0 && inferScope(layout, encoded) === scope;
+		}
+		return false;
+	}
+
+	/** @internal Writes an entry directly without building composite lookup or relationship strings. */
+	writeEntry(resource: string, bucketKey: string, value: any, scope: string, relId: string, patch: boolean) {
+		const existingBucket = this.buckets.get(resource);
+		const existed = existingBucket?.has(bucketKey) ?? false;
+		const oldRaw = existed ? existingBucket!.get(bucketKey)! : undefined;
+
+		let data: any;
+		if (patch && !Array.isArray(value)) {
+			data = existed ? { ...(this.options.decode(oldRaw!) as any), ...value } : value;
+		} else {
+			data = value;
+		}
+
+		const encoded = this.options.encode(data);
+
+		let bucket = existingBucket;
+		if (!bucket) {
+			bucket = new Map();
+			this.buckets.set(resource, bucket);
+		}
+		bucket.set(bucketKey, encoded);
+
+		const layout = getCacheResourceLayout(resource);
+		const standardRoot = this._isStandardRoot(layout, scope, bucketKey, relId);
+
+		if (standardRoot) {
+			if (existed && this.reverseScope.size > 0) {
+				const fullKey = `${resource}.${bucketKey}`;
+				const prevRel = this.reverseScope.get(fullKey);
+				if (prevRel) {
+					const prevTo = prevRel[0];
+					const prevDot = prevTo.indexOf('.');
+					const prevScope = prevDot === -1 ? '' : prevTo.slice(prevDot + 1);
+					this._removeRelationshipId(resource, prevScope, prevRel[1]);
+					this.relKeyOverrides?.delete(`${resource}\0${prevScope}\0${prevRel[1]}`);
+					this.reverseScope.delete(fullKey);
+				}
+			}
+			// If this root resource already tracks explicit relationships, include standard entries too.
+			if (this.relationships.has(resource)) {
+				this._addRelationshipId(resource, '', relId, true);
+			}
+			return;
+		}
+
+		// When a root resource transitions to explicit relationships, backfill existing standard entries.
+		if (layout === 'root' && !this.relationships.has(resource) && bucket.size > 1) {
+			for (const existingKey of bucket.keys()) {
+				if (existingKey !== bucketKey) this._addRelationshipId(resource, '', existingKey, false);
+			}
+		}
+
+		const matchesExpected = this._matchesExpectedKey(layout, scope, bucketKey, relId);
+		const canInfer = this._canInferScope(layout, scope, bucketKey, relId, encoded);
+
+		if (!existed) {
+			this._addRelationshipId(resource, scope, relId, !matchesExpected);
+			if (!canInfer) {
+				this.reverseScope.set(`${resource}.${bucketKey}`, [scope ? `${resource}.${scope}` : resource, relId]);
+			}
+			if (!matchesExpected) {
+				(this.relKeyOverrides ??= new Map()).set(`${resource}\0${scope}\0${relId}`, bucketKey);
+			}
+			return;
+		}
+
+		let prevScope: string | undefined;
+		let prevRelId = bucketKey;
+		let fullKey: string | undefined;
+		if (this.reverseScope.size > 0) {
+			fullKey = `${resource}.${bucketKey}`;
+			const prevRel = this.reverseScope.get(fullKey);
+			if (prevRel) {
+				const prevTo = prevRel[0];
+				const prevDot = prevTo.indexOf('.');
+				prevScope = prevDot === -1 ? '' : prevTo.slice(prevDot + 1);
+				prevRelId = prevRel[1];
+			}
+		}
+		if (prevScope === undefined) {
+			if (layout === 'root') {
+				prevScope = '';
+			} else if (layout === 'guild-keyed') {
+				const subDot = bucketKey.indexOf('.');
+				prevScope = subDot === -1 ? '' : bucketKey.slice(0, subDot);
+				prevRelId = subDot === -1 ? bucketKey : bucketKey.slice(subDot + 1);
+			} else {
+				prevScope = inferScope(layout, oldRaw);
+			}
+		}
+
+		if (prevScope !== scope || prevRelId !== relId) {
+			if (prevScope !== undefined) {
+				this._removeRelationshipId(resource, prevScope, prevRelId);
+				this.relKeyOverrides?.delete(`${resource}\0${prevScope}\0${prevRelId}`);
+			}
+			this._addRelationshipId(resource, scope, relId, true);
+		}
+
+		if (!canInfer) {
+			this.reverseScope.set(fullKey ?? `${resource}.${bucketKey}`, [scope ? `${resource}.${scope}` : resource, relId]);
+		} else if (this.reverseScope.size > 0) {
+			this.reverseScope.delete(fullKey ?? `${resource}.${bucketKey}`);
+		}
+
+		if (!matchesExpected) {
+			(this.relKeyOverrides ??= new Map()).set(`${resource}\0${scope}\0${relId}`, bucketKey);
+		} else if (this.relKeyOverrides?.size) {
+			this.relKeyOverrides.delete(`${resource}\0${scope}\0${relId}`);
+		}
 	}
 
 	private _set(key: string, value: any, relationship: AdapterRelationship, patch: boolean) {
-		const data = patch && !Array.isArray(value) ? { ...(this.get(key) ?? {}), ...value } : value;
-		const encoded = this.options.encode(data);
-		const namespace = relationship[0];
-		let storageEntry = this.storage.get(namespace);
-		if (!storageEntry) {
-			storageEntry = new Map();
-			this.storage.set(namespace, storageEntry);
-		}
-		const indexed = needsCacheStorageIndex(key, namespace);
-		storageEntry.set(key, encoded);
-		if (indexed) this.keyToStorage.set(key, namespace);
+		const dot = key.indexOf('.');
+		if (dot === -1) return;
+		const resource = key.slice(0, dot);
+		const bucketKey = key.slice(dot + 1);
+		const to = relationship[0];
+		const toDot = to.indexOf('.');
+		const scope = toDot === -1 ? '' : to.slice(toDot + 1);
+		this.writeEntry(resource, bucketKey, value, scope, relationship[1], patch);
 	}
 
 	set(key: string, value: any, relationship: AdapterRelationship) {
@@ -102,7 +369,10 @@ export class MemoryAdapter<T> implements Adapter {
 	}
 
 	bulkSet(entries: AdapterEntry[]) {
-		for (const [key, value, relationship] of entries) this._set(key, value, relationship, false);
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i];
+			this._set(entry[0], entry[1], entry[2], false);
+		}
 	}
 
 	patch(key: string, value: any, relationship: AdapterRelationship) {
@@ -110,90 +380,219 @@ export class MemoryAdapter<T> implements Adapter {
 	}
 
 	bulkPatch(entries: AdapterEntry[]) {
-		for (const [key, value, relationship] of entries) this._set(key, value, relationship, true);
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i];
+			this._set(entry[0], entry[1], entry[2], true);
+		}
 	}
 
 	/** Atomically updates an existing numeric field using this adapter's configured codec. */
 	increment(key: string, field: string, delta: number, options?: AdapterIncrementOptions): number | undefined {
-		const storageEntry = this._getStorageEntry(key);
-		const data = storageEntry?.has(key) ? this.options.decode(storageEntry.get(key)!) : undefined;
+		const dot = key.indexOf('.');
+		const bucket = dot === -1 ? undefined : this.buckets.get(key.slice(0, dot));
+		const bucketKey = dot === -1 ? '' : key.slice(dot + 1);
+		const data = bucket?.has(bucketKey) ? this.options.decode(bucket.get(bucketKey)!) : undefined;
 		const update = prepareIncrement(data, field, delta, options);
 		if (!update) return;
 		const encoded = this.options.encode(update.data);
-		storageEntry!.set(key, encoded);
+		bucket!.set(bucketKey, encoded);
 		return update.value;
 	}
 
 	values(to: string) {
-		const storageEntry = this.storage.get(to);
-		if (!storageEntry) return [];
+		const dot = to.indexOf('.');
+		const resource = dot === -1 ? to : to.slice(0, dot);
+		const bucket = this.buckets.get(resource);
+		if (!bucket) return [];
+		const layout = getCacheResourceLayout(resource);
+		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+			const values: any[] = [];
+			for (const value of bucket.values()) values.push(this.options.decode(value));
+			return values;
+		}
+		const scope = dot === -1 ? '' : to.slice(dot + 1);
+		const relList = this.relationships.get(resource)?.get(scope);
+		if (!relList) return [];
 		const values: any[] = [];
-		for (const value of storageEntry.values()) values.push(this.options.decode(value));
+		for (const relId of relList) {
+			const bucketKey = this._resolveBucketKey(resource, layout, scope, relId, bucket);
+			const data = bucket.get(bucketKey);
+			if (data !== undefined || bucket.has(bucketKey)) values.push(this.options.decode(data!));
+		}
 		return values;
 	}
 
 	keys(to: string) {
-		return [...(this.storage.get(to)?.keys() ?? [])];
+		const dot = to.indexOf('.');
+		const resource = dot === -1 ? to : to.slice(0, dot);
+		const bucket = this.buckets.get(resource);
+		if (!bucket) return [];
+		const layout = getCacheResourceLayout(resource);
+		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+			const keys: string[] = [];
+			for (const bucketKey of bucket.keys()) keys.push(`${resource}.${bucketKey}`);
+			return keys;
+		}
+		const scope = dot === -1 ? '' : to.slice(dot + 1);
+		const relList = this.relationships.get(resource)?.get(scope);
+		if (!relList) return [];
+		const keys: string[] = [];
+		for (const relId of relList) {
+			const bucketKey = this._resolveBucketKey(resource, layout, scope, relId, bucket);
+			keys.push(`${resource}.${bucketKey}`);
+		}
+		return keys;
 	}
 
 	count(to: string) {
-		return this.storage.get(to)?.size ?? 0;
+		const dot = to.indexOf('.');
+		const resource = dot === -1 ? to : to.slice(0, dot);
+		const layout = getCacheResourceLayout(resource);
+		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+			return this.buckets.get(resource)?.size ?? 0;
+		}
+		const scope = dot === -1 ? '' : to.slice(dot + 1);
+		const relList = this.relationships.get(resource)?.get(scope);
+		if (!relList) return 0;
+		return Array.isArray(relList) ? relList.length : relList.size;
 	}
 
 	bulkRemove(keys: string[]) {
-		for (const key of keys) this.remove(key);
+		for (let i = 0; i < keys.length; i++) this.remove(keys[i]);
 	}
 
 	remove(key: string) {
-		const namespace = this._getStorageNamespace(key);
-		if (namespace === undefined) return;
-		const storageEntry = this.storage.get(namespace);
-		storageEntry?.delete(key);
-		this.keyToStorage.delete(key);
-		if (storageEntry?.size === 0) this.storage.delete(namespace);
+		const dot = key.indexOf('.');
+		if (dot === -1) return;
+		const resource = key.slice(0, dot);
+		const bucket = this.buckets.get(resource);
+		if (!bucket) return;
+		const bucketKey = key.slice(dot + 1);
+		if (!bucket.has(bucketKey)) return;
+		const raw = bucket.get(bucketKey)!;
+		bucket.delete(bucketKey);
+		if (bucket.size === 0) this.buckets.delete(resource);
+
+		if (this.reverseScope.size > 0) {
+			const reversed = this.reverseScope.get(key);
+			if (reversed) {
+				this.reverseScope.delete(key);
+				const to = reversed[0];
+				const toDot = to.indexOf('.');
+				const scope = toDot === -1 ? '' : to.slice(toDot + 1);
+				this._removeRelationshipId(resource, scope, reversed[1]);
+				this.relKeyOverrides?.delete(`${resource}\0${scope}\0${reversed[1]}`);
+				return;
+			}
+		}
+
+		const layout = getCacheResourceLayout(resource);
+		if (layout === 'root') {
+			if (this.relationships.has(resource)) this._removeRelationshipId(resource, '', bucketKey);
+			return;
+		}
+		if (layout === 'guild-keyed') {
+			const subDot = bucketKey.indexOf('.');
+			if (subDot !== -1) {
+				this._removeRelationshipId(resource, bucketKey.slice(0, subDot), bucketKey.slice(subDot + 1));
+			}
+			return;
+		}
+		const scope = inferScope(layout, raw);
+		if (scope !== undefined) this._removeRelationshipId(resource, scope, bucketKey);
 	}
 
 	flush(): void {
-		this.storage.clear();
-		this.keyToStorage.clear();
-	}
-
-	private _getRelationshipKey(to: string, id: string) {
-		const storageEntry = this.storage.get(to);
-		if (!storageEntry) return undefined;
-		const scopedKey = `${to}.${id}`;
-		if (storageEntry.has(scopedKey)) return scopedKey;
-		const separator = to.indexOf('.');
-		if (separator === -1) return undefined;
-		const globalKey = `${to.slice(0, separator)}.${id}`;
-		return storageEntry.has(globalKey) ? globalKey : undefined;
+		this.buckets.clear();
+		this.relationships.clear();
+		this.reverseScope.clear();
+		this.relKeyOverrides?.clear();
 	}
 
 	contains(to: string, id: string): boolean {
-		return this._getRelationshipKey(to, id) !== undefined;
+		const dot = to.indexOf('.');
+		const resource = dot === -1 ? to : to.slice(0, dot);
+		const layout = getCacheResourceLayout(resource);
+		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+			return this.buckets.get(resource)?.has(id) ?? false;
+		}
+		const scope = dot === -1 ? '' : to.slice(dot + 1);
+		const relList = this.relationships.get(resource)?.get(scope);
+		if (!relList) return false;
+		return Array.isArray(relList) ? relList.includes(id) : relList.has(id);
 	}
 
 	getToRelationship(to: string): string[] {
-		const storageEntry = this.storage.get(to);
-		if (!storageEntry) return [];
-		const ids: string[] = [];
-		for (const key of storageEntry.keys()) ids.push(key.slice(key.lastIndexOf('.') + 1));
-		return ids;
+		const dot = to.indexOf('.');
+		const resource = dot === -1 ? to : to.slice(0, dot);
+		const layout = getCacheResourceLayout(resource);
+		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+			const bucket = this.buckets.get(resource);
+			return bucket ? [...bucket.keys()] : [];
+		}
+		const scope = dot === -1 ? '' : to.slice(dot + 1);
+		const relList = this.relationships.get(resource)?.get(scope);
+		if (!relList) return [];
+		return Array.isArray(relList) ? relList.slice() : [...relList];
 	}
 
 	removeToRelationship(to: string, keys: string | string[]) {
-		for (const id of Array.isArray(keys) ? keys : [keys]) {
-			const key = this._getRelationshipKey(to, id);
-			if (key) this.remove(key);
+		const dot = to.indexOf('.');
+		const resource = dot === -1 ? to : to.slice(0, dot);
+		const bucket = this.buckets.get(resource);
+		if (!bucket) return;
+		const ids = Array.isArray(keys) ? keys : [keys];
+		const layout = getCacheResourceLayout(resource);
+		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+			for (let i = 0; i < ids.length; i++) {
+				const id = ids[i];
+				if (bucket.delete(id) && this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${id}`);
+			}
+			if (bucket.size === 0) this.buckets.delete(resource);
+			return;
 		}
+		const scope = dot === -1 ? '' : to.slice(dot + 1);
+		for (let i = 0; i < ids.length; i++) {
+			const relId = ids[i];
+			if (!this._removeRelationshipId(resource, scope, relId)) continue;
+			const bucketKey = this._resolveBucketKey(resource, layout, scope, relId, bucket);
+			bucket.delete(bucketKey);
+			if (this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${bucketKey}`);
+			this.relKeyOverrides?.delete(`${resource}\0${scope}\0${relId}`);
+		}
+		if (bucket.size === 0) this.buckets.delete(resource);
 	}
 
 	removeRelationship(to: string | string[]) {
-		for (const relationship of Array.isArray(to) ? to : [to]) {
-			const storageEntry = this.storage.get(relationship);
-			if (!storageEntry) continue;
-			for (const key of storageEntry.keys()) this.keyToStorage.delete(key);
-			this.storage.delete(relationship);
+		const targets = Array.isArray(to) ? to : [to];
+		for (let i = 0; i < targets.length; i++) {
+			const relationship = targets[i];
+			const dot = relationship.indexOf('.');
+			const resource = dot === -1 ? relationship : relationship.slice(0, dot);
+			const bucket = this.buckets.get(resource);
+			const layout = getCacheResourceLayout(resource);
+			if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
+				if (bucket && this.reverseScope.size > 0) {
+					for (const bucketKey of bucket.keys()) this.reverseScope.delete(`${resource}.${bucketKey}`);
+				}
+				this.buckets.delete(resource);
+				continue;
+			}
+			const scope = dot === -1 ? '' : relationship.slice(dot + 1);
+			const resourceRels = this.relationships.get(resource);
+			const relList = resourceRels?.get(scope);
+			if (!relList) continue;
+			if (bucket) {
+				for (const relId of relList) {
+					const bucketKey = this._resolveBucketKey(resource, layout, scope, relId, bucket);
+					bucket.delete(bucketKey);
+					if (this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${bucketKey}`);
+					this.relKeyOverrides?.delete(`${resource}\0${scope}\0${relId}`);
+				}
+				if (bucket.size === 0) this.buckets.delete(resource);
+			}
+			resourceRels!.delete(scope);
+			if (resourceRels!.size === 0) this.relationships.delete(resource);
 		}
 	}
 }
