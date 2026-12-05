@@ -7,6 +7,18 @@ import { GuildRelatedResource } from './default/guild-related';
 export class Channels extends GuildRelatedResource<any, APIChannel> {
 	namespace = 'channel';
 
+	parse(data: APIChannel, id: string, guild_id: string) {
+		if (!('permission_overwrites' in data)) return super.parse(data, id, guild_id);
+		const { permission_overwrites: _permission_overwrites, ...rest } = data as APIChannel & {
+			id?: string;
+			guild_id?: string;
+			permission_overwrites?: unknown;
+		};
+		if (!rest.id) rest.id = id;
+		rest.guild_id = guild_id;
+		return rest;
+	}
+
 	override get(id: string): ReturnCache<AllChannels | undefined> {
 		return fakePromise(super.get(id)).then(rawChannel =>
 			rawChannel ? channelFrom(rawChannel, this.client) : undefined,

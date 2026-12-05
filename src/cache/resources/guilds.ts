@@ -88,73 +88,199 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 		await super.remove(id);
 	}
 
-	override async set(from: CacheFrom, id: string, data: any) {
-		const bulkData: Parameters<Cache['bulkSet']>[0] = [];
-
-		for (const member of data.members ?? []) {
-			if (!member.user?.id) {
-				continue;
+	private async _write(from: CacheFrom, id: string, data: any, patch: boolean) {
+		const direct = this.cache.getDirectMemoryAdapter(patch);
+		if (direct) {
+			const membersResource = this.cache.members;
+			const usersResource = this.cache.users;
+			if ((membersResource || usersResource) && data.members?.length) {
+				for (const member of data.members) {
+					if (!member.user?.id) continue;
+					const userId = member.user.id;
+					if (membersResource?.filter(member, userId, id, from)) {
+						member.guild_id = id;
+						direct.writeEntry(
+							membersResource.namespace,
+							`${id}.${userId}`,
+							membersResource.parse(member, userId, id),
+							id,
+							userId,
+							patch,
+						);
+					}
+					if (usersResource?.filter(member.user, userId, from)) {
+						direct.writeEntry(usersResource.namespace, userId, member.user, '', userId, patch);
+					}
+				}
 			}
-			bulkData.push([from, 'members', member, member.user.id, id]);
-			bulkData.push([from, 'users', member.user, member.user.id]);
+
+			const rolesResource = this.cache.roles;
+			if (rolesResource && data.roles?.length) {
+				for (const role of data.roles) {
+					if (!rolesResource.filter(role, role.id, id, from)) continue;
+					role.guild_id = id;
+					direct.writeEntry(
+						rolesResource.namespace,
+						role.id,
+						rolesResource.parse(role, role.id, id),
+						id,
+						role.id,
+						patch,
+					);
+				}
+			}
+
+			const channelsResource = this.cache.channels;
+			const overwritesResource = this.cache.overwrites;
+			if ((channelsResource || overwritesResource) && data.channels?.length) {
+				for (const channel of data.channels) {
+					if (channelsResource?.filter(channel, channel.id, id, from)) {
+						direct.writeEntry(
+							channelsResource.namespace,
+							channel.id,
+							channelsResource.parse(channel, channel.id, id),
+							id,
+							channel.id,
+							patch,
+						);
+					}
+					if (
+						overwritesResource &&
+						channel.permission_overwrites?.length &&
+						overwritesResource.filter(channel.permission_overwrites, channel.id, id, from)
+					) {
+						direct.writeEntry(
+							overwritesResource.namespace,
+							channel.id,
+							overwritesResource.parse(channel.permission_overwrites, channel.id, id),
+							id,
+							channel.id,
+							patch,
+						);
+					}
+				}
+			}
+
+			if (channelsResource && data.threads?.length) {
+				for (const thread of data.threads) {
+					if (!channelsResource.filter(thread, thread.id, id, from)) continue;
+					direct.writeEntry(
+						channelsResource.namespace,
+						thread.id,
+						channelsResource.parse(thread, thread.id, id),
+						id,
+						thread.id,
+						patch,
+					);
+				}
+			}
+
+			const emojisResource = this.cache.emojis;
+			if (emojisResource && data.emojis?.length) {
+				for (const emoji of data.emojis) {
+					if (!emojisResource.filter(emoji, emoji.id, id, from)) continue;
+					emoji.guild_id = id;
+					direct.writeEntry(
+						emojisResource.namespace,
+						emoji.id,
+						emojisResource.parse(emoji, emoji.id, id),
+						id,
+						emoji.id,
+						patch,
+					);
+				}
+			}
+
+			const stickersResource = this.cache.stickers;
+			if (stickersResource && data.stickers?.length) {
+				for (const sticker of data.stickers) {
+					if (!stickersResource.filter(sticker, sticker.id, id, from)) continue;
+					sticker.guild_id = id;
+					direct.writeEntry(
+						stickersResource.namespace,
+						sticker.id,
+						stickersResource.parse(sticker, sticker.id, id),
+						id,
+						sticker.id,
+						patch,
+					);
+				}
+			}
+
+			const voiceStatesResource = this.cache.voiceStates;
+			if (voiceStatesResource && data.voice_states?.length) {
+				for (const voiceState of data.voice_states) {
+					if (!voiceStatesResource.filter(voiceState, voiceState.user_id, id, from)) continue;
+					voiceState.guild_id = id;
+					direct.writeEntry(
+						voiceStatesResource.namespace,
+						`${id}.${voiceState.user_id}`,
+						voiceStatesResource.parse(voiceState, voiceState.user_id, id),
+						id,
+						voiceState.user_id,
+						patch,
+					);
+				}
+			}
+
+			const presencesResource = this.cache.presences;
+			if (presencesResource && data.presences?.length) {
+				for (const presence of data.presences) {
+					if (!presencesResource.filter(presence, presence.user.id, id, from)) continue;
+					presence.guild_id = id;
+					direct.writeEntry(
+						presencesResource.namespace,
+						`${id}.${presence.user.id}`,
+						presencesResource.parse(presence, presence.user.id, id),
+						id,
+						presence.user.id,
+						patch,
+					);
+				}
+			}
+
+			const stageInstancesResource = this.cache.stageInstances;
+			if (stageInstancesResource && data.stage_instances?.length) {
+				for (const instance of data.stage_instances) {
+					if (!stageInstancesResource.filter(instance, instance.channel_id, id, from)) continue;
+					instance.guild_id = id;
+					direct.writeEntry(
+						stageInstancesResource.namespace,
+						instance.channel_id,
+						stageInstancesResource.parse(instance, instance.channel_id, id),
+						id,
+						instance.channel_id,
+						patch,
+					);
+				}
+			}
+
+			const {
+				voice_states,
+				members,
+				channels,
+				threads,
+				presences,
+				stage_instances,
+				guild_scheduled_events,
+				roles,
+				emojis,
+				stickers,
+				guild_hashes,
+				...guild
+			} = data;
+
+			if (this.filter(guild, id, from)) {
+				const guildKey =
+					id.startsWith(this.namespace) && id.charCodeAt(this.namespace.length) === 46
+						? id.slice(this.namespace.length + 1)
+						: id;
+				direct.writeEntry(this.namespace, guildKey, guild, '', id, patch);
+			}
+			return;
 		}
 
-		for (const role of data.roles ?? []) {
-			bulkData.push([from, 'roles', role, role.id, id]);
-		}
-
-		for (const channel of data.channels ?? []) {
-			bulkData.push([from, 'channels', channel, channel.id, id]);
-			if (channel.permission_overwrites?.length)
-				bulkData.push([from, 'overwrites', channel.permission_overwrites, channel.id, id]);
-		}
-
-		for (const thread of data.threads ?? []) {
-			bulkData.push([from, 'channels', thread, thread.id, id]);
-		}
-
-		for (const emoji of data.emojis ?? []) {
-			bulkData.push([from, 'emojis', emoji, emoji.id, id]);
-		}
-
-		for (const sticker of data.stickers ?? []) {
-			bulkData.push([from, 'stickers', sticker, sticker.id, id]);
-		}
-
-		for (const voiceState of data.voice_states ?? []) {
-			bulkData.push([from, 'voiceStates', voiceState, voiceState.user_id, id]);
-		}
-
-		for (const presence of data.presences ?? []) {
-			bulkData.push([from, 'presences', presence, presence.user.id, id]);
-		}
-
-		for (const instance of data.stage_instances ?? []) {
-			bulkData.push([from, 'stageInstances', instance, instance.channel_id, id]);
-		}
-
-		const {
-			voice_states,
-			members,
-			channels,
-			threads,
-			presences,
-			stage_instances,
-			guild_scheduled_events,
-			roles,
-			emojis,
-			stickers,
-			guild_hashes,
-			...guild
-		} = data;
-
-		bulkData.push([from, 'guilds', guild, id]);
-
-		await this.cache.bulkSet(bulkData);
-	}
-
-	override async patch(from: CacheFrom, id: string, data: any) {
-		const bulkData: Parameters<Cache['bulkPatch']>[0] = [];
+		const bulkData: Parameters<Cache['bulkSet']>[0] = [];
 
 		for (const member of data.members ?? []) {
 			if (!member.user?.id) {
@@ -216,6 +342,15 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 
 		bulkData.push([from, 'guilds', guild, id]);
 
-		await this.cache.bulkPatch(bulkData);
+		if (patch) await this.cache.bulkPatch(bulkData);
+		else await this.cache.bulkSet(bulkData);
+	}
+
+	override async set(from: CacheFrom, id: string, data: any) {
+		await this._write(from, id, data, false);
+	}
+
+	override async patch(from: CacheFrom, id: string, data: any) {
+		await this._write(from, id, data, true);
 	}
 }

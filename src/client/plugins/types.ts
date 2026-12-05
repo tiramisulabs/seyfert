@@ -163,12 +163,23 @@ export interface PluginLoadedMetadata<TKind extends 'commands' | 'components', T
 	};
 }
 
+/** Per-scope result emitted with the `uploadCommands` custom event. */
 export interface PluginUploadCommandsMetadata {
 	applicationId: string;
 	cachePath?: string;
+	/** Number of commands prepared for this scope (`0` when `reason` is `'redirected'`). */
 	commands: number;
+	/** Target guild ID when `scope` is `'guild'`. */
 	guildId?: string;
-	reason: 'cache-hit' | 'cache-miss' | 'forced';
+	/**
+	 * Outcome reason for this scope:
+	 * - `forced`: uploaded without a `cachePath`.
+	 * - `cache-miss`: uploaded because the commands changed or `cachePath` did not exist yet.
+	 * - `cache-hit`: skipped because the commands matched `cachePath`.
+	 * - `redirected`: skipped global scope because `uploadCommands({ guildId })` sent unscoped
+	 *   commands to guilds instead, leaving existing global commands untouched.
+	 */
+	reason: 'cache-hit' | 'cache-miss' | 'forced' | 'redirected';
 	scope: 'global' | 'guild';
 	status: 'skipped' | 'uploaded';
 }
