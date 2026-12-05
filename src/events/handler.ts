@@ -1,18 +1,17 @@
 import type { Client, WorkerClient } from '../client';
 import type { BaseClient } from '../client/base';
-import { wrapPluginError } from '../client/plugins/errors';
+import { wrapRecordError } from '../client/plugins/errors';
 import { orderedPluginContributions, type PluginOrderedContribution } from '../client/plugins/order';
 import type { UsingClient } from '../commands';
 import type { FileLoaded } from '../commands/handler';
 import {
 	type Awaitable,
+	assertReloadSupported,
 	BaseHandler,
 	type CamelCase,
-	isCloudflareWorker,
 	type MakeRequired,
 	magicImport,
 	ReplaceRegex,
-	SeyfertError,
 	type SnakeCase,
 } from '../common';
 import type { ClientEvents } from '../events/hooks';
@@ -135,12 +134,10 @@ export class CustomEventHandler extends BaseHandler implements CustomEventRunner
 
 	protected getPluginListeners(name: string) {
 		const normalized = normalizeEventName(name);
-		return (
-			orderedPluginContributions(
-				(this.client.pluginRegistry?.events ?? []).filter(
-					listener => listener.active && normalizeEventName(listener.name) === normalized,
-				),
-			) ?? []
+		return orderedPluginContributions(
+			(this.client.pluginRegistry?.events ?? []).filter(
+				listener => listener.active && normalizeEventName(listener.name) === normalized,
+			),
 		);
 	}
 
@@ -199,18 +196,7 @@ export class CustomEventHandler extends BaseHandler implements CustomEventRunner
 						await entry.listener.handler(name, ...(args as unknown[]));
 					}
 				} catch (error) {
-					const listener = entry.listener;
-					await this.reportEventFailure(
-						name,
-						wrapPluginError(
-							listener.record.plugin.name,
-							`event:${name}`,
-							listener.record.index,
-							error,
-							undefined,
-							listener.record.plugin.instanceId,
-						),
-					);
+					await this.reportEventFailure(name, wrapRecordError(entry.listener.record, `event:${name}`, error));
 				}
 			}
 		});
@@ -474,11 +460,7 @@ export class EventHandler extends CustomEventHandler {
 	}
 
 	async reload(name: GatewayEvents | CustomEventsKeys) {
-		if (isCloudflareWorker()) {
-			throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
-				metadata: { detail: 'Reload in Cloudflare worker is not supported' },
-			});
-		}
+		assertReloadSupported();
 		const event = this.values[name];
 		if (!event?.__filePath) return null;
 		const filePath = event.__filePath;

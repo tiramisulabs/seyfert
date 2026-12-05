@@ -1,4 +1,4 @@
-import type { CacheFrom, ReturnCache } from '../..';
+import type { ReturnCache } from '../..';
 import { type StickerStructure, Transformers } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APISticker } from '../../types';
@@ -6,11 +6,6 @@ import { GuildRelatedResource } from './default/guild-related';
 
 export class Stickers extends GuildRelatedResource<any, APISticker> {
 	namespace = 'sticker';
-
-	//@ts-expect-error
-	filter(data: APISticker, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override get(id: string): ReturnCache<StickerStructure | undefined> {
 		return fakePromise(super.get(id)).then(rawSticker =>

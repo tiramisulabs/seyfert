@@ -1,5 +1,6 @@
 import type { Client, WorkerClient } from '../client';
-import { runContextScopes, runPluginAutocompleteWrappers, runPluginCommandObservers } from '../client/plugins';
+import { runContextScopes } from '../client/plugins';
+import { runPluginAutocompleteWrappers, runPluginCommandObservers } from '../client/plugins/runtime';
 import { type MessageStructure, type OptionResolverStructure, Transformers } from '../client/transformers';
 import { type Awaitable, type MakeRequired, type PermissionStrings, SeyfertError } from '../common';
 import { INTEGER_OPTION_VALUE_LIMIT } from '../common/it/constants';
@@ -134,23 +135,9 @@ export class HandleCommand {
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
 				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 
-				try {
-					await command.run!(context);
-					await command.onAfterRun?.(context, undefined);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, undefined);
-				} catch (error) {
-					await command.onRunError?.(context, error);
-					await runPluginCommandObservers(this.client, 'onRunError', context, error);
-					await command.onAfterRun?.(context, error);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, error);
-				}
+				await runCommand(this.client, command, context);
 			} catch (error) {
-				try {
-					await command.onInternalError?.(this.client, command, error);
-					await runPluginCommandObservers(this.client, 'onInternalError', this.client, command, error);
-				} catch (err) {
-					this.client.logger.error(`[${command.name}] Internal error:`, err);
-				}
+				await reportInternalError(this.client, command, error);
 			}
 		});
 	}
@@ -185,23 +172,9 @@ export class HandleCommand {
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
 				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 
-				try {
-					await command.run!(context);
-					await command.onAfterRun?.(context, undefined);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, undefined);
-				} catch (error) {
-					await command.onRunError(context, error);
-					await runPluginCommandObservers(this.client, 'onRunError', context, error);
-					await command.onAfterRun?.(context, error);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, error);
-				}
+				await runCommand(this.client, command, context);
 			} catch (error) {
-				try {
-					await command.onInternalError(this.client, command, error);
-					await runPluginCommandObservers(this.client, 'onInternalError', this.client, command, error);
-				} catch (err) {
-					this.client.logger.error(`[${command.name}] Internal error:`, err);
-				}
+				await reportInternalError(this.client, command, error);
 			}
 		});
 	}
@@ -236,23 +209,9 @@ export class HandleCommand {
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
 				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
 
-				try {
-					await command.run!(context);
-					await command.onAfterRun?.(context, undefined);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, undefined);
-				} catch (error) {
-					await command.onRunError?.(context, error);
-					await runPluginCommandObservers(this.client, 'onRunError', context, error);
-					await command.onAfterRun?.(context, error);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, error);
-				}
+				await runCommand(this.client, command, context);
 			} catch (error) {
-				try {
-					await command.onInternalError?.(this.client, command, error);
-					await runPluginCommandObservers(this.client, 'onInternalError', this.client, command, error);
-				} catch (err) {
-					this.client.logger.error(`[${command.name}] Internal error:`, err);
-				}
+				await reportInternalError(this.client, command, error);
 			}
 		});
 	}
@@ -478,24 +437,10 @@ export class HandleCommand {
 				await command.onBeforeMiddlewares?.(context);
 				await runPluginCommandObservers(this.client, 'onBeforeMiddlewares', context);
 				if (!(await this.runMiddlewareStage(command, context, 'afterOptions'))) return;
-				try {
-					await command.run!(context);
-					await command.onAfterRun?.(context, undefined);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, undefined);
-				} catch (error) {
-					await command.onRunError?.(context, error);
-					await runPluginCommandObservers(this.client, 'onRunError', context, error);
-					await command.onAfterRun?.(context, error);
-					await runPluginCommandObservers(this.client, 'onAfterRun', context, error);
-				}
+				await runCommand(this.client, command, context);
 			});
 		} catch (error) {
-			try {
-				await command.onInternalError?.(this.client, command, error);
-				await runPluginCommandObservers(this.client, 'onInternalError', this.client, command, error);
-			} catch (err) {
-				this.client.logger.error(`[${command.name}] Internal error:`, err);
-			}
+			await reportInternalError(this.client, command, error);
 		}
 	}
 
@@ -783,46 +728,9 @@ export class HandleCommand {
 		context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
 		stage: MiddlewareStage | undefined = activeMiddlewareStages.get(context),
 	) {
-		try {
-			const resultRunGlobalMiddlewares = await BaseCommand.__runMiddlewares(
-				context,
-				(this.client.options?.globalMiddlewares ?? []) as readonly (keyof ResolvedRegisteredMiddlewares)[],
-				true,
-				stage,
-			);
-			if (resultRunGlobalMiddlewares.pass) {
-				return false;
-			}
-			if ('error' in resultRunGlobalMiddlewares) {
-				const metadata = resultRunGlobalMiddlewares.metadata ?? {
-					middleware: 'unknown',
-					scope: 'global' as const,
-					stage: stage ?? 'afterOptions',
-				};
-				await command.onMiddlewaresError?.(
-					context as never,
-					resultRunGlobalMiddlewares.error ?? 'Unknown error',
-					metadata,
-				);
-				await runPluginCommandObservers(
-					this.client,
-					'onMiddlewaresError',
-					context as never,
-					resultRunGlobalMiddlewares.error ?? 'Unknown error',
-					metadata,
-				);
-				return false;
-			}
-			return resultRunGlobalMiddlewares;
-		} catch (e) {
-			try {
-				await command.onInternalError?.(this.client, command as never, e);
-				await runPluginCommandObservers(this.client, 'onInternalError', this.client, command as never, e);
-			} catch (err) {
-				this.client.logger.error(`[${command.name}] Internal error:`, err);
-			}
-		}
-		return false;
+		const middlewares = (this.client.options?.globalMiddlewares ??
+			[]) as readonly (keyof ResolvedRegisteredMiddlewares)[];
+		return runMiddlewareList(this.client, command, context, middlewares, 'global', stage);
 	}
 
 	/**
@@ -834,37 +742,7 @@ export class HandleCommand {
 		context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
 		stage: MiddlewareStage | undefined = activeMiddlewareStages.get(context),
 	) {
-		try {
-			const resultRunMiddlewares = await BaseCommand.__runMiddlewares(context, command.middlewares, false, stage);
-			if (resultRunMiddlewares.pass) {
-				return false;
-			}
-			if ('error' in resultRunMiddlewares) {
-				const metadata = resultRunMiddlewares.metadata ?? {
-					middleware: 'unknown',
-					scope: 'command' as const,
-					stage: stage ?? 'afterOptions',
-				};
-				await command.onMiddlewaresError?.(context as never, resultRunMiddlewares.error ?? 'Unknown error', metadata);
-				await runPluginCommandObservers(
-					this.client,
-					'onMiddlewaresError',
-					context as never,
-					resultRunMiddlewares.error ?? 'Unknown error',
-					metadata,
-				);
-				return false;
-			}
-			return resultRunMiddlewares;
-		} catch (e) {
-			try {
-				await command.onInternalError?.(this.client, command as never, e);
-				await runPluginCommandObservers(this.client, 'onInternalError', this.client, command as never, e);
-			} catch (err) {
-				this.client.logger.error(`[${command.name}] Internal error:`, err);
-			}
-		}
-		return false;
+		return runMiddlewareList(this.client, command, context, command.middlewares, 'command', stage);
 	}
 
 	makeMenuCommand(body: APIApplicationCommandInteraction, shardId: number, __reply?: __InternalReplyFunction) {
@@ -1138,5 +1016,62 @@ export class HandleCommand {
 		}
 
 		return { errors, options };
+	}
+}
+
+async function runMiddlewareList(
+	client: UsingClient,
+	command: Command | ContextMenuCommand | SubCommand | EntryPointCommand,
+	context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
+	middlewares: readonly (keyof ResolvedRegisteredMiddlewares)[],
+	scope: 'global' | 'command',
+	stage: MiddlewareStage | undefined,
+) {
+	try {
+		const result = await BaseCommand.__runMiddlewares(context, middlewares, scope === 'global', stage);
+		if (result.pass) return false;
+		if ('error' in result) {
+			const metadata = result.metadata ?? { middleware: 'unknown', scope, stage: stage ?? 'afterOptions' };
+			const error = result.error ?? 'Unknown error';
+			await command.onMiddlewaresError?.(context as never, error, metadata);
+			await runPluginCommandObservers(client, 'onMiddlewaresError', context as never, error, metadata);
+			return false;
+		}
+		return result;
+	} catch (e) {
+		await reportInternalError(client, command, e);
+	}
+	return false;
+}
+
+/** Runs a command and its after-run/run-error hooks, then the matching plugin observers. */
+async function runCommand(
+	client: UsingClient,
+	command: Command | ContextMenuCommand | SubCommand | EntryPointCommand,
+	context: CommandContext<{}, never> | MenuCommandContext<any> | EntryPointContext,
+) {
+	try {
+		await command.run!(context as never);
+		await command.onAfterRun?.(context as never, undefined);
+		await runPluginCommandObservers(client, 'onAfterRun', context, undefined);
+	} catch (error) {
+		await command.onRunError?.(context as never, error);
+		await runPluginCommandObservers(client, 'onRunError', context, error);
+		await command.onAfterRun?.(context as never, error);
+		await runPluginCommandObservers(client, 'onAfterRun', context, error);
+	}
+}
+
+/** Routes a dispatch failure to `onInternalError` and plugin observers; a failing handler is logged. */
+async function reportInternalError(
+	client: UsingClient,
+	command: Command | ContextMenuCommand | SubCommand | EntryPointCommand,
+	error: unknown,
+) {
+	try {
+		await command.onInternalError?.(client, command as never, error);
+		await runPluginCommandObservers(client, 'onInternalError', client, command as never, error);
+	} catch (err) {
+		client.logger.error(`[${command.name}] Internal error:`, err);
 	}
 }

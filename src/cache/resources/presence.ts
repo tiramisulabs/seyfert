@@ -1,14 +1,8 @@
-import type { CacheFrom } from '../..';
 import type { GatewayPresenceUpdate } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
 
 export class Presences extends GuildBasedResource<PresenceResource, GatewayPresenceUpdate> {
 	namespace = 'presence';
-
-	//@ts-expect-error
-	filter(data: GatewayPresenceUpdate, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override parse(data: any, key: string, guild_id: string): PresenceResource {
 		const { user, ...rest } = super.parse(data, key, guild_id);

@@ -1,4 +1,4 @@
-import type { ApplicationEmojiStructure, CacheFrom, ReturnCache } from '../..';
+import type { ApplicationEmojiStructure, ReturnCache } from '../..';
 import { type GuildEmojiStructure, Transformers } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APIApplicationEmoji, APIEmoji } from '../../types';
@@ -6,11 +6,6 @@ import { GuildRelatedResource } from './default/guild-related';
 
 export class Emojis extends GuildRelatedResource<any, APIEmoji | APIApplicationEmoji> {
 	namespace = 'emoji';
-
-	//@ts-expect-error
-	filter(data: APIEmoji, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override get(id: string): ReturnCache<GuildEmojiStructure | ApplicationEmojiStructure | undefined> {
 		return fakePromise(super.get(id)).then(rawEmoji => {

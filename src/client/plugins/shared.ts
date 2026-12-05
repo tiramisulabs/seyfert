@@ -1,6 +1,6 @@
 import type { Awaitable } from '../../common/types/util';
 import type { BaseClient } from '../base';
-import { createPluginConflictError, wrapPluginError } from './errors';
+import { createPluginConflictError, recordConflictError, wrapPluginError, wrapRecordError } from './errors';
 import { nextPluginContributionSequence } from './order';
 import {
 	assertCanMutatePluginContribution,
@@ -47,12 +47,10 @@ export function addPluginShared(
 	trackDynamicSharedMutation(registry, record, name, scope);
 	if (owner) {
 		if (!opts?.override) {
-			throw createPluginConflictError(
-				record.plugin.name,
+			throw recordConflictError(
+				record,
 				`shared.${name}`,
-				record.index,
 				`Shared value "${name}" is already claimed by plugin "${owner.plugin.name}".`,
-				record.plugin.instanceId,
 			);
 		}
 		assertCanMutatePluginContribution(registry, record, 'override', 'shared', name, owner, `shared.${name}`);
@@ -92,14 +90,7 @@ export function createSharedRegistry(client: BaseClient, registry: PluginRuntime
 		try {
 			value = shared.factory(client);
 		} catch (error) {
-			throw wrapPluginError(
-				shared.record.plugin.name,
-				`shared.${name}`,
-				shared.record.index,
-				error,
-				undefined,
-				shared.record.plugin.instanceId,
-			);
+			throw wrapRecordError(shared.record, `shared.${name}`, error);
 		}
 		instances.set(name, value);
 		return value;
@@ -139,34 +130,13 @@ export async function disposePluginSharedValues(
 		try {
 			await contribution.dispose?.(value);
 		} catch (error) {
-			errors.push(
-				wrapPluginError(
-					contribution.record.plugin.name,
-					`shared.${name}`,
-					contribution.record.index,
-					error,
-					'PLUGIN_TEARDOWN_FAILED',
-					contribution.record.plugin.instanceId,
-				),
-			);
+			errors.push(wrapRecordError(contribution.record, `shared.${name}`, error, 'PLUGIN_TEARDOWN_FAILED'));
 		} finally {
 			state.instances.delete(name);
 		}
 	}
 	errors.push(...(await drainQueuedSharedDisposals(registry)));
 	return errors;
-}
-
-export function cleanupPluginSharedContributions(
-	registry: PluginRuntimeRegistry,
-	record: PluginRuntimeRecord,
-	shouldRemove: (contribution: { scope: PluginEventContributionScope }) => boolean,
-) {
-	for (const [name, contribution] of registry.shared) {
-		if (contribution.record !== record || !shouldRemove(contribution)) continue;
-		registry.shared.delete(name);
-		if (registry.sharedOwners.get(name) === record) registry.sharedOwners.delete(name);
-	}
 }
 
 export async function cleanupPluginDynamicSharedContributions(
@@ -189,7 +159,11 @@ export async function cleanupPluginDynamicSharedContributions(
 		}
 		registry.sharedMutations.splice(index, 1);
 	}
-	cleanupPluginSharedContributions(registry, record, contribution => contribution.scope !== 'register');
+	for (const [name, contribution] of registry.shared) {
+		if (contribution.record !== record || contribution.scope === 'register') continue;
+		registry.shared.delete(name);
+		if (registry.sharedOwners.get(name) === record) registry.sharedOwners.delete(name);
+	}
 	errors.push(...(await drainQueuedSharedDisposals(registry)));
 	return errors;
 }

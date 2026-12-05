@@ -1,4 +1,4 @@
-import type { CacheFrom, ReturnCache } from '../..';
+import type { ReturnCache } from '../..';
 import { type GuildRoleStructure, Transformers } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APIRole } from '../../types';
@@ -6,11 +6,6 @@ import { GuildRelatedResource } from './default/guild-related';
 
 export class Roles extends GuildRelatedResource<any, APIRole> {
 	namespace = 'role';
-
-	//@ts-expect-error
-	filter(data: APIRole, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override get(id: string): ReturnCache<GuildRoleStructure | undefined> {
 		return fakePromise(super.get(id)).then(rawRole =>

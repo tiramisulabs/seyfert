@@ -220,43 +220,82 @@ export class BaseHandler {
 	}
 }
 
+/** @internal Throws `RELOAD_NOT_SUPPORTED` where modules cannot be re-imported. */
+export function assertReloadSupported() {
+	if (isCloudflareWorker()) {
+		throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
+			metadata: { detail: 'Reload in Cloudflare worker is not supported' },
+		});
+	}
+}
+
+/**
+ * @internal Re-imports a file bypassing the require cache. A direct CommonJS export that matches
+ * `isDirect` is exposed as `default`, the way the loader sees files registered before the handler.
+ */
+export async function importForReload(filePath: string, isDirect: (imported: any) => boolean) {
+	delete require.cache[require.resolve(filePath)];
+	const imported = await magicImport(filePath);
+	const file = isDirect(imported) && imported.default == null ? { ...imported, default: imported } : (imported ?? {});
+	return { imported, file };
+}
+
+/**
+ * @internal Reloads each file and reports which ones reloaded or failed. Failed files keep their previous
+ * entries. With `stopIfFail`, it stops at the first failure and throws `RELOAD_FAILED` carrying the report.
+ */
+export async function reloadEachFile(
+	logger: Logger,
+	files: Iterable<string>,
+	reloadFile: (path: string) => Promise<unknown>,
+	stopIfFail: boolean,
+	noun: string,
+): Promise<HandlerReloadResult> {
+	assertReloadSupported();
+	const result: HandlerReloadResult = { reloaded: [], failed: [] };
+	for (const path of files) {
+		try {
+			await reloadFile(path);
+			result.reloaded.push(path);
+		} catch (error) {
+			result.failed.push({ path, error });
+			if (stopIfFail) break;
+			logger.warn(
+				`${noun[0]!.toUpperCase()}${noun.slice(1)} file could not be reloaded; keeping its previous ${noun}s`,
+				path,
+				error,
+			);
+		}
+	}
+	if (stopIfFail && result.failed.length) {
+		throw new SeyfertError('RELOAD_FAILED', {
+			metadata: { ...result, detail: `${result.failed.length} ${noun} file(s) could not be reloaded.` },
+			cause: result.failed[0]!.error,
+		});
+	}
+	return result;
+}
+
+/** @internal Replaces a file's entries in place, at the position of its first previous entry. */
+export function replaceFileEntries<T extends { __filePath?: string }>(
+	entries: T[],
+	filePath: string,
+	next: readonly T[],
+) {
+	const index = entries.findIndex(entry => entry.__filePath === filePath);
+	for (let i = entries.length - 1; i >= 0; i--) {
+		if (entries[i]!.__filePath === filePath) entries.splice(i, 1);
+	}
+	entries.splice(index === -1 ? entries.length : index, 0, ...next);
+}
+
 /**
  * Convert a camelCase object to snake_case.
  * @param target The object to convert.
  * @returns The converted object.
  */
 export function toSnakeCase<Obj extends Record<string, any>>(target: Obj): ObjectToSnake<Obj> {
-	const result: Record<string, any> = {};
-	for (const [key, value] of Object.entries(target)) {
-		switch (typeof value) {
-			case 'string':
-			case 'bigint':
-			case 'boolean':
-			case 'function':
-			case 'number':
-			case 'symbol':
-			case 'undefined':
-				result[ReplaceRegex.snake(key)] = value;
-				break;
-			case 'object': {
-				if (value === null) {
-					result[ReplaceRegex.snake(key)] = null;
-					break;
-				}
-				if (Array.isArray(value)) {
-					result[ReplaceRegex.snake(key)] = value.map(prop => (isPlainObject(prop) ? toSnakeCase(prop) : prop));
-					break;
-				}
-				if (isPlainObject(value)) {
-					result[ReplaceRegex.snake(key)] = toSnakeCase(value);
-					break;
-				}
-				result[ReplaceRegex.snake(key)] = value;
-				break;
-			}
-		}
-	}
-	return result as ObjectToSnake<Obj>;
+	return renameKeysDeep(target, ReplaceRegex.snake) as ObjectToSnake<Obj>;
 }
 
 /**
@@ -265,37 +304,20 @@ export function toSnakeCase<Obj extends Record<string, any>>(target: Obj): Objec
  * @returns The converted object.
  */
 export function toCamelCase<Obj extends Record<string, any>>(target: Obj): ObjectToLower<Obj> {
+	return renameKeysDeep(target, ReplaceRegex.camel) as ObjectToLower<Obj>;
+}
+
+/** Renames keys through plain objects and plain objects directly inside arrays; other values are kept as-is. */
+function renameKeysDeep(target: Record<string, any>, rename: (key: string) => string): Record<string, any> {
 	const result: Record<string, any> = {};
 	for (const [key, value] of Object.entries(target)) {
-		switch (typeof value) {
-			case 'string':
-			case 'bigint':
-			case 'boolean':
-			case 'function':
-			case 'symbol':
-			case 'number':
-			case 'undefined':
-				result[ReplaceRegex.camel(key)] = value;
-				break;
-			case 'object': {
-				if (value === null) {
-					result[ReplaceRegex.camel(key)] = null;
-					break;
-				}
-				if (Array.isArray(value)) {
-					result[ReplaceRegex.camel(key)] = value.map(prop => (isPlainObject(prop) ? toCamelCase(prop) : prop));
-					break;
-				}
-				if (isPlainObject(value)) {
-					result[ReplaceRegex.camel(key)] = toCamelCase(value);
-					break;
-				}
-				result[ReplaceRegex.camel(key)] = value;
-				break;
-			}
-		}
+		result[rename(key)] = Array.isArray(value)
+			? value.map(prop => (isPlainObject(prop) ? renameKeysDeep(prop, rename) : prop))
+			: isPlainObject(value)
+				? renameKeysDeep(value, rename)
+				: value;
 	}
-	return result as ObjectToLower<Obj>;
+	return result;
 }
 
 export const ReplaceRegex = {

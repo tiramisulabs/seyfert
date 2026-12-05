@@ -86,6 +86,25 @@ export function createPluginConflictError(
 	return wrapPluginError(plugin, phase, index, new Error(detail), undefined, instanceId);
 }
 
+/** The plugin attribution carried by runtime records and contributions. */
+export interface PluginErrorSource {
+	readonly plugin: { readonly name: string; readonly instanceId?: string };
+	readonly index: number;
+}
+
+export function wrapRecordError(
+	record: PluginErrorSource,
+	phase: string,
+	cause: unknown,
+	code?: SeyfertPluginErrorCode,
+) {
+	return wrapPluginError(record.plugin.name, phase, record.index, cause, code, record.plugin.instanceId);
+}
+
+export function recordConflictError(record: PluginErrorSource, phase: string, detail: string) {
+	return createPluginConflictError(record.plugin.name, phase, record.index, detail, record.plugin.instanceId);
+}
+
 function formatPluginCause(cause: unknown) {
 	if (cause instanceof Error) return cause.message;
 	return String(cause);

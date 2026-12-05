@@ -1,24 +1,20 @@
 import type { MiddlewareContext } from '../../commands';
 import { stageMiddleware } from '../../commands/applications/middlewares';
 import type { HandleableCommand } from '../../commands/handler';
-import { createPluginConflictError } from './errors';
+import { recordConflictError } from './errors';
 import { nextPluginContributionSequence } from './order';
 import {
 	addPluginDiagnostic,
 	addPluginOptionFragment,
 	assertSafePluginResourceName,
+	detachPluginContribution,
 	hasPluginRequirement,
+	type PluginDefaultsContribution,
 	type PluginEventContributionScope,
+	type PluginListenerContribution,
+	type PluginMutationContribution,
 	type PluginRuntimeRecord,
 	type PluginRuntimeRegistry,
-	removePluginAnyEventContribution,
-	removePluginCommandObserverContribution,
-	removePluginEventContribution,
-	removePluginEventErrorContribution,
-	removePluginGatewayDispatchInterceptorContribution,
-	removePluginHookContribution,
-	removePluginMiddlewareWrapperContribution,
-	removePluginRestObserverContribution,
 	resolveGatewayIntent,
 	unknownGatewayIntentBits,
 } from './registry';
@@ -29,10 +25,13 @@ import type {
 	PluginCacheResourceConstructor,
 	PluginCommandContributionOptions,
 	PluginContributionOptions,
+	PluginDisposer,
 	PluginHandlerKindsFromOptions,
 	PluginHandlerOptions,
 	PluginHandlerTransformer,
+	PluginIntentResolvable,
 	PluginMiddlewareOptions,
+	PluginOrderOpt,
 	SeyfertPluginApi,
 	SeyfertPluginOptions,
 	SeyfertPluginTeardownApi,
@@ -107,28 +106,69 @@ export function createPluginApi(
 ): SeyfertPluginApi | SeyfertPluginTeardownApi {
 	const assertCanMutate = (phase: string) => {
 		if (scope !== 'teardown') return;
-		throw createPluginConflictError(
-			record.plugin.name,
+		throw recordConflictError(
+			record,
 			phase,
-			record.index,
 			`Plugin "${record.plugin.name}" cannot mutate plugin contributions during teardown.`,
-			record.plugin.instanceId,
 		);
 	};
-	const addEvent: SeyfertPluginApi['events']['on'] = (name, handler, opts) => {
-		assertCanMutate(`events.${String(name)}`);
+	/** Appends an ordered contribution owned by this record and phase. */
+	const contribute = <C extends PluginMutationContribution>(
+		contributions: C[],
+		phase: string,
+		fields: NoInfer<Omit<C, keyof PluginMutationContribution>>,
+		order?: PluginOrderOpt,
+	): C => {
+		assertCanMutate(phase);
 		const contribution = {
 			record,
-			name: String(name),
-			handler: handler as (...args: unknown[]) => unknown,
 			scope,
-			active: true,
-			order: opts?.order,
+			order,
 			sequence: nextPluginContributionSequence(registry),
-			once: opts?.once,
+			...fields,
+		} as C;
+		contributions.push(contribution);
+		return contribution;
+	};
+	/** Appends an active listener and returns its idempotent disposer. */
+	const listen = <C extends PluginListenerContribution>(
+		contributions: C[],
+		phase: string,
+		fields: NoInfer<Omit<C, keyof PluginListenerContribution>>,
+		order?: PluginOrderOpt,
+	): PluginDisposer => {
+		const contribution = contribute(
+			contributions,
+			phase,
+			{ active: true, ...fields } as Omit<C, keyof PluginMutationContribution>,
+			order,
+		);
+		return once(() => detachPluginContribution(contributions, contribution));
+	};
+	const addEvent: SeyfertPluginApi['events']['on'] = (name, handler, opts) =>
+		listen(
+			registry.events,
+			`events.${String(name)}`,
+			{ name: String(name), handler: handler as (...args: unknown[]) => unknown, once: opts?.once },
+			opts?.order,
+		);
+	const addDefaults =
+		(kind: PluginDefaultsContribution['kind']) =>
+		(hooks: object, opts?: { suppressDefault?: boolean | readonly PropertyKey[]; order?: PluginOrderOpt }) => {
+			contribute(
+				registry.pluginDefaults,
+				`${kind}.defaults`,
+				{
+					kind,
+					hooks: hooks as Record<string, unknown>,
+					suppressDefault: opts?.suppressDefault as boolean | readonly string[] | undefined,
+				},
+				opts?.order,
+			);
 		};
-		registry.events.push(contribution);
-		return once(() => removePluginEventContribution(registry, contribution));
+	const addIntents = (phase: string, intents: readonly PluginIntentResolvable[]) => {
+		const resolved = resolvePluginIntentList(registry, record, phase, intents);
+		if (resolved.length) registry.gatewayIntents.push({ record, intents: resolved, scope });
 	};
 
 	return {
@@ -136,37 +176,15 @@ export function createPluginApi(
 			return hasPluginRequirement(registry, req);
 		},
 		events: {
-			on(name, handler, opts) {
-				return addEvent(name, handler, opts);
-			},
+			on: addEvent,
 			once(name, handler) {
 				return addEvent(name, handler, { once: true });
 			},
 			onAny(handler, opts) {
-				assertCanMutate('events.onAny');
-				const contribution = {
-					record,
-					handler,
-					scope,
-					active: true,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.anyEvents.push(contribution);
-				return once(() => removePluginAnyEventContribution(registry, contribution));
+				return listen(registry.anyEvents, 'events.onAny', { handler }, opts?.order);
 			},
 			onError(handler, opts) {
-				assertCanMutate('events.onError');
-				const contribution = {
-					record,
-					handler,
-					scope,
-					active: true,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.eventErrors.push(contribution);
-				return once(() => removePluginEventErrorContribution(registry, contribution));
+				return listen(registry.eventErrors, 'events.onError', { handler }, opts?.order);
 			},
 		},
 		commands: {
@@ -185,197 +203,98 @@ export function createPluginApi(
 						data: { guilds: [...opts.guilds], commands: commands.length },
 					});
 				}
-				registry.commands.push({
-					record,
+				contribute(registry.commands, 'commands.add', {
 					commands,
-					scope,
 					override: opts?.override === true,
 					guilds: opts?.guilds ? [...opts.guilds] : undefined,
-					sequence: nextPluginContributionSequence(registry),
 				});
 			},
 			remove(...names) {
-				assertCanMutate('commands.remove');
-				registry.commandRemovals.push({
-					record,
-					names,
-					scope,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.commandRemovals, 'commands.remove', { names });
 			},
 			observe(observer, opts) {
-				assertCanMutate('commands.observe');
-				const contribution = {
-					record,
-					observer,
-					scope,
-					active: true,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.commandObservers.push(contribution);
-				return once(() => removePluginCommandObserverContribution(registry, contribution));
+				return listen(registry.commandObservers, 'commands.observe', { observer }, opts?.order);
 			},
-			defaults(hooks, opts) {
-				assertCanMutate('commands.defaults');
-				registry.pluginDefaults.push({
-					record,
-					kind: 'commands',
-					hooks: hooks as Record<string, unknown>,
-					suppressDefault: opts?.suppressDefault as boolean | readonly string[] | undefined,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
-			},
+			defaults: addDefaults('commands'),
 		},
 		rest: {
 			observe(observer, opts) {
-				assertCanMutate('rest.observe');
-				const contribution = {
-					record,
-					observer,
-					scope,
-					active: true,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.restObservers.push(contribution);
-				return once(() => removePluginRestObserverContribution(registry, contribution));
+				return listen(registry.restObservers, 'rest.observe', { observer }, opts?.order);
 			},
 		},
 		hooks: {
 			on(name, handler, opts) {
-				assertCanMutate(`hooks.${name}`);
-				const contribution = {
-					record,
-					name,
-					handler: handler as (...args: unknown[]) => unknown,
-					scope,
-					active: true,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.hooks.push(contribution);
-				return once(() => removePluginHookContribution(registry, contribution));
+				return listen(
+					registry.hooks,
+					`hooks.${name}`,
+					{ name, handler: handler as (...args: unknown[]) => unknown },
+					opts?.order,
+				);
 			},
 		},
 		handlers: {
 			construct(creator, opts) {
 				assertCanMutate('handlers.construct');
-				registry.handlerCreators.push({
-					record,
-					creator,
-					scope,
-					kinds: normalizeHandlerKinds(record, opts, false),
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(
+					registry.handlerCreators,
+					'handlers.construct',
+					{ creator, kinds: normalizeHandlerKinds(record, opts, false) },
+					opts?.order,
+				);
 			},
 			transform<const Options extends PluginHandlerOptions | undefined = undefined>(
 				transformer: PluginHandlerTransformer<PluginHandlerKindsFromOptions<Options>>,
 				opts?: Options,
 			) {
 				assertCanMutate('handlers.transform');
-				registry.handlerTransformers.push({
-					record,
-					transformer,
-					scope,
-					kinds: normalizeHandlerKinds(record, opts),
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(
+					registry.handlerTransformers,
+					'handlers.transform',
+					{ transformer, kinds: normalizeHandlerKinds(record, opts) },
+					opts?.order,
+				);
 			},
 		},
 		components: {
 			add(...args) {
-				assertCanMutate('components.add');
 				const [components, opts] = splitContributionArgs<InstanceType<HandleableComponent> | HandleableComponent>(args);
-				registry.components.push({
-					record,
-					components,
-					scope,
-					override: opts?.override === true,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.components, 'components.add', { components, override: opts?.override === true });
 			},
 			remove(...customIds) {
-				assertCanMutate('components.remove');
-				registry.componentRemovals.push({
-					record,
-					customIds,
-					scope,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.componentRemovals, 'components.remove', { customIds });
 			},
-			defaults(hooks, opts) {
-				assertCanMutate('components.defaults');
-				registry.pluginDefaults.push({
-					record,
-					kind: 'components',
-					hooks: hooks as Record<string, unknown>,
-					suppressDefault: opts?.suppressDefault as boolean | readonly string[] | undefined,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
-			},
+			defaults: addDefaults('components'),
 		},
 		modals: {
 			add(...args) {
-				assertCanMutate('modals.add');
 				const [modals, opts] = splitContributionArgs<InstanceType<HandleableModal> | HandleableModal>(args);
-				registry.modals.push({
-					record,
-					modals,
-					scope,
-					override: opts?.override === true,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.modals, 'modals.add', { modals, override: opts?.override === true });
 			},
 			remove(...customIds) {
-				assertCanMutate('modals.remove');
-				registry.modalRemovals.push({
-					record,
-					customIds,
-					scope,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.modalRemovals, 'modals.remove', { customIds });
 			},
-			defaults(hooks, opts) {
-				assertCanMutate('modals.defaults');
-				registry.pluginDefaults.push({
-					record,
-					kind: 'modals',
-					hooks: hooks as Record<string, unknown>,
-					suppressDefault: opts?.suppressDefault as boolean | readonly string[] | undefined,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
-			},
+			defaults: addDefaults('modals'),
 		},
 		middlewares: {
 			add(name: string, middleware: MiddlewareContext, opts?: PluginMiddlewareOptions) {
 				assertCanMutate(`middlewares.${name}`);
 				assertSafePluginResourceName(record, `middlewares.${name}`, name, noReservedPluginKeys);
-				registry.middlewares.push({
-					record,
-					name,
-					middleware: stageMiddleware(middleware, opts?.stage),
-					global: opts?.global === true,
-					override: opts?.override === true,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(
+					registry.middlewares,
+					`middlewares.${name}`,
+					{
+						name,
+						middleware: stageMiddleware(middleware, opts?.stage),
+						global: opts?.global === true,
+						override: opts?.override === true,
+					},
+					opts?.order,
+				);
 				if (opts?.global) {
 					addPluginOptionFragment(
 						registry,
 						record,
-						{
-							globalMiddlewares: [name as never],
-						} satisfies SeyfertPluginOptions,
+						{ globalMiddlewares: [name as never] } satisfies SeyfertPluginOptions,
 						scope,
 					);
 				}
@@ -385,90 +304,29 @@ export function createPluginApi(
 				for (const name of names) {
 					assertSafePluginResourceName(record, `middlewares.${name}`, name, noReservedPluginKeys);
 				}
-				registry.middlewareRemovals.push({
-					record,
-					names,
-					scope,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.middlewareRemovals, 'middlewares.remove', { names });
 			},
 			wrap(wrapper, opts) {
-				assertCanMutate('middlewares.wrap');
-				const contribution = {
-					record,
-					wrapper,
-					scope,
-					active: true,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.middlewareWrappers.push(contribution);
-				return once(() => removePluginMiddlewareWrapperContribution(registry, contribution));
+				return listen(registry.middlewareWrappers, 'middlewares.wrap', { wrapper }, opts?.order);
 			},
 		},
 		autocomplete: {
 			wrap(wrapper, opts) {
-				assertCanMutate('autocomplete.wrap');
-				registry.autocompleteWrappers.push({
-					record,
-					wrapper,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.autocompleteWrappers, 'autocomplete.wrap', { wrapper }, opts?.order);
 			},
 		},
 		gateway: {
 			addIntents(...intents) {
 				assertCanMutate('gateway.addIntents');
-				const resolvedIntents: number[] = [];
-				for (const intent of intents) {
-					const resolved = resolveGatewayIntent(intent);
-					if (resolved === undefined) {
-						addPluginDiagnostic(registry, record, {
-							phase: 'gateway.addIntents',
-							severity: 'warn',
-							code: 'unknown-intent-bits',
-							message: `Gateway intent "${String(intent)}" is unknown.`,
-							data: { intent },
-						});
-						continue;
-					}
-					const unknownBits = unknownGatewayIntentBits(resolved);
-					if (unknownBits) {
-						addPluginDiagnostic(registry, record, {
-							phase: 'gateway.addIntents',
-							severity: 'warn',
-							code: 'unknown-intent-bits',
-							message: `Gateway intent value "${resolved}" includes unknown bits "${unknownBits}".`,
-							data: { intent: resolved, unknownBits },
-						});
-					}
-					resolvedIntents.push(resolved);
-				}
-				if (resolvedIntents.length) registry.gatewayIntents.push({ record, intents: resolvedIntents, scope });
+				addIntents('gateway.addIntents', intents);
 			},
 			wrapSendPayload(wrapper, opts) {
-				assertCanMutate('gateway.wrapSendPayload');
-				registry.gatewaySendPayloadWrappers.push({
-					record,
-					wrapper,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.gatewaySendPayloadWrappers, 'gateway.wrapSendPayload', { wrapper }, opts?.order);
 			},
 			onDispatch(interceptor, opts) {
-				assertCanMutate('gateway.onDispatch');
-				const contribution = {
-					record,
-					interceptor,
-					scope,
-					order: opts?.order,
-					sequence: nextPluginContributionSequence(registry),
-				};
-				registry.gatewayDispatchInterceptors.push(contribution);
-				return once(() => removePluginGatewayDispatchInterceptorContribution(registry, contribution));
+				const contributions = registry.gatewayDispatchInterceptors;
+				const contribution = contribute(contributions, 'gateway.onDispatch', { interceptor }, opts?.order);
+				return once(() => detachPluginContribution(contributions, contribution));
 			},
 		},
 		cache: {
@@ -477,56 +335,20 @@ export function createPluginApi(
 				assertSafePluginResourceName(record, 'cache.resource', name, reservedCacheResourceNames);
 				const existing = registry.cacheResources.find(contribution => contribution.name === name);
 				if (existing) {
-					throw createPluginConflictError(
-						record.plugin.name,
+					throw recordConflictError(
+						record,
 						'cache.resource',
-						record.index,
 						`Cache resource "${name}" is already registered by plugin "${existing.record.identity}".`,
-						record.plugin.instanceId,
 					);
 				}
-				if (opts?.intents?.length) {
-					const resolvedIntents: number[] = [];
-					for (const intent of opts.intents) {
-						const resolved = resolveGatewayIntent(intent);
-						if (resolved === undefined) {
-							addPluginDiagnostic(registry, record, {
-								phase: 'cache.resource',
-								severity: 'warn',
-								code: 'unknown-intent-bits',
-								message: `Gateway intent "${String(intent)}" is unknown.`,
-								data: { intent },
-							});
-							continue;
-						}
-						const unknownBits = unknownGatewayIntentBits(resolved);
-						if (unknownBits) {
-							addPluginDiagnostic(registry, record, {
-								phase: 'cache.resource',
-								severity: 'warn',
-								code: 'unknown-intent-bits',
-								message: `Gateway intent value "${resolved}" includes unknown bits "${unknownBits}".`,
-								data: { intent: resolved, unknownBits },
-							});
-						}
-						resolvedIntents.push(resolved);
-					}
-					if (resolvedIntents.length) registry.gatewayIntents.push({ record, intents: resolvedIntents, scope });
-				}
-				registry.cacheResources.push({
-					record,
-					name,
-					resource,
-					scope,
-					onPacket: opts?.onPacket,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				if (opts?.intents?.length) addIntents('cache.resource', opts.intents);
+				contribute(registry.cacheResources, 'cache.resource', { name, resource, onPacket: opts?.onPacket });
 			},
 		},
 		shared: {
 			set(name: PluginSharedName, factory: unknown, opts?: { dispose?: (value: unknown) => unknown }) {
-				assertCanMutate(`shared.${sharedName(name)}`);
 				const key = sharedName(name);
+				assertCanMutate(`shared.${key}`);
 				assertSafePluginResourceName(record, `shared.${key}`, key, noReservedPluginKeys);
 				addPluginShared(registry, record, key, factory as never, scope, opts as never);
 			},
@@ -544,34 +366,23 @@ export function createPluginApi(
 			contribute(locale, values, options) {
 				assertCanMutate('langs.contribute');
 				if (!isValidLangPrefix(options?.prefix)) {
-					throw createPluginConflictError(
-						record.plugin.name,
+					throw recordConflictError(
+						record,
 						'langs.contribute',
-						record.index,
 						'langs.contribute locale prefix must contain at least one non-empty path segment.',
-						record.plugin.instanceId,
 					);
 				}
-				registry.langs.push({
-					record,
-					locale,
-					prefix: options.prefix,
-					values,
-					scope,
-					sequence: nextPluginContributionSequence(registry),
-				});
+				contribute(registry.langs, 'langs.contribute', { locale, prefix: options.prefix, values });
 			},
 		},
 		reload() {
 			assertCanMutate('reload');
 			const client = registry.client;
 			if (!client) {
-				throw createPluginConflictError(
-					record.plugin.name,
+				throw recordConflictError(
+					record,
 					'reload',
-					record.index,
 					`Plugin "${record.plugin.name}" cannot reload before the client is available.`,
-					record.plugin.instanceId,
 				);
 			}
 			return client.reloadPluginContributions();
@@ -596,6 +407,41 @@ export function createPluginApi(
 	};
 }
 
+/** Resolves intent names/bits, reporting unknown names and unknown bits as diagnostics. */
+function resolvePluginIntentList(
+	registry: PluginRuntimeRegistry,
+	record: PluginRuntimeRecord,
+	phase: string,
+	intents: readonly PluginIntentResolvable[],
+) {
+	const resolvedIntents: number[] = [];
+	for (const intent of intents) {
+		const resolved = resolveGatewayIntent(intent);
+		if (resolved === undefined) {
+			addPluginDiagnostic(registry, record, {
+				phase,
+				severity: 'warn',
+				code: 'unknown-intent-bits',
+				message: `Gateway intent "${String(intent)}" is unknown.`,
+				data: { intent },
+			});
+			continue;
+		}
+		const unknownBits = unknownGatewayIntentBits(resolved);
+		if (unknownBits) {
+			addPluginDiagnostic(registry, record, {
+				phase,
+				severity: 'warn',
+				code: 'unknown-intent-bits',
+				message: `Gateway intent value "${resolved}" includes unknown bits "${unknownBits}".`,
+				data: { intent: resolved, unknownBits },
+			});
+		}
+		resolvedIntents.push(resolved);
+	}
+	return resolvedIntents;
+}
+
 function once(dispose: () => void) {
 	let disposed = false;
 	return () => {
@@ -609,22 +455,14 @@ function normalizeHandlerKinds(record: PluginRuntimeRecord, opts: PluginHandlerO
 	if (!opts?.kinds) return undefined;
 	for (const kind of opts.kinds) {
 		if (kind === 'event' && !allowEvent) {
-			throw createPluginConflictError(
-				record.plugin.name,
+			throw recordConflictError(
+				record,
 				'handlers.kinds',
-				record.index,
 				'Events have no construction step; use handlers.transform with kinds:["event"].',
-				record.plugin.instanceId,
 			);
 		}
 		if (handlerKinds.has(kind)) continue;
-		throw createPluginConflictError(
-			record.plugin.name,
-			'handlers.kinds',
-			record.index,
-			`Handler kind "${String(kind)}" is invalid.`,
-			record.plugin.instanceId,
-		);
+		throw recordConflictError(record, 'handlers.kinds', `Handler kind "${String(kind)}" is invalid.`);
 	}
 	return [...opts.kinds];
 }

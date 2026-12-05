@@ -4,13 +4,8 @@ import { fakePromise } from '../../common/it/fake-promise';
 import type { APIMessage, APIUser } from '../../types';
 import { GuildRelatedResource } from './default/guild-related';
 
-export class Messages extends GuildRelatedResource<any, APIMessage> {
+export class Messages extends GuildRelatedResource<any, MessageData> {
 	namespace = 'message';
-
-	//@ts-expect-error
-	filter(data: MessageData, id: string, channel_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override parse(data: any, _key: string, _channel_id: string) {
 		const { author, member, ...rest } = data;

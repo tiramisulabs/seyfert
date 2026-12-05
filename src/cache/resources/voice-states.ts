@@ -1,4 +1,4 @@
-import type { CacheFrom, ReturnCache } from '../..';
+import type { ReturnCache } from '../..';
 import { Transformers, type VoiceStateStructure } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APIVoiceState } from '../../types';
@@ -6,11 +6,6 @@ import { GuildBasedResource } from './default/guild-based';
 
 export class VoiceStates extends GuildBasedResource<any, APIVoiceState> {
 	namespace = 'voice_state';
-
-	//@ts-expect-error
-	filter(data: APIVoiceState, id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	override parse(data: any, id: string, guild_id: string) {
 		const { member, ...rest } = super.parse(data, id, guild_id);

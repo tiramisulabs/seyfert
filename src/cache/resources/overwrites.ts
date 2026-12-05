@@ -1,4 +1,4 @@
-import type { CacheFrom, ReturnCache } from '../..';
+import type { ReturnCache } from '../..';
 import { fakePromise } from '../../common/it/fake-promise';
 import { PermissionsBitField } from '../../structures/extra/Permissions';
 import type { APIOverwrite, OverwriteType } from '../../types';
@@ -6,11 +6,6 @@ import { GuildRelatedResource } from './default/guild-related';
 
 export class Overwrites extends GuildRelatedResource<any, APIOverwrite[]> {
 	namespace = 'overwrite';
-
-	//@ts-expect-error
-	filter(data: APIOverwrite[], id: string, guild_id: string, from: CacheFrom) {
-		return true;
-	}
 
 	parse(data: any[], _id: string, guild_id: string) {
 		const result = new Array(data.length);

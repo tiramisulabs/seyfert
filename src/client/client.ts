@@ -29,15 +29,12 @@ import type { BaseClientOptions, InternalRuntimeConfig, ServicesOptions, StartOp
 import { BaseClient } from './base';
 import { Collectors } from './collectors';
 import type { GatewayIntentInput } from './intents';
+import type { AnySeyfertPlugin, ExtendOf, RegisteredPluginExtension, RegisteredPlugins } from './plugins';
 import {
-	type AnySeyfertPlugin,
 	applyPluginGatewayDispatchInterceptors,
 	applyPluginGatewaySendPayloadWrappers,
-	type ExtendOf,
-	type RegisteredPluginExtension,
-	type RegisteredPlugins,
 	runPluginHooks,
-} from './plugins';
+} from './plugins/runtime';
 import { type ClientUserStructure, type MessageStructure, Transformers } from './transformers';
 
 let parentPort: import('node:worker_threads').MessagePort;
@@ -224,58 +221,44 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 		);
 		switch (packet.t) {
 			case 'GUILD_MEMBER_UPDATE':
-				{
-					if (!this.memberUpdateHandler.check(packet.d)) {
-						return packet;
-					}
-					await this.events.execute(packet, this as Client<true>, shardId);
-				}
+				if (!this.memberUpdateHandler.check(packet.d)) return packet;
+				await this.events.execute(packet, this as Client<true>, shardId);
 				break;
 			case 'PRESENCE_UPDATE':
+				if (!this.presenceUpdateHandler.check(packet.d)) return packet;
+				await this.events.execute(packet, this as Client<true>, shardId);
+				break;
+			case GatewayDispatchEvents.InteractionCreate:
 				{
-					if (!this.presenceUpdateHandler.check(packet.d)) {
-						return packet;
-					}
 					await this.events.execute(packet, this as Client<true>, shardId);
+					await this.handleCommand.interaction(packet.d, shardId);
 				}
 				break;
-			//rest of the events
-			default: {
-				switch (packet.t) {
-					case GatewayDispatchEvents.InteractionCreate:
-						{
-							await this.events.execute(packet, this as Client<true>, shardId);
-							await this.handleCommand.interaction(packet.d, shardId);
-						}
-						break;
-					case GatewayDispatchEvents.MessageCreate:
-						{
-							await this.events.execute(packet, this as Client<true>, shardId);
-							await this.handleCommand.message(packet.d, shardId);
-						}
-						break;
-					case GatewayDispatchEvents.Ready: {
-						this.botId = packet.d.user.id;
-						this.applicationId = packet.d.application.id;
-						this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
-						this.debugger?.debug(`#${shardId}[${packet.d.user.username}](${this.botId}) is online...`);
-						await this.events.execute(packet, this as Client<true>, shardId);
-						break;
-					}
-					case GatewayDispatchEvents.GuildsReady:
-						{
-							await this.events.execute(packet, this as Client<true>, shardId);
-							if ([...this.gateway.values()].every(shard => shard.isReady)) {
-								await this.events.runEvent('BOT_READY', this, this.me, -1);
-							}
-						}
-						break;
-					default:
-						await this.events.execute(packet, this as Client<true>, shardId);
-						break;
+			case GatewayDispatchEvents.MessageCreate:
+				{
+					await this.events.execute(packet, this as Client<true>, shardId);
+					await this.handleCommand.message(packet.d, shardId);
 				}
+				break;
+			case GatewayDispatchEvents.Ready: {
+				this.botId = packet.d.user.id;
+				this.applicationId = packet.d.application.id;
+				this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
+				this.debugger?.debug(`#${shardId}[${packet.d.user.username}](${this.botId}) is online...`);
+				await this.events.execute(packet, this as Client<true>, shardId);
 				break;
 			}
+			case GatewayDispatchEvents.GuildsReady:
+				{
+					await this.events.execute(packet, this as Client<true>, shardId);
+					if ([...this.gateway.values()].every(shard => shard.isReady)) {
+						await this.events.runEvent('BOT_READY', this, this.me, -1);
+					}
+				}
+				break;
+			default:
+				await this.events.execute(packet, this as Client<true>, shardId);
+				break;
 		}
 		return packet;
 	}

@@ -7,11 +7,6 @@ import { BaseResource } from './default/base';
 export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispatchData> {
 	namespace = 'guild';
 
-	//@ts-expect-error
-	filter(data: APIGuild, id: string, from: CacheFrom) {
-		return true;
-	}
-
 	override get(id: string): ReturnCache<GuildStructure<'cached'> | undefined> {
 		return fakePromise(super.get(id)).then(guild =>
 			guild ? Transformers.Guild<'cached'>(this.client, guild) : undefined,

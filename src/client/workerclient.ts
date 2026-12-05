@@ -1,4 +1,3 @@
-import { randomUUID, type UUID } from 'node:crypto';
 import { ApiHandler, Logger } from '..';
 import { LimitedMemoryAdapter, MemoryAdapter, WorkerAdapter } from '../cache';
 import {
@@ -47,6 +46,7 @@ import type {
 	WorkerStartResharding,
 } from '../websocket/discord/worker';
 import { deserializeWorkerError, serializeWorkerError } from '../websocket/discord/worker-errors';
+import { createRequestNonce, resolveWorkerRequest, sendWorkerRequest } from '../websocket/discord/worker-requests';
 import type {
 	HotReloadProgress,
 	HotReloadResult,
@@ -57,12 +57,12 @@ import type { BaseClientOptions, InternalRuntimeConfig, ServicesOptions, StartOp
 import { BaseClient } from './base';
 import type { Client, ClientOptions } from './client';
 import { Collectors } from './collectors';
+import type { RegisteredPluginExtension } from './plugins';
 import {
 	applyPluginGatewayDispatchInterceptors,
 	applyPluginGatewaySendPayloadWrappers,
-	type RegisteredPluginExtension,
 	runPluginHooks,
-} from './plugins';
+} from './plugins/runtime';
 import { type ClientUserStructure, Transformers } from './transformers';
 
 /** How long a hot reload hook waits for an earlier, still unfinished one before it runs anyway. */
@@ -511,13 +511,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				}
 				break;
 			case 'EVAL_RESPONSE':
-				{
-					const evalResponse = this.promises.get(data.nonce);
-					if (!evalResponse) return;
-					this.promises.delete(data.nonce);
-					clearTimeout(evalResponse.timeout);
-					evalResponse.resolve(data.response);
-				}
+				resolveWorkerRequest(this.promises, data.nonce, data.response);
 				break;
 			case 'WORKER_ALREADY_EXISTS_RESHARDING':
 				{
@@ -825,7 +819,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 		options: WorkerHotReloadRequestOptions & { onProgress?(event: HotReloadProgress): void } = {},
 	): Promise<HotReloadResult> {
 		const { onProgress, ...request } = options;
-		const nonce = this.generateNonce();
+		const nonce = createRequestNonce(this.promises);
 		return new Promise<HotReloadResult>((resolve, reject) => {
 			this.hotReloadRequests.set(nonce, { resolve, reject, onProgress });
 			Promise.resolve(
@@ -872,44 +866,9 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 		return 'sent';
 	}
 
-	private generateNonce(): UUID {
-		const uuid = randomUUID();
-		if (this.promises.has(uuid)) return this.generateNonce();
-		return uuid;
-	}
-
-	private generateSendPromise<T = unknown>(nonce: string, operation = 'Worker request'): Promise<T> {
-		return new Promise<T>((res, rej) => {
-			const timeout = setTimeout(() => {
-				this.promises.delete(nonce);
-				rej(
-					new SeyfertError('WORKER_TIMEOUT', {
-						metadata: { nonce, operation, detail: `${operation} timed out (nonce: ${nonce}).` },
-					}),
-				);
-			}, 60e3);
-			this.promises.set(nonce, { resolve: res, timeout });
-		});
-	}
-
-	private async sendRequest<T>(nonce: string, operation: string, send: () => Awaitable<unknown>): Promise<T> {
-		const response = this.generateSendPromise<T>(nonce, operation);
-		try {
-			const [result] = await Promise.all([response, send()]);
-			return result;
-		} catch (error) {
-			const pending = this.promises.get(nonce);
-			if (pending) {
-				this.promises.delete(nonce);
-				clearTimeout(pending.timeout);
-			}
-			throw error;
-		}
-	}
-
 	async tellWorker<R, V extends Record<string, unknown>>(workerId: number, func: (_: this, vars: V) => R, vars: V) {
-		const nonce = this.generateNonce();
-		return this.sendRequest<R>(nonce, 'Worker request', () =>
+		const nonce = createRequestNonce(this.promises);
+		return sendWorkerRequest<R>(this.promises, nonce, 'Worker request', () =>
 			this.postMessage({
 				type: 'EVAL_TO_WORKER',
 				func: func.toString(),
@@ -1084,72 +1043,59 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 		);
 		switch (packet.t) {
 			case 'GUILD_MEMBER_UPDATE':
-				{
-					if (!this.memberUpdateHandler.check(packet.d)) {
-						return packet;
-					}
-					await this.events.execute(packet, this as WorkerClient<true>, shardId);
-				}
+				if (!this.memberUpdateHandler.check(packet.d)) return packet;
+				await this.events.execute(packet, this as WorkerClient<true>, shardId);
 				break;
 			case 'PRESENCE_UPDATE':
+				if (!this.presenceUpdateHandler.check(packet.d)) return packet;
+				await this.events.execute(packet, this as WorkerClient<true>, shardId);
+				break;
+			case GatewayDispatchEvents.InteractionCreate:
 				{
-					if (!this.presenceUpdateHandler.check(packet.d)) {
-						return packet;
-					}
-					await this.events.execute(packet, this as WorkerClient<true>, shardId);
+					await this.events.execute(packet, this, shardId);
+					await this.handleCommand.interaction(packet.d, shardId);
 				}
 				break;
-			default: {
-				switch (packet.t) {
-					case GatewayDispatchEvents.InteractionCreate:
-						{
-							await this.events.execute(packet, this, shardId);
-							await this.handleCommand.interaction(packet.d, shardId);
-						}
-						break;
-					case GatewayDispatchEvents.MessageCreate:
-						{
-							await this.events.execute(packet, this, shardId);
-							await this.handleCommand.message(packet.d, shardId);
-						}
-						break;
-					case GatewayDispatchEvents.Ready: {
-						this.botId = packet.d.user.id;
-						this.applicationId = packet.d.application.id;
-						this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
-						if ([...this.shards.values()].every(shard => shard.data.session_id)) {
-							void this.postMessage({
-								type: 'WORKER_SHARDS_CONNECTED',
-								workerId: this.workerId,
-							}).catch(error => {
-								this.logger.error('Failed to send WORKER_SHARDS_CONNECTED to the worker manager', error);
-							});
-							await this.events.runEvent('WORKER_SHARDS_CONNECTED', this, this.me, -1);
-						}
-						await this.events.execute(packet, this, shardId);
-						this.debugger?.debug(`#${shardId}[${packet.d.user.username}](${this.botId}) is online...`);
-						break;
-					}
-					case GatewayDispatchEvents.GuildsReady:
-						{
-							if ([...this.shards.values()].every(shard => shard.isReady)) {
-								void this.postMessage({
-									type: 'WORKER_READY',
-									workerId: this.workerId,
-								}).catch(error => {
-									this.logger.error('Failed to send WORKER_READY to the worker manager', error);
-								});
-								await this.events.runEvent('WORKER_READY', this, this.me, -1);
-							}
-							await this.events.execute(packet, this, shardId);
-						}
-						break;
-					default:
-						await this.events.execute(packet, this, shardId);
-						break;
+			case GatewayDispatchEvents.MessageCreate:
+				{
+					await this.events.execute(packet, this, shardId);
+					await this.handleCommand.message(packet.d, shardId);
 				}
+				break;
+			case GatewayDispatchEvents.Ready: {
+				this.botId = packet.d.user.id;
+				this.applicationId = packet.d.application.id;
+				this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
+				if ([...this.shards.values()].every(shard => shard.data.session_id)) {
+					void this.postMessage({
+						type: 'WORKER_SHARDS_CONNECTED',
+						workerId: this.workerId,
+					}).catch(error => {
+						this.logger.error('Failed to send WORKER_SHARDS_CONNECTED to the worker manager', error);
+					});
+					await this.events.runEvent('WORKER_SHARDS_CONNECTED', this, this.me, -1);
+				}
+				await this.events.execute(packet, this, shardId);
+				this.debugger?.debug(`#${shardId}[${packet.d.user.username}](${this.botId}) is online...`);
 				break;
 			}
+			case GatewayDispatchEvents.GuildsReady:
+				{
+					if ([...this.shards.values()].every(shard => shard.isReady)) {
+						void this.postMessage({
+							type: 'WORKER_READY',
+							workerId: this.workerId,
+						}).catch(error => {
+							this.logger.error('Failed to send WORKER_READY to the worker manager', error);
+						});
+						await this.events.runEvent('WORKER_READY', this, this.me, -1);
+					}
+					await this.events.execute(packet, this, shardId);
+				}
+				break;
+			default:
+				await this.events.execute(packet, this, shardId);
+				break;
 		}
 		return packet;
 	}

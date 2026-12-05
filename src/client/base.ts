@@ -88,35 +88,34 @@ import {
 	type RESTPostAPIChannelMessageJSONBody,
 } from '../types';
 import { type GatewayIntentInput, resolveGatewayIntents } from './intents';
+import type {
+	AnySeyfertPlugin,
+	PluginHandlerConstructor,
+	PluginHandlerKind,
+	PluginLoadedMetadata,
+	PluginMiddlewareDenialMetadata,
+	PluginSharedRegistry,
+	PluginUploadCommandsMetadata,
+	ResolvedPluginList,
+} from './plugins';
+import { recordConflictError, wrapRecordError } from './plugins/errors';
+import { orderedPluginContributions } from './plugins/order';
 import {
-	type AnySeyfertPlugin,
+	addPluginDiagnostic,
+	authorizePluginMutation,
+	installPluginMiddlewares,
+	type PluginRuntimeRecord,
+	type PluginRuntimeRegistry,
+} from './plugins/registry';
+import {
 	bindClientPlugins,
-	type PluginHandlerConstructor,
-	type PluginHandlerKind,
-	type PluginLoadedMetadata,
-	type PluginMiddlewareDenialMetadata,
-	type PluginSharedRegistry,
-	type PluginUploadCommandsMetadata,
-	type ResolvedPluginList,
 	refreshClientPluginOptions,
 	resolveClientPluginIntents,
 	resolveClientPlugins,
 	runPluginHooks,
 	setupClientPlugins,
 	teardownClientPlugins,
-} from './plugins';
-import { createPluginConflictError, wrapPluginError } from './plugins/errors';
-import { orderedPluginContributions } from './plugins/order';
-import {
-	addPluginDiagnostic,
-	assertCanMutatePluginContribution,
-	installPluginMiddlewares,
-	type PluginComponentContribution,
-	type PluginModalContribution,
-	type PluginRuntimeRecord,
-	type PluginRuntimeRegistry,
-	recordContributionMutationDiagnostic,
-} from './plugins/registry';
+} from './plugins/runtime';
 import { createSharedRegistry } from './plugins/shared';
 import type { PluginHandlerValueByKind } from './plugins/types';
 import type { MessageStructure } from './transformers';
@@ -566,17 +565,7 @@ export class BaseClient {
 					const matches = [...existingCommands].filter(([, entry]) => entry.command.name === name);
 					if (!matches.length) continue;
 					for (const [key, existing] of matches) {
-						assertCanMutatePluginContribution(
-							this.pluginRegistry,
-							mutation.record,
-							'remove',
-							'command',
-							name,
-							existing.owner,
-							'commands.remove',
-						);
-						existingCommands.delete(key);
-						recordContributionMutationDiagnostic(
+						authorizePluginMutation(
 							this.pluginRegistry,
 							mutation,
 							'remove',
@@ -585,6 +574,7 @@ export class BaseClient {
 							existing.owner,
 							'commands.remove',
 						);
+						existingCommands.delete(key);
 					}
 				}
 				continue;
@@ -593,22 +583,14 @@ export class BaseClient {
 			for (const command of mutation.commands) {
 				const instance = this.createPluginCommandInstance(command, mutation.record, 'commands.add');
 				if (instance instanceof SubCommand) {
-					throw createPluginConflictError(
-						mutation.record.plugin.name,
+					throw recordConflictError(
+						mutation.record,
 						'commands.add',
-						mutation.record.index,
 						`SubCommand "${instance.name}" cannot be registered as a top-level plugin command.`,
-						mutation.record.plugin.instanceId,
 					);
 				}
 				if (!instance.name) {
-					throw createPluginConflictError(
-						mutation.record.plugin.name,
-						'commands.add',
-						mutation.record.index,
-						'Plugin command is missing a name.',
-						mutation.record.plugin.instanceId,
-					);
+					throw recordConflictError(mutation.record, 'commands.add', 'Plugin command is missing a name.');
 				}
 				if (mutation.guilds?.length) {
 					if ('guildId' in instance) {
@@ -626,25 +608,14 @@ export class BaseClient {
 				const identity = commandIdentity(instance);
 				const existing = existingCommands.get(identity);
 				if (existing && !mutation.override) {
-					throw createPluginConflictError(
-						mutation.record.plugin.name,
+					throw recordConflictError(
+						mutation.record,
 						'commands.add',
-						mutation.record.index,
 						`Command "${instance.name}" is already registered.`,
-						mutation.record.plugin.instanceId,
 					);
 				}
 				if (existing) {
-					assertCanMutatePluginContribution(
-						this.pluginRegistry,
-						mutation.record,
-						'override',
-						'command',
-						instance.name,
-						existing.owner,
-						'commands.add',
-					);
-					recordContributionMutationDiagnostic(
+					authorizePluginMutation(
 						this.pluginRegistry,
 						mutation,
 						'override',
@@ -676,22 +647,32 @@ export class BaseClient {
 	}
 
 	private applyPluginComponents() {
-		const contributions = this.pluginRegistry.components;
-		const modalContributions = this.pluginRegistry.modals;
-		const removals = this.pluginRegistry.componentRemovals;
-		const modalRemovals = this.pluginRegistry.modalRemovals;
-		const hasPluginComponents = this.components.commands.some(command => pluginSourceKey in command);
-		if (
-			!(
-				contributions.length ||
-				modalContributions.length ||
-				removals.length ||
-				modalRemovals.length ||
-				hasPluginComponents
-			)
-		) {
-			return;
-		}
+		const registry = this.pluginRegistry;
+		const mutations = orderedPluginContributions([
+			...registry.components.map(contribution => ({
+				...contribution,
+				kind: 'add' as const,
+				contributionKind: 'component' as const,
+				constructors: contribution.components,
+			})),
+			...registry.modals.map(contribution => ({
+				...contribution,
+				kind: 'add' as const,
+				contributionKind: 'modal' as const,
+				constructors: contribution.modals,
+			})),
+			...registry.componentRemovals.map(contribution => ({
+				...contribution,
+				kind: 'remove' as const,
+				contributionKind: 'component' as const,
+			})),
+			...registry.modalRemovals.map(contribution => ({
+				...contribution,
+				kind: 'remove' as const,
+				contributionKind: 'modal' as const,
+			})),
+		]);
+		if (!mutations.length && !this.components.commands.some(command => pluginSourceKey in command)) return;
 
 		const existing = this.components.commands.filter(command => !(pluginSourceKey in command));
 		this.components.commands.splice(0, this.components.commands.length, ...existing);
@@ -708,28 +689,6 @@ export class BaseClient {
 			}
 		}
 		const dynamicComponents: { component: ComponentCommands; owner: PluginRuntimeRecord }[] = [];
-		const mutations = orderedPluginContributions([
-			...contributions.map(contribution => ({
-				...contribution,
-				kind: 'add' as const,
-				contributionKind: 'component' as const,
-			})),
-			...modalContributions.map(contribution => ({
-				...contribution,
-				kind: 'add' as const,
-				contributionKind: 'modal' as const,
-			})),
-			...removals.map(contribution => ({
-				...contribution,
-				kind: 'remove' as const,
-				contributionKind: 'component' as const,
-			})),
-			...modalRemovals.map(contribution => ({
-				...contribution,
-				kind: 'remove' as const,
-				contributionKind: 'modal' as const,
-			})),
-		]);
 
 		for (const mutation of mutations) {
 			if (mutation.kind === 'remove') {
@@ -737,17 +696,7 @@ export class BaseClient {
 					const key = componentIdentity(mutation.contributionKind, customId);
 					const existing = componentsByCustomId.get(key);
 					if (!existing) continue;
-					assertCanMutatePluginContribution(
-						this.pluginRegistry,
-						mutation.record,
-						'remove',
-						mutation.contributionKind,
-						customId,
-						existing.owner,
-						`${mutation.contributionKind}s.remove`,
-					);
-					componentsByCustomId.delete(key);
-					recordContributionMutationDiagnostic(
+					authorizePluginMutation(
 						this.pluginRegistry,
 						mutation,
 						'remove',
@@ -756,15 +705,12 @@ export class BaseClient {
 						existing.owner,
 						`${mutation.contributionKind}s.remove`,
 					);
+					componentsByCustomId.delete(key);
 				}
 				continue;
 			}
 
-			const constructors =
-				mutation.contributionKind === 'component'
-					? (mutation as PluginComponentContribution & { contributionKind: 'component' }).components
-					: (mutation as PluginModalContribution & { contributionKind: 'modal' }).modals;
-			for (const constructor of constructors) {
+			for (const constructor of mutation.constructors) {
 				const instance = this.createPluginComponentInstance(
 					constructor,
 					mutation.record,
@@ -780,25 +726,14 @@ export class BaseClient {
 				const key = componentIdentity(mutation.contributionKind, instance.customId);
 				const existing = componentsByCustomId.get(key);
 				if (existing && !mutation.override) {
-					throw createPluginConflictError(
-						mutation.record.plugin.name,
+					throw recordConflictError(
+						mutation.record,
 						`${mutation.contributionKind}s.add`,
-						mutation.record.index,
 						`${capitalizePluginKind(mutation.contributionKind)} "${instance.customId}" is already registered.`,
-						mutation.record.plugin.instanceId,
 					);
 				}
 				if (existing) {
-					assertCanMutatePluginContribution(
-						this.pluginRegistry,
-						mutation.record,
-						'override',
-						mutation.contributionKind,
-						instance.customId,
-						existing.owner,
-						`${mutation.contributionKind}s.add`,
-					);
-					recordContributionMutationDiagnostic(
+					authorizePluginMutation(
 						this.pluginRegistry,
 						mutation,
 						'override',
@@ -832,12 +767,22 @@ export class BaseClient {
 		record: PluginRuntimeRecord,
 		phase: string,
 	) {
-		if (typeof command !== 'function') return command;
-		return this.runPluginHandlerCreators('command', command, () => {
+		return this.constructPluginHandler<HandleableCommand>('command', command, record, phase);
+	}
+
+	/** Builds a contributed class through plugin handler creators; instances pass through untouched. */
+	private constructPluginHandler<T extends PluginHandlerConstructor>(
+		kind: PluginHandlerKind,
+		value: T | InstanceType<T>,
+		record: PluginRuntimeRecord,
+		phase: string,
+	): InstanceType<T> {
+		if (typeof value !== 'function') return value as InstanceType<T>;
+		return this.runPluginHandlerCreators(kind, value as T, () => {
 			try {
-				return new command();
+				return new (value as T)() as InstanceType<T>;
 			} catch (error) {
-				throw wrapPluginError(record.plugin.name, phase, record.index, error, undefined, record.plugin.instanceId);
+				throw wrapRecordError(record, phase, error);
 			}
 		});
 	}
@@ -848,40 +793,17 @@ export class BaseClient {
 		phase: string,
 		kind: PluginHandlerKind,
 	) {
-		const instance =
-			typeof constructor !== 'function'
-				? constructor
-				: (this.runPluginHandlerCreators(kind, constructor as PluginHandlerConstructor, () => {
-						try {
-							return new constructor() as InstanceType<PluginHandlerConstructor>;
-						} catch (error) {
-							throw wrapPluginError(
-								record.plugin.name,
-								phase,
-								record.index,
-								error,
-								undefined,
-								record.plugin.instanceId,
-							);
-						}
-					}) as ComponentCommands);
+		const instance = this.constructPluginHandler(
+			kind,
+			constructor as PluginHandlerConstructor | ComponentCommands,
+			record,
+			phase,
+		) as ComponentCommands;
 		if (kind === 'modal' && !(instance instanceof ModalCommand)) {
-			throw createPluginConflictError(
-				record.plugin.name,
-				phase,
-				record.index,
-				'Plugin modal contribution must be a ModalCommand.',
-				record.plugin.instanceId,
-			);
+			throw recordConflictError(record, phase, 'Plugin modal contribution must be a ModalCommand.');
 		}
 		if (kind === 'component' && !(instance instanceof ComponentCommand)) {
-			throw createPluginConflictError(
-				record.plugin.name,
-				phase,
-				record.index,
-				'Plugin component contribution must be a ComponentCommand.',
-				record.plugin.instanceId,
-			);
+			throw recordConflictError(record, phase, 'Plugin component contribution must be a ComponentCommand.');
 		}
 		return instance;
 	}
@@ -900,14 +822,7 @@ export class BaseClient {
 				try {
 					return contribution.creator(constructor, next, metadata);
 				} catch (error) {
-					throw wrapPluginError(
-						contribution.record.plugin.name,
-						`handlers.construct:${kind}`,
-						contribution.record.index,
-						error,
-						undefined,
-						contribution.record.plugin.instanceId,
-					);
+					throw wrapRecordError(contribution.record, `handlers.construct:${kind}`, error);
 				}
 			},
 			create,
@@ -937,14 +852,7 @@ export class BaseClient {
 					current = transformed;
 				}
 			} catch (error) {
-				throw wrapPluginError(
-					contribution.record.plugin.name,
-					`handlers.transform:${kind}`,
-					contribution.record.index,
-					error,
-					undefined,
-					contribution.record.plugin.instanceId,
-				);
+				throw wrapRecordError(contribution.record, `handlers.transform:${kind}`, error);
 			}
 		}
 		return current;

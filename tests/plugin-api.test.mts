@@ -19,11 +19,10 @@ import {
 	type GatewaySendPayload,
 	ModalCommand,
 	PluginOrder,
-	runPluginCommandObservers,
-	runPluginHooks,
 	WorkerClient,
 } from '../src';
 import { BaseClient } from '../src/client/base';
+import { runPluginCommandObservers, runPluginHooks } from '../src/client/plugins/runtime';
 import { ShardManager } from '../src/websocket';
 
 function runtimeConfig() {

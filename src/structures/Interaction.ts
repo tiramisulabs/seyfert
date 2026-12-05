@@ -913,11 +913,13 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	getChannels(customId: string, required: true): ResolvedChannel[];
 	getChannels(customId: string, required?: false): ResolvedChannel[] | void;
 	getChannels(customId: string, required?: boolean): ResolvedChannel[] | void {
-		const component = this.getComponent(customId, [ComponentType.ChannelSelect]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a channel select menu` },
-			});
+		const component = findModalComponent(
+			this,
+			customId,
+			ComponentType.ChannelSelect,
+			required,
+			'a channel select menu',
+		);
 		if (component && 'values' in component) {
 			const resolved = this.data.resolved?.channels;
 			return component.values.filter(x => resolved?.[x]).map(x => channelFrom(resolved![x], this.client));
@@ -927,11 +929,7 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	getRoles(customId: string, required: true): GuildRoleStructure[];
 	getRoles(customId: string, required?: false): GuildRoleStructure[] | void;
 	getRoles(customId: string, required?: boolean): GuildRoleStructure[] | void {
-		const component = this.getComponent(customId, [ComponentType.RoleSelect]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a role select menu` },
-			});
+		const component = findModalComponent(this, customId, ComponentType.RoleSelect, required, 'a role select menu');
 		if (component && 'values' in component) {
 			const resolved = this.data.resolved?.roles;
 			return component.values
@@ -943,11 +941,7 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	getUsers(customId: string, required: true): UserStructure[];
 	getUsers(customId: string, required?: false): UserStructure[] | void;
 	getUsers(customId: string, required?: boolean): UserStructure[] | void {
-		const component = this.getComponent(customId, [ComponentType.UserSelect]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a user select menu` },
-			});
+		const component = findModalComponent(this, customId, ComponentType.UserSelect, required, 'a user select menu');
 		if (component && 'values' in component) {
 			const resolved = this.data.resolved?.users;
 			return component.values.filter(x => resolved?.[x]).map(x => Transformers.User(this.client, resolved![x]));
@@ -966,11 +960,13 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 		customId: string,
 		required?: boolean,
 	): (UserStructure | GuildRoleStructure | InteractionGuildMemberStructure)[] | void {
-		const component = this.getComponent(customId, [ComponentType.MentionableSelect]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a mentionable select menu` },
-			});
+		const component = findModalComponent(
+			this,
+			customId,
+			ComponentType.MentionableSelect,
+			required,
+			'a mentionable select menu',
+		);
 		if (component && 'values' in component) {
 			const resolved = this.data.resolved;
 			return component.values.map(x => {
@@ -993,11 +989,7 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	getRadioValues(customId: string, required: true): string;
 	getRadioValues(customId: string, required?: false): string | void;
 	getRadioValues(customId: string, required?: boolean): string | void {
-		const component = this.getComponent(customId, [ComponentType.RadioGroup]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a radio group` },
-			});
+		const component = findModalComponent(this, customId, ComponentType.RadioGroup, required, 'a radio group');
 		if (component && 'value' in component) {
 			return component.value as string;
 		}
@@ -1009,11 +1001,7 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	getCheckboxValues(customId: string, required: true): string[];
 	getCheckboxValues(customId: string, required?: false): string[] | void;
 	getCheckboxValues(customId: string, required?: boolean): string[] | void {
-		const component = this.getComponent(customId, [ComponentType.CheckboxGroup]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a checkbox group` },
-			});
+		const component = findModalComponent(this, customId, ComponentType.CheckboxGroup, required, 'a checkbox group');
 		if (component && 'values' in component) {
 			return component.values as string[];
 		}
@@ -1022,11 +1010,7 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	getCheckbox(customId: string, required: true): boolean;
 	getCheckbox(customId: string, required?: false): boolean | void;
 	getCheckbox(customId: string, required?: boolean): boolean | void {
-		const component = this.getComponent(customId, [ComponentType.Checkbox]);
-		if (!component && required)
-			throw new SeyfertError('INTERNAL_ERROR', {
-				metadata: { detail: `${customId} component not found or is not a checkbox` },
-			});
+		const component = findModalComponent(this, customId, ComponentType.Checkbox, required, 'a checkbox');
 		if (component && 'value' in component) {
 			return !!component.value;
 		}
@@ -1070,4 +1054,20 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 	isModal(): this is ModalSubmitInteraction {
 		return true;
 	}
+}
+
+/** Finds a labelled modal component of `type`, throwing when it is required and missing. */
+function findModalComponent(
+	interaction: ModalSubmitInteraction,
+	customId: string,
+	type: ComponentType,
+	required: boolean | undefined,
+	kind: string,
+) {
+	const component = interaction.getComponent(customId, [type]);
+	if (!component && required)
+		throw new SeyfertError('INTERNAL_ERROR', {
+			metadata: { detail: `${customId} component not found or is not ${kind}` },
+		});
+	return component;
 }
