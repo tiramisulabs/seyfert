@@ -13,7 +13,14 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	parse(data: APIChannel, id: string, guild_id: string) {
-		const { permission_overwrites, ...rest } = super.parse(data, id, guild_id);
+		if (!('permission_overwrites' in data)) return super.parse(data, id, guild_id);
+		const { permission_overwrites: _permission_overwrites, ...rest } = data as APIChannel & {
+			id?: string;
+			guild_id?: string;
+			permission_overwrites?: unknown;
+		};
+		if (!rest.id) rest.id = id;
+		rest.guild_id = guild_id;
 		return rest;
 	}
 

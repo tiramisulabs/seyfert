@@ -262,11 +262,20 @@ describe.each(adapterKinds)('%s custom cache routing', kind => {
 			assert.deepEqual(adapter.get(key), { id: 'entry' });
 			assert.deepEqual(adapter.keys(relationship[0]), [key]);
 			assert.equal(adapter.contains(relationship[0], relationship[1]), true);
-			assert.equal(adapter.keyToStorage.size, indexed ? 1 : 0);
+			if (adapter instanceof LimitedMemoryAdapter) {
+				assert.equal(adapter.keyToStorage.size, indexed ? 1 : 0);
+			} else {
+				assert.equal(adapter.buckets.size, 1);
+				assert.equal(adapter.relationships.size, 1);
+			}
 
 			adapter.remove(key);
 			assert.equal(adapter.get(key), null);
 			assert.equal(adapter.contains(relationship[0], relationship[1]), false);
+			if (adapter instanceof MemoryAdapter) {
+				assert.equal(adapter.buckets.size, 0);
+				assert.equal(adapter.relationships.size, 0);
+			}
 		},
 	);
 });
@@ -289,8 +298,13 @@ describe.each(adapterKinds)('%s relationship removal', kind => {
 		adapter.removeToRelationship(relationship, ['missing', 'second']);
 		assert.equal(adapter.count(relationship), 0);
 		assert.equal(adapter.get(`${prefix}second`), null);
-		assert.equal(adapter.storage.size, 0);
-		assert.equal(adapter.keyToStorage.size, 0);
+		if (adapter instanceof LimitedMemoryAdapter) {
+			assert.equal(adapter.storage.size, 0);
+			assert.equal(adapter.keyToStorage.size, 0);
+		} else {
+			assert.equal(adapter.buckets.size, 0);
+			assert.equal(adapter.relationships.size, 0);
+		}
 	});
 });
 
@@ -389,7 +403,12 @@ describe.each(adapterKinds)('%s atomic write failures', kind => {
 
 		expect(() => adapter.set(key, value, [to, id])).toThrow('encode failed');
 		assert.equal(adapter.contains(to, id), false);
-		assert.equal(adapter.storage.size, 0);
+		if (adapter instanceof LimitedMemoryAdapter) {
+			assert.equal(adapter.storage.size, 0);
+		} else {
+			assert.equal(adapter.buckets.size, 0);
+			assert.equal(adapter.relationships.size, 0);
+		}
 	});
 
 	test('does not create custom routing state when encoding fails', () => {
@@ -402,8 +421,13 @@ describe.each(adapterKinds)('%s atomic write failures', kind => {
 		});
 
 		expect(() => adapter.set('custom.entry', { id: 'entry' }, ['custom', 'entry'])).toThrow('encode failed');
-		assert.equal(adapter.storage.size, 0);
-		assert.equal(adapter.keyToStorage.size, 0);
+		if (adapter instanceof LimitedMemoryAdapter) {
+			assert.equal(adapter.storage.size, 0);
+			assert.equal(adapter.keyToStorage.size, 0);
+		} else {
+			assert.equal(adapter.buckets.size, 0);
+			assert.equal(adapter.relationships.size, 0);
+		}
 		reject = false;
 		adapter.set('custom.entry', { id: 'entry' }, ['custom.guild-1', 'entry']);
 
@@ -1972,5 +1996,325 @@ describe('event dispatch with a failing cache adapter', () => {
 			['MESSAGE_CREATE', failure],
 			['TYPING_START', failure],
 		]);
+	});
+});
+
+describe('MemoryAdapter flat buckets and hybrid relationships', () => {
+	test('promotes relationships from array to Set at 128 entries and handles removals across the threshold', () => {
+		const adapter = new MemoryAdapter();
+		const guildId = 'guild-large';
+
+		for (let i = 0; i < 128; i++) {
+			adapter.set(`member.${guildId}.user-${i}`, { id: `user-${i}`, guild_id: guildId }, [
+				`member.${guildId}`,
+				`user-${i}`,
+			]);
+		}
+
+		expect(Array.isArray(adapter.relationships.get('member')?.get(guildId))).toBe(true);
+		expect(adapter.count(`member.${guildId}`)).toBe(128);
+		expect(adapter.contains(`member.${guildId}`, 'user-0')).toBe(true);
+		expect(adapter.contains(`member.${guildId}`, 'user-127')).toBe(true);
+
+		// Swap-remove in array mode
+		adapter.remove(`member.${guildId}.user-10`);
+		expect(adapter.count(`member.${guildId}`)).toBe(127);
+		expect(adapter.contains(`member.${guildId}`, 'user-10')).toBe(false);
+		expect(adapter.get(`member.${guildId}.user-10`)).toBeNull();
+		expect(adapter.contains(`member.${guildId}`, 'user-127')).toBe(true);
+
+		// Re-add and cross promotion threshold (> 128)
+		adapter.set(`member.${guildId}.user-10`, { id: 'user-10', guild_id: guildId }, [`member.${guildId}`, 'user-10']);
+		adapter.set(`member.${guildId}.user-128`, { id: 'user-128', guild_id: guildId }, [`member.${guildId}`, 'user-128']);
+		expect(adapter.relationships.get('member')?.get(guildId)).toBeInstanceOf(Set);
+		expect(adapter.count(`member.${guildId}`)).toBe(129);
+		expect(adapter.getToRelationship(`member.${guildId}`).length).toBe(129);
+		expect(adapter.keys(`member.${guildId}`).length).toBe(129);
+		expect(adapter.values(`member.${guildId}`).length).toBe(129);
+
+		// Overwrite existing entry does not duplicate
+		adapter.patch(`member.${guildId}.user-128`, { nick: 'updated' }, [`member.${guildId}`, 'user-128']);
+		expect(adapter.count(`member.${guildId}`)).toBe(129);
+		expect(adapter.get(`member.${guildId}.user-128`)).toEqual({
+			id: 'user-128',
+			guild_id: guildId,
+			nick: 'updated',
+		});
+
+		// Remove via removeToRelationship and removeRelationship
+		adapter.removeToRelationship(`member.${guildId}`, ['user-0', 'user-128', 'missing']);
+		expect(adapter.count(`member.${guildId}`)).toBe(127);
+		expect(adapter.get(`member.${guildId}.user-0`)).toBeNull();
+		expect(adapter.get(`member.${guildId}.user-128`)).toBeNull();
+
+		adapter.removeRelationship(`member.${guildId}`);
+		expect(adapter.count(`member.${guildId}`)).toBe(0);
+		expect(adapter.buckets.size).toBe(0);
+		expect(adapter.relationships.size).toBe(0);
+	});
+
+	test('supports opaque encode/decode codecs across all layouts, empty overwrites, and distinct relationship IDs', () => {
+		let blockDecode = false;
+		const adapter = new MemoryAdapter<string>({
+			encode: data => JSON.stringify(data),
+			decode: data => {
+				if (blockDecode) throw new Error('decode should not run');
+				return JSON.parse(data);
+			},
+		});
+
+		// root
+		adapter.set('guild.g1', { id: 'g1', member_count: 10 }, ['guild', 'g1']);
+		// guild-indexed (channel + overwrites including empty array)
+		adapter.set('channel.c1', { id: 'c1', guild_id: 'g1', name: 'general' }, ['channel.g1', 'c1']);
+		adapter.set('overwrite.c1', [{ id: 'r1', guild_id: 'g1', allow: '8', deny: '0', type: 0 }], ['overwrite.g1', 'c1']);
+		adapter.set('overwrite.c2', [], ['overwrite.g1', 'c2']);
+		// guild-keyed
+		adapter.set('member.g1.u1', { id: 'u1', guild_id: 'g1' }, ['member.g1', 'u1']);
+		// message with distinct physical vs relationship ID
+		adapter.set('message.phys-1', { id: 'phys-1', channel_id: 'c1', content: 'hi' }, ['message.c1', 'rel-1']);
+		// custom
+		adapter.set('custom.e1', { id: 'e1', value: 1 }, ['custom.g1', 'e1']);
+
+		expect(adapter.get('guild.g1')).toEqual({ id: 'g1', member_count: 10 });
+		expect(adapter.increment('guild.g1', 'member_count', 5)).toBe(15);
+		expect(adapter.get('guild.g1')).toEqual({ id: 'g1', member_count: 15 });
+		expect(adapter.get('overwrite.c2')).toEqual([]);
+		expect(adapter.keys('overwrite.g1').sort()).toEqual(['overwrite.c1', 'overwrite.c2']);
+		expect(adapter.keys('message.c1')).toEqual(['message.phys-1']);
+		expect(adapter.getToRelationship('message.c1')).toEqual(['rel-1']);
+		expect(adapter.scan('member.g1.*')).toEqual([{ id: 'u1', guild_id: 'g1' }]);
+		expect(adapter.scan('channel.*', true)).toEqual(['channel.c1']);
+
+		// Transition non-empty overwrites -> empty array -> remove without decode
+		adapter.set('overwrite.c1', [], ['overwrite.g1', 'c1']);
+		expect(adapter.get('overwrite.c1')).toEqual([]);
+
+		// Removals must never invoke decode
+		blockDecode = true;
+		adapter.remove('channel.c1');
+		adapter.removeToRelationship('overwrite.g1', 'c1');
+		adapter.removeRelationship('overwrite.g1');
+		adapter.remove('member.g1.u1');
+		adapter.removeToRelationship('message.c1', 'rel-1');
+		adapter.remove('custom.e1');
+		adapter.remove('guild.g1');
+		blockDecode = false;
+
+		expect(adapter.count('guild')).toBe(0);
+		expect(adapter.count('channel.g1')).toBe(0);
+		expect(adapter.count('overwrite.g1')).toBe(0);
+		expect(adapter.count('member.g1')).toBe(0);
+		expect(adapter.count('message.c1')).toBe(0);
+		expect(adapter.count('custom.g1')).toBe(0);
+		expect(adapter.buckets.size).toBe(0);
+		expect(adapter.relationships.size).toBe(0);
+	});
+
+	test('external async Adapter implementing only the standard Adapter interface works end-to-end', async () => {
+		const backing = new MemoryAdapter();
+		const observedCalls: string[] = [];
+		const observedBulkPatchEntries: Parameters<Adapter['bulkPatch']>[0][] = [];
+
+		const externalAdapter: Adapter = {
+			isAsync: true,
+			async start() {},
+			async scan(query: string, keys?: boolean) {
+				observedCalls.push('scan');
+				return keys ? backing.scan(query, true) : backing.scan(query, false);
+			},
+			async bulkGet(keys) {
+				observedCalls.push('bulkGet');
+				return backing.bulkGet(keys);
+			},
+			async get(key) {
+				observedCalls.push('get');
+				return backing.get(key);
+			},
+			async bulkSet(entries) {
+				observedCalls.push('bulkSet');
+				backing.bulkSet(entries);
+			},
+			async set(key, value, relationship) {
+				observedCalls.push('set');
+				backing.set(key, value, relationship);
+			},
+			async bulkPatch(entries) {
+				observedCalls.push('bulkPatch');
+				observedBulkPatchEntries.push(entries);
+				backing.bulkPatch(entries);
+			},
+			async patch(key, value, relationship) {
+				observedCalls.push('patch');
+				backing.patch(key, value, relationship);
+			},
+			async values(to) {
+				return backing.values(to);
+			},
+			async keys(to) {
+				return backing.keys(to);
+			},
+			async count(to) {
+				return backing.count(to);
+			},
+			async bulkRemove(keys) {
+				backing.bulkRemove(keys);
+			},
+			async remove(key) {
+				backing.remove(key);
+			},
+			async flush() {
+				backing.flush();
+			},
+			async contains(to, key) {
+				return backing.contains(to, key);
+			},
+			async getToRelationship(to) {
+				return backing.getToRelationship(to);
+			},
+			async removeToRelationship(to, keys) {
+				backing.removeToRelationship(to, keys);
+			},
+			async removeRelationship(to) {
+				backing.removeRelationship(to);
+			},
+		};
+
+		const client = new Client({
+			getRC: () => ({
+				locations: { base: '', output: '' },
+				intents,
+				token: '',
+			}),
+		});
+		client.setServices({ cache: { adapter: externalAdapter } });
+
+		// Standard conformance suite
+		await client.cache.testAdapter();
+
+		// Full GUILD_CREATE via guilds.patch must route through adapter.bulkPatch with hoisted relationship strings
+		await client.cache.guilds!.patch(CacheFrom.Gateway, 'g-ext', {
+			id: 'g-ext',
+			name: 'External Guild',
+			unavailable: false,
+			roles: [
+				{ id: 'r1', name: 'Role 1' },
+				{ id: 'r2', name: 'Role 2' },
+			],
+			channels: [
+				{
+					id: 'c1',
+					type: ChannelType.GuildText,
+					name: 'general',
+					permission_overwrites: [{ id: 'r1', allow: '8', deny: '0', type: 0 }],
+				},
+				{
+					id: 'c2',
+					type: ChannelType.GuildText,
+					name: 'random',
+					permission_overwrites: [{ id: 'r2', allow: '4', deny: '0', type: 0 }],
+				},
+			],
+			members: [
+				{
+					user: { id: 'u1', username: 'alice', discriminator: '0', avatar: null },
+					roles: ['r1'],
+					joined_at: '2024-01-01T00:00:00.000Z',
+					deaf: false,
+					mute: false,
+					flags: 0,
+				},
+			],
+		} as any);
+
+		expect(observedCalls).toContain('bulkPatch');
+		expect(observedBulkPatchEntries.length).toBe(1);
+		expect(await client.cache.guilds!.raw('g-ext')).toMatchObject({ id: 'g-ext', name: 'External Guild' });
+		expect(await client.cache.roles!.count('g-ext')).toBe(2);
+		expect(await client.cache.channels!.count('g-ext')).toBe(2);
+		expect(await client.cache.overwrites!.count('g-ext')).toBe(2);
+		expect(await client.cache.members!.count('g-ext')).toBe(1);
+		expect(await client.cache.users!.count()).toBe(1);
+		expect(await client.cache.channels!.raw('c1')).not.toHaveProperty('permission_overwrites');
+
+		await client.cache.messages!.set(CacheFrom.Gateway, 'm1', 'c1', {
+			id: 'm1',
+			channel_id: 'c1',
+			content: 'hello',
+			author: { id: 'u2', username: 'bob', discriminator: '0', avatar: null },
+		});
+		expect(await client.cache.messages!.count('c1')).toBe(1);
+		expect(await client.cache.users!.raw('u2')).toMatchObject({ id: 'u2', username: 'bob' });
+
+		await client.cache.guilds!.remove('g-ext');
+		expect(await client.cache.guilds!.raw('g-ext')).toBeUndefined();
+		expect(await client.cache.channels!.count('g-ext')).toBe(0);
+		expect(await client.cache.roles!.count('g-ext')).toBe(0);
+		expect(await client.cache.overwrites!.count('g-ext')).toBe(0);
+		expect(await client.cache.members!.count('g-ext')).toBe(0);
+		expect(await client.cache.messages!.count('c1')).toBe(0);
+	});
+
+	test('preserves standard root entries when mixed with non-standard root relationships', () => {
+		const adapter = new MemoryAdapter();
+		adapter.set('user.u1', { id: 'u1' }, ['user', 'u1']);
+		adapter.set('user.u2', { id: 'u2' }, ['user', 'alias-2']);
+		adapter.set('user.u3', { id: 'u3' }, ['user', 'u3']);
+
+		expect(adapter.count('user')).toBe(3);
+		expect(adapter.contains('user', 'u1')).toBe(true);
+		expect(adapter.contains('user', 'alias-2')).toBe(true);
+		expect(adapter.contains('user', 'u3')).toBe(true);
+		expect(adapter.keys('user').sort()).toEqual(['user.u1', 'user.u2', 'user.u3']);
+		expect(adapter.getToRelationship('user').sort()).toEqual(['alias-2', 'u1', 'u3']);
+
+		adapter.remove('user.u1');
+		expect(adapter.count('user')).toBe(2);
+		expect(adapter.contains('user', 'u1')).toBe(false);
+
+		adapter.removeToRelationship('user', 'u3');
+		expect(adapter.count('user')).toBe(1);
+		expect(adapter.keys('user')).toEqual(['user.u2']);
+
+		adapter.removeRelationship('user');
+		expect(adapter.count('user')).toBe(0);
+		expect(adapter.buckets.size).toBe(0);
+		expect(adapter.relationships.size).toBe(0);
+	});
+
+	test('scan binds this when invoking stateful codec decode', () => {
+		class StatefulCodec {
+			prefix = 'decoded:';
+			encode(data: { id: string; name: string }) {
+				return `${data.id}|${data.name}`;
+			}
+			decode(raw: string) {
+				const [id, name] = raw.split('|');
+				return { id, name: `${this.prefix}${name}` };
+			}
+		}
+		const adapter = new MemoryAdapter(new StatefulCodec());
+		adapter.set('channel.c1', { id: 'c1', name: 'general' }, ['channel.g1', 'c1']);
+		expect(adapter.scan('channel.*')).toEqual([{ id: 'c1', name: 'decoded:general' }]);
+	});
+
+	test('guilds direct write handles prefixed guild IDs and honors prototype spies', async () => {
+		const adapter = new MemoryAdapter();
+		const client: any = {};
+		const cache = new Cache(0, adapter, {}, client);
+		client.cache = cache;
+
+		await cache.guilds!.set(CacheFrom.Test, 'guild.g-pref', { id: 'g-pref', name: 'Prefixed' } as any);
+		expect(await cache.guilds!.raw('g-pref')).toEqual({ id: 'g-pref', name: 'Prefixed' });
+		expect(await cache.guilds!.raw('guild.g-pref')).toEqual({ id: 'g-pref', name: 'Prefixed' });
+
+		const spy = vi.spyOn(MemoryAdapter.prototype, 'bulkPatch');
+		try {
+			await cache.guilds!.patch(CacheFrom.Test, 'g-pref', { id: 'g-pref', name: 'Patched' } as any);
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(await cache.guilds!.raw('g-pref')).toEqual({ id: 'g-pref', name: 'Patched' });
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });

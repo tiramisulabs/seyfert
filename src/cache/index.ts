@@ -10,7 +10,7 @@ import {
 	GatewayIntentBits,
 	type GatewayMessageCreateDispatchData,
 } from '../types';
-import type { Adapter, AdapterEntry } from './adapters';
+import { type Adapter, type AdapterEntry, MemoryAdapter } from './adapters';
 import { testCacheAdapter } from './conformance';
 import { GuildWriteQueue, type GuildWriteStage } from './guild-write-queue';
 import { Bans } from './resources/bans';
@@ -335,8 +335,24 @@ export class Cache {
 		return obj as BulkGetResult<Keys[number][0]>;
 	}
 
+	/** @internal Returns the built-in MemoryAdapter when bulk writes are neither overridden nor spied on. */
+	getDirectMemoryAdapter(patch: boolean): MemoryAdapter<any> | undefined {
+		const adapter = this.adapter;
+		if (!(adapter instanceof MemoryAdapter)) return undefined;
+		if (patch) {
+			if (this.bulkPatch !== defaultCacheBulkPatch) return undefined;
+			if (adapter.bulkPatch !== defaultMemoryBulkPatch) return undefined;
+		} else {
+			if (this.bulkSet !== defaultCacheBulkSet) return undefined;
+			if (adapter.bulkSet !== defaultMemoryBulkSet) return undefined;
+		}
+		return adapter;
+	}
+
 	private _buildBulkWrites(keys: BulkWriteKey[]) {
 		const writes: AdapterEntry[] = [];
+		let cachedGuildId: string | undefined;
+		let cachedRelationships: Partial<Record<GuildBased | GuildRelated, string>> | undefined;
 		for (const [from, type, data, id, guildId] of keys) {
 			switch (type) {
 				case 'roles':
@@ -348,8 +364,12 @@ export class Cache {
 				case 'messages': {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
-					const relationship = resource.hashId(guildId!);
-					if (type !== 'overwrites' && type !== 'messages') data.guild_id = guildId;
+					if (guildId !== cachedGuildId) {
+						cachedGuildId = guildId;
+						cachedRelationships = {};
+					}
+					const relationship = (cachedRelationships![type] ??= resource.hashId(guildId!));
+					if (type !== 'overwrites' && type !== 'messages' && type !== 'channels') data.guild_id = guildId;
 					if (type === 'messages' && data?.author?.id && this.users?.filter(data.author, data.author.id, from)) {
 						writes.push([this.users.hashId(data.author.id), data.author, [this.users.namespace, data.author.id]]);
 					}
@@ -362,7 +382,11 @@ export class Cache {
 				case 'presences': {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
-					const relationship = resource.hashId(guildId!);
+					if (guildId !== cachedGuildId) {
+						cachedGuildId = guildId;
+						cachedRelationships = {};
+					}
+					const relationship = (cachedRelationships![type] ??= resource.hashId(guildId!));
 					data.guild_id = guildId;
 					writes.push([resource.hashGuildId(guildId!, id), resource.parse(data, id, guildId!), [relationship, id]]);
 					break;
@@ -381,11 +405,78 @@ export class Cache {
 		return writes;
 	}
 
+	private _writeBulkDirect(adapter: MemoryAdapter<any>, keys: BulkWriteKey[], patch: boolean) {
+		for (const [from, type, data, id, guildId] of keys) {
+			switch (type) {
+				case 'roles':
+				case 'stickers':
+				case 'channels':
+				case 'stageInstances':
+				case 'emojis':
+				case 'overwrites':
+				case 'messages': {
+					const resource = this[type];
+					if (!resource?.filter(data, id, guildId, from)) continue;
+					const ns = resource.namespace;
+					if (type !== 'overwrites' && type !== 'messages' && type !== 'channels') data.guild_id = guildId;
+					if (type === 'messages' && data?.author?.id && this.users?.filter(data.author, data.author.id, from)) {
+						const userNs = this.users.namespace;
+						const authorId = data.author.id;
+						adapter.writeEntry(userNs, stripNamespace(userNs, authorId), data.author, '', authorId, patch);
+					}
+					adapter.writeEntry(
+						ns,
+						stripNamespace(ns, id),
+						resource.parse(data, id, guildId!),
+						stripNamespace(ns, guildId!),
+						id,
+						patch,
+					);
+					break;
+				}
+				case 'bans':
+				case 'voiceStates':
+				case 'members':
+				case 'presences': {
+					const resource = this[type];
+					if (!resource?.filter(data, id, guildId, from)) continue;
+					const ns = resource.namespace;
+					const scope = stripNamespace(ns, guildId!);
+					const bucketKey =
+						id.startsWith(ns) && id.charCodeAt(ns.length) === 46 ? id.slice(ns.length + 1) : `${scope}.${id}`;
+					data.guild_id = guildId;
+					adapter.writeEntry(ns, bucketKey, resource.parse(data, id, guildId!), scope, id, patch);
+					break;
+				}
+				case 'users':
+				case 'guilds': {
+					const resource = this[type];
+					if (!resource?.filter(data, id, from)) continue;
+					const ns = resource.namespace;
+					adapter.writeEntry(ns, stripNamespace(ns, id), data, '', id, patch);
+					break;
+				}
+				default:
+					throw new SeyfertError('INTERNAL_ERROR', { metadata: { detail: `Invalid type ${type}` } });
+			}
+		}
+	}
+
 	async bulkPatch(keys: BulkWriteKey[]) {
+		const direct = this.getDirectMemoryAdapter(true);
+		if (direct) {
+			this._writeBulkDirect(direct, keys, true);
+			return;
+		}
 		await this.adapter.bulkPatch(this._buildBulkWrites(keys));
 	}
 
 	async bulkSet(keys: BulkWriteKey[]) {
+		const direct = this.getDirectMemoryAdapter(false);
+		if (direct) {
+			this._writeBulkDirect(direct, keys, false);
+			return;
+		}
 		await this.adapter.bulkSet(this._buildBulkWrites(keys));
 	}
 
@@ -465,7 +556,13 @@ export class Cache {
 			case 'GUILD_CREATE':
 			case 'GUILD_UPDATE':
 			case 'RAW_GUILD_CREATE':
-				await this.guilds?.patch(CacheFrom.Gateway, event.d.id, { unavailable: false, ...event.d });
+				if (this.guilds) {
+					await this.guilds.patch(
+						CacheFrom.Gateway,
+						event.d.id,
+						Object.hasOwn(event.d, 'unavailable') ? event.d : { unavailable: false, ...event.d },
+					);
+				}
 				break;
 			case 'GUILD_DELETE':
 			case 'RAW_GUILD_DELETE':
@@ -688,10 +785,19 @@ export class Cache {
 	}
 }
 
+const defaultMemoryBulkSet = MemoryAdapter.prototype.bulkSet;
+const defaultMemoryBulkPatch = MemoryAdapter.prototype.bulkPatch;
+const defaultCacheBulkSet = Cache.prototype.bulkSet;
+const defaultCacheBulkPatch = Cache.prototype.bulkPatch;
+
 export enum CacheFrom {
 	Gateway = 1,
 	Rest,
 	Test,
+}
+
+function stripNamespace(namespace: string, id: string) {
+	return id.startsWith(namespace) && id.charCodeAt(namespace.length) === 46 ? id.slice(namespace.length + 1) : id;
 }
 
 // An ordered cache phase must drain both writes before a later snapshot can start, including on failure.
