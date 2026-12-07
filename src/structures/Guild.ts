@@ -14,6 +14,7 @@ import { BaseChannel, WebhookGuildMethods } from './channels';
 import { GuildEmoji } from './Emoji';
 import { BaseGuild } from './extra/BaseGuild';
 import type { DiscordBase } from './extra/DiscordBase';
+import { defineLazyProperties } from './extra/lazy';
 import { GuildBan } from './GuildBan';
 import { GuildCommunityMethods } from './GuildCommunityMethods';
 import { GuildMember } from './GuildMember';
@@ -43,7 +44,7 @@ export class Guild<State extends StructStates = 'api'> extends (BaseGuild as unk
 		}
 	}
 
-	webhooks = WebhookGuildMethods.guild({ client: this.client, guildId: this.id });
+	declare webhooks: ReturnType<typeof WebhookGuildMethods.guild>;
 
 	get maxStickers(): MaxStickers {
 		switch (this.premiumTier) {
@@ -83,16 +84,16 @@ export class Guild<State extends StructStates = 'api'> extends (BaseGuild as unk
 		return this.client.threads.listGuildActive(this.id, force);
 	}
 
-	templates = GuildTemplate.methods({ client: this.client, guildId: this.id });
-	stickers = Sticker.methods({ client: this.client, guildId: this.id });
-	members = GuildMember.methods({ client: this.client, guildId: this.id });
-	moderationRules = AutoModerationRule.methods({ client: this.client, guildId: this.id });
-	roles = GuildRole.methods({ client: this.client, guildId: this.id });
-	channels = BaseChannel.allMethods({ client: this.client, guildId: this.id });
-	emojis = GuildEmoji.methods({ client: this.client, guildId: this.id });
-	bans = GuildBan.methods({ client: this.client, guildId: this.id });
-	events = GuildScheduledEvent.methods({ client: this.client, guildId: this.id });
-	community = GuildCommunityMethods({ client: this.client, guildId: this.id });
+	declare templates: ReturnType<typeof GuildTemplate.methods>;
+	declare stickers: ReturnType<typeof Sticker.methods>;
+	declare members: ReturnType<typeof GuildMember.methods>;
+	declare moderationRules: ReturnType<typeof AutoModerationRule.methods>;
+	declare roles: ReturnType<typeof GuildRole.methods>;
+	declare channels: ReturnType<typeof BaseChannel.allMethods>;
+	declare emojis: ReturnType<typeof GuildEmoji.methods>;
+	declare bans: ReturnType<typeof GuildBan.methods>;
+	declare events: ReturnType<typeof GuildScheduledEvent.methods>;
+	declare community: ReturnType<typeof GuildCommunityMethods>;
 
 	edit(body: RESTPatchAPIGuildJSONBody, reason?: string): Promise<GuildStructure<'api'>> {
 		return this.client.guilds.edit(this.id, body, reason);
@@ -102,12 +103,31 @@ export class Guild<State extends StructStates = 'api'> extends (BaseGuild as unk
 		return this.client.guilds.searchMessages(this.id, query, wait);
 	}
 
-	invites = {
-		list: () => this.client.invites.guilds.list(this.id),
-		create: (data: CreateInviteFromChannel) => this.client.invites.channels.create(data),
-		delete: (code: string, reason?: string) => this.client.invites.delete(code, reason),
+	declare invites: ReturnType<typeof guildInvites>;
+}
+
+function guildInvites(guild: Guild) {
+	return {
+		list: () => guild.client.invites.guilds.list(guild.id),
+		create: (data: CreateInviteFromChannel) => guild.client.invites.channels.create(data),
+		delete: (code: string, reason?: string) => guild.client.invites.delete(code, reason),
 	};
 }
+
+defineLazyProperties(Guild, {
+	webhooks: guild => WebhookGuildMethods.guild({ client: guild.client, guildId: guild.id }),
+	templates: guild => GuildTemplate.methods({ client: guild.client, guildId: guild.id }),
+	stickers: guild => Sticker.methods({ client: guild.client, guildId: guild.id }),
+	members: guild => GuildMember.methods({ client: guild.client, guildId: guild.id }),
+	moderationRules: guild => AutoModerationRule.methods({ client: guild.client, guildId: guild.id }),
+	roles: guild => GuildRole.methods({ client: guild.client, guildId: guild.id }),
+	channels: guild => BaseChannel.allMethods({ client: guild.client, guildId: guild.id }),
+	emojis: guild => GuildEmoji.methods({ client: guild.client, guildId: guild.id }),
+	bans: guild => GuildBan.methods({ client: guild.client, guildId: guild.id }),
+	events: guild => GuildScheduledEvent.methods({ client: guild.client, guildId: guild.id }),
+	community: guild => GuildCommunityMethods({ client: guild.client, guildId: guild.id }),
+	invites: guildInvites,
+});
 
 /** Maximun custom guild emojis per level */
 export type MaxEmojis = 50 | 100 | 150 | 250;

@@ -58,6 +58,30 @@ describe('mix decorator', () => {
 		expect(instance.baseMethod()).toBe('override');
 	});
 
+	it('copies mixin members onto the prototype once instead of constructing mixins per instance', () => {
+		let constructed = 0;
+		class CountingMixin {
+			constructor() {
+				constructed++;
+			}
+			mixinMethod() {
+				return 'mixin';
+			}
+		}
+
+		interface TestClass extends CountingMixin {}
+		@mix(CountingMixin)
+		class TestClass extends BaseClass {}
+
+		const first = new TestClass();
+		const second = new TestClass();
+
+		expect(constructed).toBe(0);
+		expect(first.mixinMethod()).toBe('mixin');
+		expect(Object.hasOwn(first, 'mixinMethod')).toBe(false);
+		expect(first.mixinMethod).toBe(second.mixinMethod);
+	});
+
 	it('should handle multiple levels of inheritance', () => {
 		class Level1 {
 			level1() {
