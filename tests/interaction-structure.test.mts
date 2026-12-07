@@ -94,33 +94,4 @@ describe('interaction structure resolution', () => {
 		expect(modal.getFiles('uploadA')?.map(f => f.id)).toEqual(['a1']);
 		expect(modal.getFiles('uploadB')?.map(f => f.id)).toEqual(['b1']);
 	});
-
-	test('lazy interaction and select menu properties memoize, stay assignable, and share member.user', () => {
-		const menu = new MentionableSelectMenuInteraction(
-			{ cache: {} } as never,
-			interactionData({
-				component_type: 7,
-				custom_id: 'm',
-				values: ['r1', 'u1'],
-				resolved: {
-					roles: { r1: { id: 'r1', name: 'role', permissions: '0' } },
-					members: { u1: resolvedMember },
-					users: { u1: resolvedUser },
-				},
-			}),
-		);
-
-		expect(Object.hasOwn(menu, 'appPermissions')).toBe(false);
-		expect(Object.hasOwn(menu, 'roles')).toBe(false);
-		expect(menu.user).toBe(menu.member?.user);
-		expect(menu.appPermissions).toBe(menu.appPermissions);
-		expect(menu.entitlements).toBe(menu.entitlements);
-		expect(menu.roles).toBe(menu.roles);
-		expect(menu.members).toBe(menu.members);
-		expect(menu.users).toBe(menu.users);
-
-		const replacement: typeof menu.roles = [];
-		menu.roles = replacement;
-		expect(menu.roles).toBe(replacement);
-	});
 });

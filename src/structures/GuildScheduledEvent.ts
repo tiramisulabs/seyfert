@@ -13,7 +13,6 @@ import type { MethodContext, ObjectToLower } from '../common';
 import type {
 	APIGuildScheduledEvent,
 	APIGuildScheduledEventUser,
-	APIUser,
 	RESTGetAPIGuildScheduledEventQuery,
 	RESTGetAPIGuildScheduledEventsQuery,
 	RESTGetAPIGuildScheduledEventUsersQuery,
@@ -22,12 +21,6 @@ import type {
 } from '../types';
 import { GuildScheduledEventEntityType } from '../types';
 import { DiscordBase } from './extra/DiscordBase';
-import { defineLazyProperties } from './extra/lazy';
-
-const RAW_SUBSCRIBER = Symbol('seyfert.rawScheduledSubscriber');
-const RAW_EVENT_CREATOR = Symbol('seyfert.rawScheduledEventCreator');
-type SubscriberInternal = GuildScheduledSubscriber & { [RAW_SUBSCRIBER]?: APIGuildScheduledEventUser };
-type EventInternal = GuildScheduledEvent & { [RAW_EVENT_CREATOR]?: APIUser };
 
 /**
  * A subscriber of a guild scheduled event.
@@ -46,29 +39,21 @@ export interface GuildScheduledSubscriber
 }
 
 export class GuildScheduledSubscriber extends DiscordBase {
-	declare user: UserStructure;
-	declare member?: GuildMemberStructure;
+	user!: UserStructure;
+	member?: GuildMemberStructure;
 	constructor(
 		client: UsingClient,
 		data: APIGuildScheduledEventUser,
 		readonly guildId: string,
 	) {
-		super(client, data as APIGuildScheduledEventUser & { id: string });
-		this.id = data.user.id;
+		super(client, { ...data, id: data.user.id });
 		this.eventId = data.guild_scheduled_event_id;
-		(this as SubscriberInternal)[RAW_SUBSCRIBER] = data;
+		this.user = Transformers.User(client, data.user);
+		if (data.member) {
+			this.member = Transformers.GuildMember(client, data.member, data.user, guildId);
+		}
 	}
 }
-
-defineLazyProperties(GuildScheduledSubscriber, {
-	user: subscriber => Transformers.User(subscriber.client, (subscriber as SubscriberInternal)[RAW_SUBSCRIBER]!.user),
-	member: subscriber => {
-		const raw = (subscriber as SubscriberInternal)[RAW_SUBSCRIBER]!;
-		return raw.member
-			? Transformers.GuildMember(subscriber.client, raw.member, raw.user, subscriber.guildId)
-			: undefined;
-	},
-});
 
 /**
  * Represents a Discord guild scheduled event.
@@ -82,10 +67,12 @@ defineLazyProperties(GuildScheduledSubscriber, {
 export interface GuildScheduledEvent extends DiscordBase, ObjectToLower<Omit<APIGuildScheduledEvent, 'creator'>> {}
 
 export class GuildScheduledEvent extends DiscordBase<APIGuildScheduledEvent> {
-	declare creator?: UserStructure;
+	creator?: UserStructure;
 	constructor(client: UsingClient, data: APIGuildScheduledEvent) {
 		super(client, data);
-		if (data.creator) (this as EventInternal)[RAW_EVENT_CREATOR] = data.creator;
+		if (data.creator) {
+			this.creator = Transformers.User(client, data.creator);
+		}
 	}
 
 	/**
@@ -180,10 +167,3 @@ export class GuildScheduledEvent extends DiscordBase<APIGuildScheduledEvent> {
 		};
 	}
 }
-
-defineLazyProperties(GuildScheduledEvent, {
-	creator: event => {
-		const raw = (event as EventInternal)[RAW_EVENT_CREATOR];
-		return raw ? Transformers.User(event.client, raw) : undefined;
-	},
-});

@@ -82,11 +82,7 @@ import {
 } from '../types';
 import { type AllChannels, channelFrom, type ResolvedChannel } from './';
 import { DiscordBase } from './extra/DiscordBase';
-import { defineLazyProperties } from './extra/lazy';
 import { PermissionsBitField } from './extra/Permissions';
-
-const RAW_INTERACTION = Symbol('seyfert.rawInteraction');
-type BaseInteractionInternal = BaseInteraction & { [RAW_INTERACTION]: APIInteraction };
 
 export type ReplyInteractionBody =
 	| { type: InteractionResponseType.Modal; data: ModalCreateBodyRequest }
@@ -111,15 +107,15 @@ export class BaseInteraction<
 	FromGuild extends boolean = boolean,
 	Type extends APIInteraction = APIInteraction,
 > extends DiscordBase<Type> {
-	declare user: UserStructure;
-	declare member: When<FromGuild, InteractionGuildMemberStructure, undefined>;
-	declare channel?: AllChannels;
-	declare message?: MessageStructure;
+	user: UserStructure;
+	member!: When<FromGuild, InteractionGuildMemberStructure, undefined>;
+	channel?: AllChannels;
+	message?: MessageStructure;
 	replied?: boolean;
 	private _repliedPromise?: Promise<unknown>;
 	deferred?: boolean;
-	declare appPermissions: PermissionsBitField;
-	declare entitlements: EntitlementStructure[];
+	appPermissions: PermissionsBitField;
+	entitlements: EntitlementStructure[];
 
 	constructor(
 		readonly client: UsingClient,
@@ -127,7 +123,24 @@ export class BaseInteraction<
 		protected __reply?: __InternalReplyFunction,
 	) {
 		super(client, interaction);
-		(this as unknown as BaseInteractionInternal)[RAW_INTERACTION] = interaction;
+		if (interaction.member) {
+			this.member = Transformers.InteractionGuildMember(
+				client,
+				interaction.member,
+				interaction.member.user,
+				interaction.guild_id!,
+			) as never;
+		}
+		if (interaction.message) {
+			this.message = Transformers.Message(client, interaction.message);
+		}
+		this.appPermissions = new PermissionsBitField(BigInt(interaction.app_permissions));
+		if ('channel' in interaction) {
+			this.channel = channelFrom(interaction.channel, client);
+		}
+		this.user = this.member?.user ?? Transformers.User(client, interaction.user!);
+
+		this.entitlements = interaction.entitlements.map(e => Transformers.Entitlement(this.client, e));
 	}
 
 	static transformBodyRequest(
@@ -414,37 +427,6 @@ export class BaseInteraction<
 		}
 	}
 }
-
-defineLazyProperties(BaseInteraction, {
-	member: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[RAW_INTERACTION];
-		return (
-			raw.member
-				? Transformers.InteractionGuildMember(interaction.client, raw.member, raw.member.user, raw.guild_id!)
-				: undefined
-		) as never;
-	},
-	message: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[RAW_INTERACTION];
-		return raw.message ? Transformers.Message(interaction.client, raw.message) : undefined;
-	},
-	appPermissions: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[RAW_INTERACTION];
-		return new PermissionsBitField(raw.app_permissions === '0' ? undefined : BigInt(raw.app_permissions));
-	},
-	channel: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[RAW_INTERACTION];
-		return 'channel' in raw ? channelFrom(raw.channel, interaction.client) : undefined;
-	},
-	user: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[RAW_INTERACTION];
-		return interaction.member?.user ?? Transformers.User(interaction.client, raw.user!);
-	},
-	entitlements: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[RAW_INTERACTION];
-		return raw.entitlements.length ? raw.entitlements.map(e => Transformers.Entitlement(interaction.client, e)) : [];
-	},
-});
 
 export type AllInteractions =
 	| AutocompleteInteraction
@@ -765,159 +747,94 @@ export class StringSelectMenuInteraction<
 }
 
 export class ChannelSelectMenuInteraction extends SelectMenuInteraction {
-	declare channels: ResolvedChannel[];
+	channels: ResolvedChannel[];
 	declare channel: AllChannels;
+	constructor(
+		client: UsingClient,
+		interaction: APIMessageComponentSelectMenuInteraction,
+		protected __reply?: __InternalReplyFunction,
+	) {
+		super(client, interaction);
+		const resolved = (interaction.data as APIMessageChannelSelectInteractionData).resolved;
+		this.channels = this.values.map(x => channelFrom(resolved.channels[x], this.client));
+	}
 
 	isChannelSelectMenu(): this is ChannelSelectMenuInteraction {
 		return true;
 	}
 }
 
-defineLazyProperties(ChannelSelectMenuInteraction, {
-	channels: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolved = (raw.data as APIMessageChannelSelectInteractionData).resolved;
-		const values = interaction.values;
-		const out = new Array<ResolvedChannel>(values.length);
-		for (let i = 0; i < values.length; i++) {
-			out[i] = channelFrom(resolved.channels[values[i]!], interaction.client);
-		}
-		return out;
-	},
-});
-
 export class MentionableSelectMenuInteraction extends SelectMenuInteraction {
-	declare roles: GuildRoleStructure[];
-	declare members: InteractionGuildMemberStructure[];
-	declare users: UserStructure[];
+	roles: GuildRoleStructure[];
+	members: InteractionGuildMemberStructure[];
+	users: UserStructure[];
 	declare channel: AllChannels;
+	constructor(
+		client: UsingClient,
+		interaction: APIMessageComponentSelectMenuInteraction,
+		protected __reply?: __InternalReplyFunction,
+	) {
+		super(client, interaction);
+		const resolved = (interaction.data as APIMessageMentionableSelectInteractionData).resolved;
+		this.roles = this.values
+			.filter(x => resolved.roles?.[x])
+			.map(x => Transformers.GuildRole(this.client, resolved.roles![x]!, this.guildId!));
+		this.members = this.values
+			.filter(x => resolved.members?.[x])
+			.map(x =>
+				Transformers.InteractionGuildMember(this.client, resolved.members![x]!, resolved.users![x]!, this.guildId!),
+			);
+		this.users = this.values
+			.filter(x => resolved.users?.[x])
+			.map(x => Transformers.User(this.client, resolved.users![x]!));
+	}
 
 	isMentionableSelectMenu(): this is MentionableSelectMenuInteraction {
 		return true;
 	}
 }
 
-defineLazyProperties(MentionableSelectMenuInteraction, {
-	roles: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolvedRoles = (raw.data as APIMessageMentionableSelectInteractionData).resolved.roles;
-		if (!resolvedRoles) return [];
-		const out: GuildRoleStructure[] = [];
-		const values = interaction.values;
-		for (let i = 0; i < values.length; i++) {
-			const role = resolvedRoles[values[i]!];
-			if (role) out.push(Transformers.GuildRole(interaction.client, role, interaction.guildId!));
-		}
-		return out;
-	},
-	members: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolved = (raw.data as APIMessageMentionableSelectInteractionData).resolved;
-		const resolvedMembers = resolved.members;
-		if (!resolvedMembers) return [];
-		const resolvedUsers = resolved.users!;
-		const out: InteractionGuildMemberStructure[] = [];
-		const values = interaction.values;
-		for (let i = 0; i < values.length; i++) {
-			const id = values[i]!;
-			const member = resolvedMembers[id];
-			if (member)
-				out.push(
-					Transformers.InteractionGuildMember(interaction.client, member, resolvedUsers[id]!, interaction.guildId!),
-				);
-		}
-		return out;
-	},
-	users: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolvedUsers = (raw.data as APIMessageMentionableSelectInteractionData).resolved.users;
-		if (!resolvedUsers) return [];
-		const out: UserStructure[] = [];
-		const values = interaction.values;
-		for (let i = 0; i < values.length; i++) {
-			const user = resolvedUsers[values[i]!];
-			if (user) out.push(Transformers.User(interaction.client, user));
-		}
-		return out;
-	},
-});
-
 export class RoleSelectMenuInteraction extends SelectMenuInteraction {
-	declare roles: GuildRoleStructure[];
+	roles: GuildRoleStructure[];
 	declare channel: AllChannels;
+	constructor(
+		client: UsingClient,
+		interaction: APIMessageComponentSelectMenuInteraction,
+		protected __reply?: __InternalReplyFunction,
+	) {
+		super(client, interaction);
+		const resolved = (interaction.data as APIMessageRoleSelectInteractionData).resolved;
+		this.roles = this.values.map(x => Transformers.GuildRole(this.client, resolved.roles[x], this.guildId!));
+	}
 
 	isRoleSelectMenu(): this is RoleSelectMenuInteraction {
 		return true;
 	}
 }
 
-defineLazyProperties(RoleSelectMenuInteraction, {
-	roles: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolvedRoles = (raw.data as APIMessageRoleSelectInteractionData).resolved.roles;
-		const values = interaction.values;
-		const out = new Array<GuildRoleStructure>(values.length);
-		for (let i = 0; i < values.length; i++) {
-			out[i] = Transformers.GuildRole(interaction.client, resolvedRoles[values[i]!], interaction.guildId!);
-		}
-		return out;
-	},
-});
-
 export class UserSelectMenuInteraction extends SelectMenuInteraction {
-	declare members: InteractionGuildMemberStructure[];
-	declare users: UserStructure[];
+	members: InteractionGuildMemberStructure[];
+	users: UserStructure[];
 	declare channel: AllChannels;
+	constructor(
+		client: UsingClient,
+		interaction: APIMessageComponentSelectMenuInteraction,
+		protected __reply?: __InternalReplyFunction,
+	) {
+		super(client, interaction);
+		const resolved = (interaction.data as APIMessageUserSelectInteractionData).resolved;
+		this.users = this.values.map(x => Transformers.User(this.client, resolved.users[x]));
+		this.members = this.values
+			.filter(x => resolved.members?.[x])
+			.map(x =>
+				Transformers.InteractionGuildMember(this.client, resolved.members![x]!, resolved.users[x]!, this.guildId!),
+			);
+	}
 
 	isUserSelectMenu(): this is UserSelectMenuInteraction {
 		return true;
 	}
 }
-
-defineLazyProperties(UserSelectMenuInteraction, {
-	users: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolvedUsers = (raw.data as APIMessageUserSelectInteractionData).resolved.users;
-		const values = interaction.values;
-		const out = new Array<UserStructure>(values.length);
-		for (let i = 0; i < values.length; i++) {
-			out[i] = Transformers.User(interaction.client, resolvedUsers[values[i]!]);
-		}
-		return out;
-	},
-	members: interaction => {
-		const raw = (interaction as unknown as BaseInteractionInternal)[
-			RAW_INTERACTION
-		] as APIMessageComponentSelectMenuInteraction;
-		const resolved = (raw.data as APIMessageUserSelectInteractionData).resolved;
-		const resolvedMembers = resolved.members;
-		if (!resolvedMembers) return [];
-		const resolvedUsers = resolved.users;
-		const out: InteractionGuildMemberStructure[] = [];
-		const values = interaction.values;
-		for (let i = 0; i < values.length; i++) {
-			const id = values[i]!;
-			const member = resolvedMembers[id];
-			if (member)
-				out.push(
-					Transformers.InteractionGuildMember(interaction.client, member, resolvedUsers[id]!, interaction.guildId!),
-				);
-		}
-		return out;
-	},
-});
 
 export class ChatInputCommandInteraction<FromGuild extends boolean = boolean> extends ApplicationCommandInteraction<
 	FromGuild,
