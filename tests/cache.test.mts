@@ -23,7 +23,17 @@ import {
 import { Bans } from '../src/cache/resources/bans';
 import { Roles } from '../src/cache/resources/roles';
 import { Users } from '../src/cache/resources/users';
-import type { Adapter, APIUser, DisabledCache, PresenceUpdateReceiveStatus } from '../src/index';
+import type {
+	Adapter,
+	AdapterEntry,
+	APIOverwrite,
+	APIRole,
+	APIUser,
+	CacheStructuresOptions,
+	DisabledCache,
+	GatewayDispatchPayload,
+	PresenceUpdateReceiveStatus,
+} from '../src/index';
 import { BaseClient } from '../src/client/base';
 import { PRESENCE_UPDATE } from '../src/events/hooks/presence';
 
@@ -2623,5 +2633,256 @@ describe('MemoryAdapter flat buckets and hybrid relationships', () => {
 		expect((await cache.members!.bulk(['u1'], 'g1'))[0]?.user.username).toBe('codec-user');
 		expect((await cache.messages!.values('c1'))[0]?.author.username).toBe('codec-user');
 		expect((await cache.messages!.bulk(['m1']))[0]?.content).toBe('encoded');
+	});
+});
+
+describe('cached structure reuse', () => {
+	const guildId = 'guild-1';
+
+	function guildPayload(name = 'guild') {
+		return {
+			id: guildId,
+			name,
+			joined_at: new Date(0).toISOString(),
+			member_count: 5,
+			large: false,
+			unavailable: false,
+			roles: [{ id: guildId, name: '@everyone', permissions: '1024', position: 0 }],
+			channels: [
+				{
+					id: 'channel-1',
+					type: ChannelType.GuildText,
+					name: 'general',
+					permission_overwrites: [{ id: guildId, type: 0, allow: '0', deny: '1024' }],
+				},
+			],
+		};
+	}
+
+	async function createCache(structures: CacheStructuresOptions | undefined, adapter: Adapter = new MemoryAdapter()) {
+		const client: any = {};
+		const cache = new Cache(intents, adapter, {}, client);
+		client.cache = cache;
+		cache.configureStructures(structures);
+		await cache.guilds!.set(CacheFrom.Gateway, guildId, guildPayload());
+		return cache;
+	}
+
+	test('a hit returns the same instance until the entry changes', async () => {
+		const cache = await createCache(true);
+		assert.equal(cache.guilds!.get(guildId), cache.guilds!.get(guildId));
+		assert.equal(cache.channels!.get('channel-1'), cache.channels!.get('channel-1'));
+		assert.equal(cache.roles!.get(guildId), cache.roles!.get(guildId));
+		assert.equal(cache.overwrites!.get('channel-1'), cache.overwrites!.get('channel-1'));
+		assert.equal(cache.roles!.get('missing'), undefined);
+	});
+
+	test('without the option every read builds a new structure', async () => {
+		const cache = await createCache(undefined);
+		assert.notEqual(cache.guilds!.get(guildId), cache.guilds!.get(guildId));
+		assert.notEqual(cache.roles!.get(guildId), cache.roles!.get(guildId));
+	});
+
+	test('patch, set, increment, and remove replace the reused structure', async () => {
+		const cache = await createCache(true);
+
+		const guild = cache.guilds!.get(guildId)!;
+		await cache.guilds!.patch(CacheFrom.Gateway, guildId, { name: 'patched' });
+		const patched = cache.guilds!.get(guildId)!;
+		assert.notEqual(patched, guild);
+		assert.equal(patched.name, 'patched');
+		assert.equal(guild.name, 'guild');
+
+		await cache.guilds!.incrementMemberCount(CacheFrom.Gateway, guildId, 1);
+		const incremented = cache.guilds!.get(guildId)!;
+		assert.notEqual(incremented, patched);
+		assert.equal(incremented.memberCount, 6);
+
+		const role = cache.roles!.get(guildId)!;
+		await cache.roles!.set(CacheFrom.Gateway, guildId, guildId, {
+			id: guildId,
+			name: '@everyone',
+			permissions: '0',
+			position: 0,
+		} as APIRole);
+		const replaced = cache.roles!.get(guildId)!;
+		assert.notEqual(replaced, role);
+		assert.equal(replaced.permissions.bits, 0n);
+
+		await cache.onPacket({
+			op: 0,
+			s: 1,
+			t: GatewayDispatchEvents.ChannelUpdate,
+			d: {
+				id: 'channel-1',
+				guild_id: guildId,
+				type: ChannelType.GuildText,
+				name: 'renamed',
+				permission_overwrites: [{ id: guildId, type: 0, allow: '1024', deny: '0' }],
+			},
+		} as GatewayDispatchPayload);
+		assert.equal((cache.channels!.get('channel-1') as { name?: string }).name, 'renamed');
+		assert.equal(cache.overwrites!.get('channel-1')![0]!.allow.bits, 1024n);
+
+		await cache.roles!.remove(guildId, guildId);
+		assert.equal(cache.roles!.get(guildId), undefined);
+		await cache.guilds!.remove(guildId);
+		assert.equal(cache.guilds!.get(guildId), undefined);
+		assert.equal(cache.channels!.get('channel-1'), undefined);
+	});
+
+	test('adapters with overridden mutations build a new structure on every read', async () => {
+		class InPlaceAdapter extends MemoryAdapter<any> {
+			override bulkPatch(entries: AdapterEntry[]) {
+				for (const [key, value] of entries) {
+					const current = this.get(key);
+					if (current) Object.assign(current, value);
+				}
+			}
+		}
+		const inPlace = await createCache(true, new InPlaceAdapter());
+		assert.notEqual(inPlace.roles!.get(guildId), inPlace.roles!.get(guildId));
+		await inPlace.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+		assert.equal(inPlace.roles!.get(guildId)!.name, 'everyone');
+
+		const limited = await createCache(true, createTestAdapter('LimitedMemoryAdapter'));
+		assert.notEqual(limited.roles!.get(guildId), limited.roles!.get(guildId));
+	});
+
+	test('a MemoryAdapter codec keeps reuse and stays fresh after writes', async () => {
+		const cache = await createCache(
+			true,
+			createTestAdapter('MemoryAdapter', { encode: JSON.stringify, decode: JSON.parse }),
+		);
+		const role = cache.roles!.get(guildId)!;
+		assert.equal(cache.roles!.get(guildId), role);
+		await cache.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+		assert.notEqual(cache.roles!.get(guildId), role);
+		assert.equal(cache.roles!.get(guildId)!.name, 'everyone');
+	});
+
+	test('writing back a mutated stored payload replaces the reused structure', async () => {
+		const cache = await createCache(true);
+		const role = cache.roles!.get(guildId)!;
+		const raw = cache.roles!.raw(guildId) as APIRole;
+		raw.name = 'renamed';
+		await cache.roles!.set(CacheFrom.Rest, guildId, guildId, raw);
+		assert.notEqual(cache.roles!.get(guildId), role);
+		assert.equal(cache.roles!.get(guildId)!.name, 'renamed');
+
+		const overwrites = cache.overwrites!.get('channel-1')!;
+		const rawOverwrites = cache.overwrites!.raw('channel-1') as APIOverwrite[];
+		rawOverwrites[0]!.allow = '1024';
+		await cache.overwrites!.patch(CacheFrom.Rest, 'channel-1', guildId, rawOverwrites);
+		assert.notEqual(cache.overwrites!.get('channel-1'), overwrites);
+		assert.equal(cache.overwrites!.get('channel-1')![0]!.allow.bits, 1024n);
+	});
+
+	test('a resource with its own key scheme never serves a stale structure', async () => {
+		class PrefixedRoles extends Roles {
+			override hashId(id: string) {
+				return `${this.namespace}.custom-${id}`;
+			}
+		}
+		const client: any = {};
+		const cache = new Cache(intents, new MemoryAdapter(), {}, client);
+		client.cache = cache;
+		const roles = new PrefixedRoles(cache, client);
+		cache.roles = roles;
+		cache.configureStructures(true);
+		await roles.set(CacheFrom.Rest, 'role-1', guildId, {
+			id: 'role-1',
+			name: 'old',
+			permissions: '0',
+			position: 1,
+		} as APIRole);
+		assert.equal(roles.get('role-1')!.name, 'old');
+		await roles.patch(CacheFrom.Rest, 'role-1', guildId, { name: 'new' });
+		assert.equal(roles.get('role-1')!.name, 'new');
+	});
+
+	test("clients sharing an adapter see each other's writes, flushes, and removals", async () => {
+		const adapter = new MemoryAdapter();
+		const first = await createCache(true, adapter);
+		const second = await createCache(true, adapter);
+		const role = first.roles!.get(guildId)!;
+		assert.equal(first.roles!.get(guildId), role);
+		assert.notEqual(second.roles!.get(guildId), role);
+
+		await second.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+		assert.equal(first.roles!.get(guildId)!.name, 'everyone');
+
+		assert.equal(first.guilds!.get(guildId)!.name, 'guild');
+		adapter.removeRelationship('guild');
+		assert.equal(first.guilds!.get(guildId), undefined);
+
+		assert.ok(first.channels!.get('channel-1'));
+		await second.flush();
+		assert.equal(first.channels!.get('channel-1'), undefined);
+		assert.equal(first.roles!.get(guildId), undefined);
+	});
+
+	test('relationship removals on the adapter drop the structures they remove', async () => {
+		const cache = await createCache(true);
+		const adapter = cache.adapter as MemoryAdapter<any>;
+		assert.ok(cache.guilds!.get(guildId));
+		adapter.removeToRelationship('guild', guildId);
+		assert.equal(cache.guilds!.get(guildId), undefined);
+
+		assert.ok(cache.roles!.get(guildId));
+		adapter.removeToRelationship(`role.${guildId}`, guildId);
+		assert.equal(cache.roles!.get(guildId), undefined);
+
+		assert.ok(cache.channels!.get('channel-1'));
+		adapter.removeRelationship(`channel.${guildId}`);
+		assert.equal(cache.channels!.get('channel-1'), undefined);
+	});
+
+	test('swapping the adapter drops structures kept from the previous one', async () => {
+		const cache = await createCache(true);
+		const previous = cache.adapter;
+		assert.equal(cache.roles!.get(guildId)!.name, '@everyone');
+
+		const next = new MemoryAdapter();
+		cache.adapter = next;
+		assert.equal(cache.roles!.get(guildId), undefined);
+		await cache.roles!.set(CacheFrom.Rest, guildId, guildId, {
+			id: guildId,
+			name: 'next',
+			permissions: '0',
+			position: 0,
+		} as APIRole);
+		assert.equal(cache.roles!.get(guildId)!.name, 'next');
+
+		previous.remove(`role.${guildId}`);
+		cache.adapter = previous;
+		assert.equal(cache.roles!.get(guildId), undefined);
+	});
+
+	test('runtimes without WeakRef still reuse and drop structures', async () => {
+		vi.stubGlobal('WeakRef', undefined);
+		try {
+			const cache = await createCache(true);
+			const role = cache.roles!.get(guildId)!;
+			assert.equal(cache.roles!.get(guildId), role);
+			await cache.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+			assert.equal(cache.roles!.get(guildId)!.name, 'everyone');
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	test('the client option survives a cache rebuild', async () => {
+		const client = new Client({ getRC: () => ({ locations: { base: '', output: '' }, intents, token: '' }) });
+		client.setServices({ cache: { structures: { roles: true } } });
+		client.setServices({ cache: { disabledCache: { messages: true } } });
+		await client.cache.roles!.set(CacheFrom.Rest, 'role-1', guildId, {
+			id: 'role-1',
+			name: 'role',
+			permissions: '0',
+			position: 1,
+		} as APIRole);
+		assert.equal(client.cache.roles!.get('role-1'), client.cache.roles!.get('role-1'));
+		assert.equal(client.cache.guilds!.structures, undefined);
 	});
 });

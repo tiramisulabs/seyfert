@@ -3,12 +3,13 @@ import { describe, expect, test, vi } from 'vitest';
 import { CacheFrom, Client, createEvent, Guild, LimitedMemoryAdapter, MemoryAdapter } from '../lib';
 
 describe.each([
-	['MemoryAdapter', MemoryAdapter],
-	['LimitedMemoryAdapter', LimitedMemoryAdapter],
-] as const)('guildDelete with %s', (_name, Adapter) => {
+	['MemoryAdapter', MemoryAdapter, false],
+	['MemoryAdapter reusing structures', MemoryAdapter, true],
+	['LimitedMemoryAdapter', LimitedMemoryAdapter, false],
+] as const)('guildDelete with %s', (_name, Adapter, structures) => {
 	test.each([true, false, undefined])('uses the packet unavailable value %s for cached guilds', async unavailable => {
 		const client = new Client();
-		client.setServices({ cache: { adapter: new Adapter() } });
+		client.setServices({ cache: { adapter: new Adapter(), structures } });
 		const run = vi.fn();
 		await using bot = await createMockBot({
 			client,

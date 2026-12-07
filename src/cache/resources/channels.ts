@@ -1,7 +1,9 @@
 import type { UsingClient } from '../../commands';
 import { type AllChannels, channelFrom } from '../../structures';
 import type { APIChannel } from '../../types';
+import { bucketKeyOf } from '../adapters/shared';
 import type { ReturnCache } from '../index';
+import type { StructureCache } from '../structure-cache';
 import { GuildRelatedResource } from './default/guild-related';
 import { mapRead } from './default/read';
 
@@ -19,6 +21,9 @@ function mapChannels(channels: APIChannel[], client: UsingClient): AllChannels[]
 export class Channels extends GuildRelatedResource<any, APIChannel> {
 	namespace = 'channel';
 
+	/** @internal Built channels reused until their cached entry changes; set from the client cache options. */
+	structures?: StructureCache<AllChannels>;
+
 	parse(data: APIChannel, id: string, guild_id: string) {
 		if (!('permission_overwrites' in data)) return super.parse(data, id, guild_id);
 		const { permission_overwrites: _permission_overwrites, ...rest } = data as APIChannel & {
@@ -32,6 +37,12 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override get(id: string): ReturnCache<AllChannels | undefined> {
+		const structures = this.structures;
+		const memory = structures?.source(this, 'hashId', GuildRelatedResource.prototype.hashId);
+		if (memory) {
+			const structure = structures!.read(memory, bucketKeyOf(this.namespace, id), buildChannel, this.client);
+			return structure as ReturnCache<AllChannels | undefined>;
+		}
 		return mapRead(super.get(id), buildChannel, this.client);
 	}
 

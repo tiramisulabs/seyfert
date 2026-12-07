@@ -24,6 +24,33 @@ export function isDirectMemoryValues(adapter: Adapter): adapter is MemoryAdapter
 	);
 }
 
+const defaultMemoryMutations = [
+	['writeEntry', MemoryAdapter.prototype.writeEntry],
+	['set', MemoryAdapter.prototype.set],
+	['patch', MemoryAdapter.prototype.patch],
+	['bulkSet', MemoryAdapter.prototype.bulkSet],
+	['bulkPatch', MemoryAdapter.prototype.bulkPatch],
+	['increment', MemoryAdapter.prototype.increment],
+	['remove', MemoryAdapter.prototype.remove],
+	['bulkRemove', MemoryAdapter.prototype.bulkRemove],
+	['removeToRelationship', MemoryAdapter.prototype.removeToRelationship],
+	['removeRelationship', MemoryAdapter.prototype.removeRelationship],
+	['flush', MemoryAdapter.prototype.flush],
+] as const;
+
+/**
+ * True when reads and every mutation are the stock MemoryAdapter ones, which drop watched structures on each change.
+ * A subclass or patched instance could change stored entries without dropping them, which would serve stale structures.
+ */
+export function isStockMemoryAdapter(adapter: Adapter): adapter is MemoryAdapter<any> {
+	if (!isDirectMemoryGet(adapter)) return false;
+	for (let i = 0; i < defaultMemoryMutations.length; i++) {
+		const [method, stock] = defaultMemoryMutations[i]!;
+		if (adapter[method] !== stock) return false;
+	}
+	return true;
+}
+
 /**
  * True when the resource keeps the stock key method, so `bucketKeyOf` gives its MemoryAdapter bucket key.
  * A subclass that overrides the key method, or a dotted namespace, takes the generic path.

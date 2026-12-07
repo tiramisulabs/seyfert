@@ -2,6 +2,8 @@ import { type GuildStructure, Transformers } from '../../client/transformers';
 import type { UsingClient } from '../../commands';
 import type { APIGuild, GatewayGuildCreateDispatchData } from '../../types';
 import type { Cache, CacheFrom, ReturnCache } from '..';
+import { bucketKeyOf } from '../adapters/shared';
+import type { StructureCache } from '../structure-cache';
 import { BaseResource } from './default/base';
 import { mapRead } from './default/read';
 
@@ -19,7 +21,16 @@ function mapGuilds(guilds: APIGuild[], client: UsingClient): GuildStructure<'cac
 export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispatchData> {
 	namespace = 'guild';
 
+	/** @internal Built guilds reused until their cached entry changes; set from the client cache options. */
+	structures?: StructureCache<GuildStructure<'cached'>>;
+
 	override get(id: string): ReturnCache<GuildStructure<'cached'> | undefined> {
+		const structures = this.structures;
+		const memory = structures?.source(this, 'hashId', BaseResource.prototype.hashId);
+		if (memory) {
+			const structure = structures!.read(memory, bucketKeyOf(this.namespace, id), buildGuild, this.client);
+			return structure as ReturnCache<GuildStructure<'cached'> | undefined>;
+		}
 		return mapRead(super.get(id), buildGuild, this.client);
 	}
 

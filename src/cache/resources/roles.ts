@@ -2,6 +2,8 @@ import type { ReturnCache } from '../..';
 import { type GuildRoleStructure, Transformers } from '../../client/transformers';
 import type { UsingClient } from '../../commands';
 import type { APIRole } from '../../types';
+import { bucketKeyOf } from '../adapters/shared';
+import type { StructureCache } from '../structure-cache';
 import { GuildRelatedResource } from './default/guild-related';
 import { mapRead } from './default/read';
 
@@ -22,7 +24,16 @@ function mapRoles(roles: (APIRole & { guild_id: string })[], client: UsingClient
 export class Roles extends GuildRelatedResource<any, APIRole> {
 	namespace = 'role';
 
+	/** @internal Built roles reused until their cached entry changes; set from the client cache options. */
+	structures?: StructureCache<GuildRoleStructure>;
+
 	override get(id: string): ReturnCache<GuildRoleStructure | undefined> {
+		const structures = this.structures;
+		const memory = structures?.source(this, 'hashId', GuildRelatedResource.prototype.hashId);
+		if (memory) {
+			const structure = structures!.read(memory, bucketKeyOf(this.namespace, id), buildRole, this.client);
+			return structure as ReturnCache<GuildRoleStructure | undefined>;
+		}
 		return mapRead(super.get(id), buildRole, this.client);
 	}
 

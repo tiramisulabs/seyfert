@@ -27,6 +27,12 @@ import { StageInstances } from './resources/stage-instances';
 import { Stickers } from './resources/stickers';
 import { Users } from './resources/users';
 import { VoiceStates } from './resources/voice-states';
+import {
+	type CacheStructureResource,
+	type CacheStructuresOptions,
+	StructureCache,
+	structuresEnabled,
+} from './structure-cache';
 
 export { BaseResource } from './resources/default/base';
 export { GuildBasedResource } from './resources/default/guild-based';
@@ -84,6 +90,7 @@ type PluginCacheResourceContributionLike = {
 };
 
 export * from './adapters/index';
+export type { CacheStructureResource, CacheStructuresOptions } from './structure-cache';
 
 export type CachedEvents =
 	| 'READY'
@@ -172,6 +179,7 @@ export class Cache {
 	}[] = [];
 	private pluginResourcePacketErrorLogger?: (plugin: string, error: unknown) => void;
 	private guildWrites = new GuildWriteQueue();
+	private structureOptions?: CacheStructuresOptions;
 
 	constructor(
 		public intents: number,
@@ -188,6 +196,11 @@ export class Cache {
 		}
 		this.pluginResourceNames.clear();
 		this.pluginResourcePacketHandlers = [];
+		// Rebuilt resources start new structure caches; the old ones must stop being invalidated by the adapter.
+		this.guilds?.structures?.dispose();
+		this.channels?.structures?.dispose();
+		this.roles?.structures?.dispose();
+		this.overwrites?.structures?.dispose();
 		this.pluginResourcePacketErrorLogger = (client as { logger?: Pick<Logger, 'error'> }).logger
 			? (plugin, error) =>
 					(client as { logger: Pick<Logger, 'error'> }).logger.error(
@@ -234,6 +247,23 @@ export class Cache {
 					plugin: contribution.record?.identity ?? contribution.name,
 				});
 			}
+		}
+		this.applyStructureOptions();
+	}
+
+	/** @internal Sets which resources reuse built structures; resources rebuilt later keep the setting. */
+	configureStructures(options: CacheStructuresOptions | undefined) {
+		this.structureOptions = options;
+		this.applyStructureOptions();
+	}
+
+	private applyStructureOptions() {
+		const options = this.structureOptions;
+		if (this.guilds) this.guilds.structures = replaceStructureCache(this.guilds.structures, options, 'guilds');
+		if (this.channels) this.channels.structures = replaceStructureCache(this.channels.structures, options, 'channels');
+		if (this.roles) this.roles.structures = replaceStructureCache(this.roles.structures, options, 'roles');
+		if (this.overwrites) {
+			this.overwrites.structures = replaceStructureCache(this.overwrites.structures, options, 'overwrites');
 		}
 	}
 
@@ -795,6 +825,15 @@ export enum CacheFrom {
 	Gateway = 1,
 	Rest,
 	Test,
+}
+
+function replaceStructureCache<V>(
+	current: StructureCache<V> | undefined,
+	options: CacheStructuresOptions | undefined,
+	resource: CacheStructureResource,
+) {
+	current?.dispose();
+	return structuresEnabled(options, resource) ? new StructureCache<V>() : undefined;
 }
 
 // An ordered cache phase must drain both writes before a later snapshot can start, including on failure.
