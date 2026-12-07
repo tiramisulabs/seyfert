@@ -385,6 +385,20 @@ describe('gateway reconnect lifecycle', () => {
 		expect(shard.data.resume_seq).toBe(42);
 	});
 
+	test('Opcode 7 before HELLO bypasses the per-shard connection delay', async () => {
+		vi.useFakeTimers();
+		vi.spyOn(Math, 'random').mockReturnValue(0.5);
+		const shard = new LifecycleShard(0, createOptions());
+		const wait = vi.spyOn(shard.connectTimeout, 'wait');
+		await shard.connect();
+		const first = FakeBaseSocket.instances[0]!;
+		first.open();
+
+		first.message(gatewayPacket(GatewayOpcodes.Reconnect));
+		await FakeBaseSocket.waitForInstances(2);
+		expect(wait).toHaveBeenCalledOnce();
+	});
+
 	test('a connection timeout discards the failed resume session before retrying', async () => {
 		vi.useFakeTimers();
 		vi.spyOn(Math, 'random').mockReturnValue(0.5);
@@ -626,6 +640,21 @@ describe('gateway reconnect lifecycle', () => {
 		}
 	});
 
+	test('a direct connect supersedes an older reconnect single-flight', async () => {
+		vi.useFakeTimers();
+		const { shard, socket: first } = await createConnectedShard({ reconnectTimeout: 10_000 });
+		first.open();
+		first.remoteClose({ code: 1006, reason: 'first reset' });
+
+		await shard.connect();
+		const second = FakeBaseSocket.instances[1]!;
+		second.open();
+		second.remoteClose({ code: 1006, reason: 'second reset' });
+
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(FakeBaseSocket.instances).toHaveLength(3);
+	});
+
 	test('public local close finalizes once and preserves socket ownership if transport close throws', async () => {
 		{
 			const onShardDisconnect = vi.fn();
@@ -654,6 +683,7 @@ describe('gateway reconnect lifecycle', () => {
 
 			shard.close(ShardSocketCloseCodes.Reconnect, 'manual reconnect');
 			await flushMicrotasks();
+			expect(onShardDisconnect).toHaveBeenCalledOnce();
 			socket.remoteClose({ code: ShardSocketCloseCodes.Reconnect, reason: 'manual reconnect' });
 
 			expect(socket.close).toHaveBeenCalledWith(ShardSocketCloseCodes.Reconnect, 'manual reconnect');
@@ -683,6 +713,42 @@ describe('gateway reconnect lifecycle', () => {
 			expect(shard.data.session_id).toBeUndefined();
 			expect(shard.pendingGuilds).toBeUndefined();
 		}
+	});
+
+	test('a failed close preserves connection ownership while the socket is handshaking', async () => {
+		const { shard, socket } = await createConnectedShard();
+		socket.close.mockImplementationOnce(() => {
+			throw new RangeError('invalid close frame');
+		});
+
+		expect(() => shard.close(ShardSocketCloseCodes.Reconnect, 'failed handshake close')).toThrow('invalid close frame');
+		await shard.connect();
+
+		expect(FakeBaseSocket.instances).toHaveLength(1);
+		expect(shard.websocket).toBe(socket);
+	});
+
+	test('a failed public timeout reconnect preserves the active resume session', async () => {
+		const { shard, socket } = await createConnectedShard({ reconnectTimeout: 0 });
+		shard.data = {
+			resume_seq: 42,
+			resume_gateway_url: 'wss://resume.discord.gg',
+			session_id: 'session-a',
+		};
+		shard.pendingGuilds = new Set(['guild']);
+		socket.close.mockImplementationOnce(() => {
+			throw new RangeError('invalid close frame');
+		});
+		socket.open();
+
+		await expect(shard.reconnect(ShardSocketCloseCodes.Timeout)).rejects.toThrow('invalid close frame');
+
+		expect(shard.data.resume_seq).toBe(42);
+		expect(shard.data.resume_gateway_url).toBe('wss://resume.discord.gg');
+		expect(shard.data.session_id).toBe('session-a');
+		expect(shard.pendingGuilds).toEqual(new Set(['guild']));
+		expect(shard.websocket).toBe(socket);
+		expect(shard.isOpen).toBe(true);
 	});
 
 	test('a failed resharding check is logged instead of crashing the process', async () => {

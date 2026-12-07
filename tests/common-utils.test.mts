@@ -1,5 +1,7 @@
-import { describe, expect, test } from 'vitest';
-import { resolveColor, resolvePartialEmoji } from '../lib/common/it/utils';
+import { mockId } from '@slipher/testing';
+import { describe, expect, test, vi } from 'vitest';
+import { Formatter } from '../lib/common/it/formatter';
+import { resolveColor, resolvePartialEmoji, snowflakeToTimestamp } from '../lib/common/it/utils';
 
 describe('common utils', () => {
 	test('resolveColor validates hex, numeric, and rgb bounds', () => {
@@ -16,6 +18,32 @@ describe('common utils', () => {
 		expect(resolveColor('#0000001')).toBe(1);
 		expect(resolveColor(0xffffff)).toBe(0xffffff);
 		expect(resolveColor([255, 255, 255])).toBe(0xffffff);
+	});
+
+	test('Random covers the whole color range, white included', () => {
+		const random = vi.spyOn(Math, 'random');
+		try {
+			random.mockReturnValue(0);
+			expect(resolveColor('Random')).toBe(0);
+			random.mockReturnValue(1 - Number.EPSILON);
+			expect(resolveColor('Random')).toBe(0xffffff);
+		} finally {
+			random.mockRestore();
+		}
+	});
+
+	test('snowflakeToTimestamp returns the unix millisecond timestamp as a number', () => {
+		const timestamp = Date.UTC(2024, 0, 2, 3, 4, 5);
+
+		expect(snowflakeToTimestamp(mockId({ at: timestamp }))).toBe(timestamp);
+	});
+
+	test('Formatter.timestamp formats Date and unix millisecond timestamps with the default relative style', () => {
+		const timestampMs = Date.UTC(2024, 0, 2, 3, 4, 5, 678);
+		const expected = `<t:${Math.floor(timestampMs / 1000)}:R>`;
+
+		expect(Formatter.timestamp(new Date(timestampMs))).toBe(expected);
+		expect(Formatter.timestamp(timestampMs)).toBe(expected);
 	});
 
 	test('resolvePartialEmoji avoids double-encoding and resolves object forms', () => {

@@ -5,6 +5,26 @@ import { PermissionFlagsBits } from '../lib';
 const viewAndSend = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages;
 
 describe('computed permission endpoints', () => {
+	test('guild member and role permissions resolve Discord bitfields', async () => {
+		const world = mockWorld();
+		const guild = world.registerGuild();
+		const role = world.registerRole(guild.id);
+		const member = world.registerMember(guild.id);
+		await using bot = await createMockBot({ world });
+		bot.rest.intercept('GET', `/guilds/${guild.id}/permissions/member/${member.user.id}`, () => ({
+			permissions: PermissionFlagsBits.Administrator.toString(),
+		}));
+		bot.rest.intercept('GET', `/guilds/${guild.id}/permissions/role/${role.id}`, () => ({
+			permissions: viewAndSend.toString(),
+		}));
+
+		const memberPermissions = await bot.client.members.fetchPermissions(guild.id, member.user.id);
+		const rolePermissions = await bot.client.roles.fetchPermissions(guild.id, role.id);
+
+		expect(memberPermissions.bits).toBe(PermissionFlagsBits.Administrator);
+		expect(rolePermissions.bits).toBe(viewAndSend);
+	});
+
 	test('channel member and role permissions forward implicit masking and decode bitfields', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild();

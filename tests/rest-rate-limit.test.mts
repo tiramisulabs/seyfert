@@ -280,6 +280,7 @@ describe('Discord REST rate limits', () => {
 		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
 		vi.advanceTimersByTime(1);
 		expect(parkedDispatch).toHaveBeenCalledOnce();
+		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
 		vi.clearAllTimers();
 
 		const refilled = new Bucket(1);
@@ -376,6 +377,56 @@ describe('Discord REST rate limits', () => {
 		await vi.advanceTimersByTimeAsync(1);
 		await expect(queued).resolves.toEqual({});
 		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	test('honors an exhausted remaining count when its limit is malformed', () => {
+		vi.useFakeTimers();
+		const now = 1_700_000_000_000;
+		vi.setSystemTime(now);
+		const api = createApi();
+		const route = 'GET:/channels/100000000000000001/messages';
+		const bucket = new Bucket(10);
+		const dispatch = vi.fn((next: () => void) => next());
+		bucket.remaining = 8;
+		bucket.reset = now + 100;
+		api.ratelimits.set(route, bucket);
+
+		api.setRatelimitsBucket(
+			route,
+			new Response('{}', {
+				headers: {
+					'x-ratelimit-limit': 'not-a-number',
+					'x-ratelimit-remaining': '0',
+				},
+			}),
+		);
+		bucket.push({ next: dispatch, resolve: vi.fn(), reject: vi.fn() });
+
+		expect(dispatch).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(100);
+		expect(dispatch).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(dispatch).toHaveBeenCalledOnce();
+	});
+
+	test('caps a remaining count above the advertised limit', () => {
+		const api = createApi();
+		const route = 'GET:/channels/100000000000000001/messages';
+		const bucket = new Bucket(1);
+		api.ratelimits.set(route, bucket);
+
+		api.setRatelimitsBucket(
+			route,
+			new Response('{}', {
+				headers: {
+					'x-ratelimit-limit': '2',
+					'x-ratelimit-remaining': '99',
+				},
+			}),
+		);
+
+		expect(bucket.limit).toBe(2);
+		expect(bucket.remaining).toBe(2);
 	});
 
 	test('clamps oversized reset timers and preserves malformed absolute resets', () => {

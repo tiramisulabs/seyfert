@@ -92,5 +92,22 @@ describe('CommandHandler locale diagnostics', () => {
 		expect(command.groups?.admin.name).toEqual([['es-ES', 'Admin']]);
 		expect(command.groups?.admin.description).toEqual([]);
 		expect(warn).toHaveBeenCalledTimes(4);
+		const warnings = warn.mock.calls.map(call => call.join(' '));
+		expect(warnings).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining(
+					'Locale key "commands.localized.description" resolved to nothing for command "localized" description in locale "es-ES".',
+				),
+				expect.stringContaining(
+					'Locale key "commands.localized.options.target.description" resolved to nothing for command "localized" option "target" description in locale "es-ES".',
+				),
+				expect.stringContaining(
+					'Locale key "commands.localized.choices.private" resolved to nothing for command "localized" option "target" choice "Private" in locale "es-ES".',
+				),
+				expect.stringContaining(
+					'Locale key "commands.localized.groups.admin.description" resolved to nothing for command "localized" group "admin" description in locale "es-ES".',
+				),
+			]),
+		);
 	});
 });

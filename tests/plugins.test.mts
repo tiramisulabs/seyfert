@@ -106,6 +106,33 @@ describe('client plugins', () => {
 		assert.deepEqual(partialCalls, ['plugin', 'fallback']);
 	});
 
+	test('component and modal defaults compose plugin, user, and suppressed fallback hooks', async () => {
+		const calls: string[] = [];
+		const plugin: SeyfertPlugin = {
+			name: 'component-modal-defaults',
+			register(api) {
+				api.components.defaults({ onRunError: () => calls.push('component-plugin') });
+				api.modals.defaults({ onRunError: () => calls.push('modal-plugin') }, { suppressDefault: true });
+			},
+		};
+
+		const resolved = resolveClientPlugins(
+			{
+				components: { defaults: { onRunError: () => calls.push('component-fallback') } },
+				modals: { defaults: { onRunError: () => calls.push('modal-fallback') } },
+			},
+			{
+				plugins: [plugin],
+				components: { defaults: { onRunError: () => calls.push('component-user') } },
+			},
+		);
+
+		await resolved.options.components?.defaults?.onRunError?.({} as never, new Error('boom'));
+		await resolved.options.modals?.defaults?.onRunError?.({} as never, new Error('boom'));
+
+		assert.deepEqual(calls, ['component-plugin', 'component-user', 'modal-plugin']);
+	});
+
 	test('plugin teardown runs in LIFO order and collects errors', async () => {
 		const calls: string[] = [];
 		const firstError = new Error('first failed');
@@ -152,6 +179,54 @@ describe('client plugins', () => {
 		assert.equal(thrown.errors[1].cause, firstError);
 
 		assert.deepEqual(calls, ['third', 'second', 'first']);
+	});
+
+	test('plugin setup failure with a clean rollback throws the attributed setup error', async () => {
+		const calls: string[] = [];
+		const setupError = new Error('setup failed');
+		const plugins: SeyfertPlugin[] = [
+			{
+				name: 'first',
+				setup: () => {
+					calls.push('setup first');
+				},
+				teardown: () => {
+					calls.push('teardown first');
+				},
+			},
+			{
+				name: 'second',
+				setup: () => {
+					calls.push('setup second');
+				},
+				teardown: () => {
+					calls.push('teardown second');
+				},
+			},
+			{
+				name: 'third',
+				setup: () => {
+					calls.push('setup third');
+					throw setupError;
+				},
+				teardown: () => {
+					calls.push('teardown third');
+				},
+			},
+		];
+
+		let thrown: unknown;
+		try {
+			await setupClientPlugins({ plugins } as unknown as SeyfertPluginClient, plugins as unknown as ResolvedPluginList);
+		} catch (error) {
+			thrown = error;
+		}
+
+		assert.instanceOf(thrown, SeyfertPluginError);
+		assert.notInstanceOf(thrown, SeyfertPluginAggregateError);
+		assert.match((thrown as Error).message, /third.*setup|setup.*third/);
+		assert.equal((thrown as Error).cause, setupError);
+		assert.deepEqual(calls, ['setup first', 'setup second', 'setup third', 'teardown second', 'teardown first']);
 	});
 
 	test('plugin setup failure tears down completed plugins in LIFO order and aggregates rollback errors', async () => {
@@ -203,6 +278,7 @@ describe('client plugins', () => {
 		assert.deepEqual(thrown.metadata, { plugin: '<multiple>', phase: 'setup', index: -1 });
 		assert.equal(thrown.errors.length, 2);
 		assert.instanceOf(thrown.errors[0], SeyfertPluginError);
+		assert.match(thrown.errors[0].message, /third.*setup|setup.*third/);
 		assert.equal(thrown.errors[0].cause, setupError);
 		assert.instanceOf(thrown.errors[1], SeyfertPluginAggregateError);
 		assert.equal(thrown.errors[1].cause, teardownError);
@@ -276,6 +352,7 @@ describe('handle command resolution', () => {
 		assert.equal(client.handleCommand.resolveByName('audio tools transcode', 'guild-1')?.command, transcode);
 		assert.equal(client.handleCommand.resolveByName('audio', 'guild-1')?.command, parent);
 		assert.equal(client.handleCommand.resolveByName('audio tools unknown', 'guild-1'), undefined);
+		assert.equal(client.handleCommand.resolveByName('audio unknown', 'guild-1'), undefined);
 		assert.equal(client.handleCommand.resolveByName('audio tools transcode', 'guild-2'), undefined);
 		assert.equal(client.handleCommand.resolveByName('audio tools transcode'), undefined);
 

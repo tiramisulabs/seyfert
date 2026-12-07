@@ -307,6 +307,24 @@ describe('WorkerManager', () => {
 		}
 	});
 
+	test('accepts synchronous reshard queue callbacks', async () => {
+		const callback = vi.fn();
+		const manager = new WorkerManager({
+			mode: 'custom',
+			token: 'token',
+			intents: 0,
+			info: gatewayInfo(),
+			adapter: { postMessage() {}, spawn() {} },
+		});
+		manager.set(0, {});
+		manager.reshardingWorkerQueue.push(callback);
+
+		await expect(
+			manager.handleWorkerMessage({ type: 'WORKER_READY_RESHARDING', workerId: 0 }),
+		).resolves.toBeUndefined();
+		expect(callback).toHaveBeenCalledOnce();
+	});
+
 	test('registers cross-worker responses before the worker transport finishes sending', async () => {
 		let client!: WorkerClient;
 		let transportReceiver: unknown;
@@ -731,9 +749,10 @@ describe('WorkerManager hot reload', () => {
 		expect(harness.replies.get('0:1')?.map(body => body.type)).toContain('WORKER_ALREADY_EXISTS_RESHARDING');
 	});
 
-	test('keeps the old worker when its replacement crashes or times out before ready', async () => {
+	test('keeps the old worker when its replacement crashes, fails to load, or times out before ready', async () => {
 		for (const [behavior, error] of [
 			[{ crash: true }, /replacement crashed/],
+			[{ failSpawn: true }, /replacement failed to load/],
 			[{ neverReady: true }, /not ready within 50ms/],
 		] as const) {
 			const useTimers = Boolean('neverReady' in behavior && behavior.neverReady);

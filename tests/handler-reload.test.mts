@@ -185,12 +185,37 @@ describe('CommandHandler reload', () => {
 		const updated = loaded.map(name => name.replace('v1-', 'v2-'));
 		expect(names()).toEqual(updated);
 		await expect(client.commands.reload('v2-second')).resolves.toMatchObject({ name: 'v2-second' });
+		expect(names()).toEqual(updated);
 
 		await writeFile(manyFile, singleCommand('v2-second'));
 		await expect(client.commands.reload('v2-first')).resolves.toBeNull();
+		expect(names()).toEqual(updated.filter(name => name !== 'v2-first'));
 		const previous = client.commands.values.find(command => command.name === 'v2-second') as Command;
 		await client.commands.reloadFiles();
 		await writeFile(manyFile, singleCommand('renamed'));
 		await expect(client.commands.reload(previous)).resolves.toMatchObject({ name: 'renamed' });
+	});
+
+	test('keeps the commands of a file that fails or comes back empty, and reports it', async () => {
+		const client = createClient();
+		const dir = await fixtureDir('seyfert-commands-reload-fail-');
+		const broken = join(dir, 'broken.js');
+		const emptied = join(dir, 'emptied.js');
+		await writeFile(broken, commands('v1'));
+		await writeFile(emptied, singleCommand('kept'));
+		await client.commands.load(dir, client as never);
+		const names = () => client.commands.values.map(command => command.name);
+		const loaded = names();
+
+		await writeFile(broken, "throw new Error('syntax went wrong');\n");
+		await writeFile(emptied, 'module.exports = {};\n');
+		const result = await client.commands.reloadFiles(false);
+
+		expect(result.reloaded).toEqual([]);
+		expect(result.failed.map(failure => failure.path).sort()).toEqual([broken, emptied]);
+		expect(names()).toEqual(loaded);
+		await expect(client.commands.reloadAll()).rejects.toSatisfy(error => SeyfertError.is(error, 'RELOAD_FAILED'));
+		await expect(client.commands.reload('kept')).resolves.toBeNull();
+		expect(client.commands.values).toHaveLength(3);
 	});
 });

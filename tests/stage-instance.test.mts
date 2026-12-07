@@ -15,6 +15,9 @@ describe('StageInstance', () => {
 		const created = await bot.client.stageInstances.create({ channel_id: channel.id, topic, privacy_level: 2 });
 		expect(created).toBeInstanceOf(StageInstance);
 		expect(created).toMatchObject({ id: expect.any(String), guildId: guild.id, channelId: channel.id, topic });
+		expect(bot.restCalls(Routes.createStageInstance)).toContainEqual(
+			expect.objectContaining({ body: expect.objectContaining({ channel_id: channel.id, topic, privacy_level: 2 }) }),
+		);
 		expect(await bot.client.cache.stageInstances?.raw(channel.id)).toMatchObject({ topic });
 
 		await bot.client.cache.stageInstances?.flush();
