@@ -21,6 +21,7 @@ import {
 	PresenceUpdateStatus,
 } from '../src/index';
 import { Bans } from '../src/cache/resources/bans';
+import { Roles } from '../src/cache/resources/roles';
 import { Users } from '../src/cache/resources/users';
 import type { Adapter, APIUser, DisabledCache, PresenceUpdateReceiveStatus } from '../src/index';
 import { BaseClient } from '../src/client/base';
@@ -836,6 +837,54 @@ describe('limited memory cache adapter ownership', () => {
 		assert.equal((await cache.bans.get(user.id, 'guild-1'))?.reason, 'spam');
 		assert.equal((await cache.bans.bulk([user.id], 'guild-1')).length, 1);
 		assert.equal((await cache.bans.values('guild-1')).length, 1);
+	});
+
+	test('reads go through a patched MemoryAdapter get and bulkGet', async () => {
+		const client: any = {};
+		const adapter = new MemoryAdapter();
+		const cache = new Cache(0, adapter, {}, client);
+		client.cache = cache;
+		const user = apiUser({ id: 'user-1' });
+		await cache.users!.set(CacheFrom.Rest, user.id, user);
+		await cache.roles!.set(CacheFrom.Rest, 'role-1', 'guild-1', {
+			id: 'role-1',
+			name: 'mods',
+			permissions: '0',
+		} as never);
+		const get = vi.spyOn(adapter, 'get');
+		const bulkGet = vi.spyOn(adapter, 'bulkGet');
+
+		await cache.users!.get(user.id);
+		await cache.roles!.get('role-1');
+		await cache.users!.bulk([user.id]);
+		await cache.roles!.bulk(['role-1']);
+
+		expect(get.mock.calls.map(([key]) => key)).toEqual(['user.user-1', 'role.role-1']);
+		expect(bulkGet.mock.calls.map(([keys]) => keys)).toEqual([['user.user-1'], ['role.role-1']]);
+	});
+
+	test('guild values read the same entries whether or not the adapter is patched', async () => {
+		class PrefixedRoles extends Roles {
+			override hashId(id: string) {
+				return `${this.namespace}.custom-${id}`;
+			}
+		}
+		const read = async (patch: boolean) => {
+			const client: any = {};
+			const adapter = new MemoryAdapter();
+			if (patch) adapter.bulkGet = adapter.bulkGet.bind(adapter);
+			const cache = new Cache(0, adapter, {}, client);
+			client.cache = cache;
+			cache.roles = new PrefixedRoles(cache, client);
+			await cache.roles.set(CacheFrom.Rest, 'role-1', 'guild-1', {
+				id: 'role-1',
+				name: 'mods',
+				permissions: '0',
+			} as never);
+			return (await cache.roles.values('guild-1')).map(role => role.id);
+		};
+
+		expect(await read(false)).toEqual(await read(true));
 	});
 
 	test('message cache stores authors so transformed messages can be read back', async () => {

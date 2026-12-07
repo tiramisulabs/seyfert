@@ -2,8 +2,9 @@ import type { CacheFrom, ReturnCache } from '../..';
 import { type GuildMemberStructure, Transformers } from '../../client/transformers';
 import type { UsingClient } from '../../commands';
 import type { APIGuildMember, APIUser } from '../../types';
+import { bucketKeyOf } from '../adapters/shared';
 import { GuildBasedResource } from './default/guild-based';
-import { isDirectMemoryBulkGet, usesDefaultKeys } from './default/read';
+import { isDirectMemoryBulkGet, mapRead, usesDefaultKeys } from './default/read';
 import { Users } from './users';
 
 const defaultUsersBulkRaw = Users.prototype.bulkRaw;
@@ -30,8 +31,8 @@ function joinMembersAndUsers(
 }
 
 function hydrateMembers(
-	resource: Members,
 	members: any[],
+	resource: Members,
 	guildOverride?: string,
 ): ReturnCache<GuildMemberStructure[]> {
 	const len = members.length;
@@ -50,7 +51,7 @@ function hydrateMembers(
 		const result: GuildMemberStructure[] = [];
 		for (let i = 0; i < len; i++) {
 			const rawMember = members[i]!;
-			const user = userAdapter.readEntry(userNs, rawMember.id) as APIUser | null | undefined;
+			const user = userAdapter.readEntry(userNs, bucketKeyOf(userNs, rawMember.id)) as APIUser | null | undefined;
 			if (user) result.push(Transformers.GuildMember(client, rawMember, user, guildOverride ?? rawMember.guild_id));
 		}
 		return result as ReturnCache<GuildMemberStructure[]>;
@@ -58,11 +59,9 @@ function hydrateMembers(
 
 	const memberIds = new Array<string>(len);
 	for (let i = 0; i < len; i++) memberIds[i] = members[i]!.id;
-	const rawUsers = usersResource.bulkRaw(memberIds);
-	if (rawUsers instanceof Promise) {
-		return rawUsers.then(users => joinMembersAndUsers(resource.client, members, users, guildOverride)) as never;
-	}
-	return joinMembersAndUsers(resource.client, members, rawUsers, guildOverride) as ReturnCache<GuildMemberStructure[]>;
+	return mapRead(usersResource.bulkRaw(memberIds), users =>
+		joinMembersAndUsers(resource.client, members, users, guildOverride),
+	);
 }
 
 export class Members extends GuildBasedResource<any, APIGuildMember> {
@@ -74,58 +73,23 @@ export class Members extends GuildBasedResource<any, APIGuildMember> {
 	}
 
 	override get(id: string, guild: string): ReturnCache<GuildMemberStructure | undefined> {
-		const rawMember = super.get(id, guild);
-		if (rawMember instanceof Promise) {
-			return rawMember.then(member => {
-				if (!member) return undefined;
-				const rawUser = this.client.cache.users?.raw(id);
-				if (rawUser instanceof Promise) {
-					return rawUser.then(user => (user ? Transformers.GuildMember(this.client, member, user, guild) : undefined));
-				}
-				return rawUser ? Transformers.GuildMember(this.client, member, rawUser, guild) : undefined;
-			}) as never;
-		}
-		if (!rawMember) return undefined as ReturnCache<GuildMemberStructure | undefined>;
-		const rawUser = this.client.cache.users?.raw(id);
-		if (rawUser instanceof Promise) {
-			return rawUser.then(user =>
-				user ? Transformers.GuildMember(this.client, rawMember, user, guild) : undefined,
-			) as never;
-		}
-		return (rawUser ? Transformers.GuildMember(this.client, rawMember, rawUser, guild) : undefined) as ReturnCache<
-			GuildMemberStructure | undefined
-		>;
+		return mapRead(super.get(id, guild), member => {
+			if (!member) return undefined;
+			return mapRead(this.client.cache.users?.raw(id), user =>
+				user ? Transformers.GuildMember(this.client, member, user, guild) : undefined,
+			);
+		});
 	}
 
 	raw(id: string, guild: string): ReturnCache<APIGuildMember | undefined> {
-		const rawMember = super.get(id, guild) as
-			| Omit<APIGuildMember, 'user'>
-			| undefined
-			| Promise<Omit<APIGuildMember, 'user'> | undefined>;
-		if (rawMember instanceof Promise) {
-			return rawMember.then(member => {
-				if (!member) return undefined;
-				const rawUser = this.client.cache.users?.raw(id);
-				if (rawUser instanceof Promise) {
-					return rawUser.then(user => (user ? { ...member, user } : undefined));
-				}
-				return rawUser ? { ...member, user: rawUser } : undefined;
-			}) as never;
-		}
-		if (!rawMember) return undefined as ReturnCache<APIGuildMember | undefined>;
-		const rawUser = this.client.cache.users?.raw(id);
-		if (rawUser instanceof Promise) {
-			return rawUser.then(user => (user ? { ...rawMember, user } : undefined)) as never;
-		}
-		return (rawUser ? { ...rawMember, user: rawUser } : undefined) as ReturnCache<APIGuildMember | undefined>;
+		return mapRead(super.get(id, guild) as Omit<APIGuildMember, 'user'> | undefined, member => {
+			if (!member) return undefined;
+			return mapRead(this.client.cache.users?.raw(id), user => (user ? { ...member, user } : undefined));
+		}) as ReturnCache<APIGuildMember | undefined>;
 	}
 
 	override bulk(ids: string[], guild: string): ReturnCache<GuildMemberStructure[]> {
-		const rawMembers = super.bulk(ids, guild);
-		if (rawMembers instanceof Promise) {
-			return rawMembers.then(members => hydrateMembers(this, members, guild)) as never;
-		}
-		return hydrateMembers(this, rawMembers, guild);
+		return mapRead(super.bulk(ids, guild), members => hydrateMembers(members, this, guild));
 	}
 
 	bulkRaw(ids: string[], guild: string): ReturnCache<Omit<APIGuildMember, 'user'>[]> {
@@ -133,11 +97,7 @@ export class Members extends GuildBasedResource<any, APIGuildMember> {
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<GuildMemberStructure[]> {
-		const rawMembers = super.values(guild);
-		if (rawMembers instanceof Promise) {
-			return rawMembers.then(members => hydrateMembers(this, members)) as never;
-		}
-		return hydrateMembers(this, rawMembers);
+		return mapRead(super.values(guild), hydrateMembers, this);
 	}
 
 	valuesRaw(guild: string): ReturnCache<Omit<APIGuildMember, 'user'>[]> {

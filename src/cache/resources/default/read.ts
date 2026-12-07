@@ -1,14 +1,11 @@
 import { MemoryAdapter } from '../../adapters/default';
 import type { Adapter } from '../../adapters/types';
+import type { ReturnCache } from '../../index';
 
 const defaultMemoryGet = MemoryAdapter.prototype.get;
 const defaultMemoryGetToRelationship = MemoryAdapter.prototype.getToRelationship;
 const defaultMemoryBulkGet = MemoryAdapter.prototype.bulkGet;
 const defaultMemoryValues = MemoryAdapter.prototype.values;
-
-export function hasNamespacePrefix(namespace: string, id: string): boolean {
-	return id.length > namespace.length && id.charCodeAt(namespace.length) === 46 && id.startsWith(namespace);
-}
 
 export function isDirectMemoryGet(adapter: Adapter): adapter is MemoryAdapter<any> {
 	return adapter instanceof MemoryAdapter && adapter.get === defaultMemoryGet;
@@ -28,7 +25,7 @@ export function isDirectMemoryValues(adapter: Adapter): adapter is MemoryAdapter
 }
 
 /**
- * True when the resource keeps the stock `${namespace}.${id}` keys, so its MemoryAdapter bucket key is the id itself.
+ * True when the resource keeps the stock key method, so `bucketKeyOf` gives its MemoryAdapter bucket key.
  * A subclass that overrides the key method, or a dotted namespace, takes the generic path.
  */
 export function usesDefaultKeys<R extends { namespace: string }, K extends keyof R>(
@@ -37,6 +34,19 @@ export function usesDefaultKeys<R extends { namespace: string }, K extends keyof
 	stock: R[K],
 ) {
 	return resource[method] === stock && resource.namespace.indexOf('.') === -1;
+}
+
+/**
+ * Runs `build` on a cache read. A synchronous read stays synchronous with no promise or closure; a promise maps
+ * through `then`.
+ */
+export function mapRead<T, R, C = undefined>(
+	read: T | Promise<T>,
+	build: (value: T, context: C) => R,
+	context?: C,
+): ReturnCache<R> {
+	if (read instanceof Promise) return read.then(value => build(value, context as C)) as never;
+	return build(read, context as C) as never;
 }
 
 export function nullToUndefined<T>(data: T | null | undefined): T | undefined {
@@ -56,7 +66,7 @@ export function filterTruthy<T>(items: T[]): T[] {
 	return out ?? items;
 }
 
-export function prefixNamespaceIds(namespace: string, ids: string[]): string[] {
+export function prefixNamespaceIds(ids: string[], namespace: string): string[] {
 	const len = ids.length;
 	const out = new Array<string>(len);
 	for (let i = 0; i < len; i++) out[i] = `${namespace}.${ids[i]!}`;

@@ -1,12 +1,13 @@
 import type { UsingClient } from '../../../commands';
 import { fakePromise } from '../../../common/it/fake-promise';
 import type { GatewayIntentBits } from '../../../types';
+import { bucketKeyOf, namespacedKey } from '../../adapters/shared';
 import type { Cache, CacheFrom, ReturnCache } from '../../index';
 import {
 	filterTruthy,
-	hasNamespacePrefix,
 	isDirectMemoryBulkGet,
 	isDirectMemoryGet,
+	mapRead,
 	nullToUndefined,
 	usesDefaultKeys,
 } from './read';
@@ -45,13 +46,9 @@ export class BaseResource<T = any, S = any> {
 		const adapter = this.adapter;
 		const ns = this.namespace;
 		if (isDirectMemoryGet(adapter) && usesDefaultKeys(this, 'hashId', BaseResource.prototype.hashId)) {
-			const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id;
-			const data = adapter.readEntry(ns, bucketKey);
-			return (data ?? undefined) as ReturnCache<T | undefined>;
+			return (adapter.readEntry(ns, bucketKeyOf(ns, id)) ?? undefined) as ReturnCache<T | undefined>;
 		}
-		const data = adapter.get(this.hashId(id));
-		if (data instanceof Promise) return data.then(nullToUndefined) as never;
-		return (data ?? undefined) as ReturnCache<T | undefined>;
+		return mapRead(adapter.get(this.hashId(id)), nullToUndefined);
 	}
 
 	bulk(ids: string[]): ReturnCache<T[]> {
@@ -61,17 +58,14 @@ export class BaseResource<T = any, S = any> {
 		if (isDirectMemoryBulkGet(adapter) && usesDefaultKeys(this, 'hashId', BaseResource.prototype.hashId)) {
 			const result: T[] = [];
 			for (let i = 0; i < len; i++) {
-				const id = ids[i]!;
-				const decoded = adapter.readEntry(ns, hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id);
+				const decoded = adapter.readEntry(ns, bucketKeyOf(ns, ids[i]!));
 				if (decoded) result.push(decoded as T);
 			}
 			return result as ReturnCache<T[]>;
 		}
 		const hashed = new Array<string>(len);
 		for (let i = 0; i < len; i++) hashed[i] = this.hashId(ids[i]!);
-		const raw = adapter.bulkGet(hashed);
-		if (raw instanceof Promise) return raw.then(filterTruthy) as never;
-		return filterTruthy(raw) as ReturnCache<T[]>;
+		return mapRead(adapter.bulkGet(hashed), filterTruthy);
 	}
 
 	set(from: CacheFrom, id: string, data: S) {
@@ -113,7 +107,6 @@ export class BaseResource<T = any, S = any> {
 	}
 
 	hashId(id: string) {
-		const ns = this.namespace;
-		return hasNamespacePrefix(ns, id) ? id : `${ns}.${id}`;
+		return namespacedKey(this.namespace, id);
 	}
 }

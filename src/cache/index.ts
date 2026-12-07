@@ -11,6 +11,7 @@ import {
 	type GatewayMessageCreateDispatchData,
 } from '../types';
 import { type Adapter, type AdapterEntry, MemoryAdapter } from './adapters';
+import { bucketKeyOf } from './adapters/shared';
 import { testCacheAdapter } from './conformance';
 import { GuildWriteQueue, type GuildWriteStage } from './guild-write-queue';
 import { Bans } from './resources/bans';
@@ -422,13 +423,13 @@ export class Cache {
 					if (type === 'messages' && data?.author?.id && this.users?.filter(data.author, data.author.id, from)) {
 						const userNs = this.users.namespace;
 						const authorId = data.author.id;
-						adapter.writeEntry(userNs, stripNamespace(userNs, authorId), data.author, '', authorId, patch);
+						adapter.writeEntry(userNs, bucketKeyOf(userNs, authorId), data.author, '', authorId, patch);
 					}
 					adapter.writeEntry(
 						ns,
-						stripNamespace(ns, id),
+						bucketKeyOf(ns, id),
 						resource.parse(data, id, guildId!),
-						stripNamespace(ns, guildId!),
+						bucketKeyOf(ns, guildId!),
 						id,
 						patch,
 					);
@@ -441,7 +442,7 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
 					const ns = resource.namespace;
-					const scope = stripNamespace(ns, guildId!);
+					const scope = bucketKeyOf(ns, guildId!);
 					const bucketKey =
 						id.startsWith(ns) && id.charCodeAt(ns.length) === 46 ? id.slice(ns.length + 1) : `${scope}.${id}`;
 					data.guild_id = guildId;
@@ -453,7 +454,7 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, from)) continue;
 					const ns = resource.namespace;
-					adapter.writeEntry(ns, stripNamespace(ns, id), data, '', id, patch);
+					adapter.writeEntry(ns, bucketKeyOf(ns, id), data, '', id, patch);
 					break;
 				}
 				default:
@@ -794,10 +795,6 @@ export enum CacheFrom {
 	Gateway = 1,
 	Rest,
 	Test,
-}
-
-function stripNamespace(namespace: string, id: string) {
-	return id.startsWith(namespace) && id.charCodeAt(namespace.length) === 46 ? id.slice(namespace.length + 1) : id;
 }
 
 // An ordered cache phase must drain both writes before a later snapshot can start, including on failure.

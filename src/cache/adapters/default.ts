@@ -153,7 +153,7 @@ export class MemoryAdapter<T> implements Adapter {
 	 * Reads one entry by resource and bucket key, so resources can skip building and splitting a composite key.
 	 * @internal
 	 */
-	readEntry(resource: string, bucketKey: string): any {
+	readEntry(resource: string, bucketKey: string): unknown {
 		const bucket = this.buckets.get(resource);
 		if (!bucket) return null;
 		const data = bucket.get(bucketKey);

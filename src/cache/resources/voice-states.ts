@@ -3,8 +3,13 @@ import { Transformers, type VoiceStateStructure } from '../../client/transformer
 import type { UsingClient } from '../../commands';
 import type { APIVoiceState } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
+import { mapRead } from './default/read';
 
-function mapVoiceStates(client: UsingClient, states: any[]): VoiceStateStructure[] {
+function buildVoiceState(raw: any, client: UsingClient) {
+	return raw ? Transformers.VoiceState(client, raw) : undefined;
+}
+
+function mapVoiceStates(states: any[], client: UsingClient): VoiceStateStructure[] {
 	const result: VoiceStateStructure[] = [];
 	for (let i = 0; i < states.length; i++) {
 		const state = states[i];
@@ -22,13 +27,7 @@ export class VoiceStates extends GuildBasedResource<any, APIVoiceState> {
 	}
 
 	override get(memberId: string, guildId: string): ReturnCache<VoiceStateStructure | undefined> {
-		const raw = super.get(memberId, guildId);
-		if (raw instanceof Promise) {
-			return raw.then(state => (state ? Transformers.VoiceState(this.client, state) : undefined)) as never;
-		}
-		return (raw ? Transformers.VoiceState(this.client, raw) : undefined) as ReturnCache<
-			VoiceStateStructure | undefined
-		>;
+		return mapRead(super.get(memberId, guildId), buildVoiceState, this.client);
 	}
 
 	raw(memberId: string, guildId: string): ReturnCache<APIVoiceState | undefined> {
@@ -36,11 +35,7 @@ export class VoiceStates extends GuildBasedResource<any, APIVoiceState> {
 	}
 
 	override bulk(ids: string[], guild: string): ReturnCache<VoiceStateStructure[]> {
-		const raw = super.bulk(ids, guild);
-		if (raw instanceof Promise) {
-			return raw.then(states => mapVoiceStates(this.client, states)) as never;
-		}
-		return mapVoiceStates(this.client, raw) as ReturnCache<VoiceStateStructure[]>;
+		return mapRead(super.bulk(ids, guild), mapVoiceStates, this.client);
 	}
 
 	bulkRaw(ids: string[], guild: string): ReturnCache<APIVoiceState[]> {
@@ -48,11 +43,7 @@ export class VoiceStates extends GuildBasedResource<any, APIVoiceState> {
 	}
 
 	override values(guildId: '*' | (string & {})): ReturnCache<VoiceStateStructure[]> {
-		const raw = super.values(guildId);
-		if (raw instanceof Promise) {
-			return raw.then(states => mapVoiceStates(this.client, states)) as never;
-		}
-		return mapVoiceStates(this.client, raw) as ReturnCache<VoiceStateStructure[]>;
+		return mapRead(super.values(guildId), mapVoiceStates, this.client);
 	}
 
 	valuesRaw(guildId: string): ReturnCache<APIVoiceState[]> {

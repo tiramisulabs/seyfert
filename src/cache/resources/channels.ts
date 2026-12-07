@@ -3,8 +3,13 @@ import { type AllChannels, channelFrom } from '../../structures';
 import type { APIChannel } from '../../types';
 import type { ReturnCache } from '../index';
 import { GuildRelatedResource } from './default/guild-related';
+import { mapRead } from './default/read';
 
-function mapChannels(client: UsingClient, channels: APIChannel[]): AllChannels[] {
+function buildChannel(raw: APIChannel | undefined, client: UsingClient) {
+	return raw ? channelFrom(raw, client) : undefined;
+}
+
+function mapChannels(channels: APIChannel[], client: UsingClient): AllChannels[] {
 	const len = channels.length;
 	const out = new Array<AllChannels>(len);
 	for (let i = 0; i < len; i++) out[i] = channelFrom(channels[i]!, client);
@@ -27,11 +32,7 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override get(id: string): ReturnCache<AllChannels | undefined> {
-		const raw = super.get(id);
-		if (raw instanceof Promise) {
-			return raw.then(rawChannel => (rawChannel ? channelFrom(rawChannel, this.client) : undefined)) as never;
-		}
-		return (raw ? channelFrom(raw, this.client) : undefined) as ReturnCache<AllChannels | undefined>;
+		return mapRead(super.get(id), buildChannel, this.client);
 	}
 
 	raw(id: string): ReturnCache<Omit<APIChannel, 'permission_overwrites'> | undefined> {
@@ -39,11 +40,7 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override bulk(ids: string[]): ReturnCache<ReturnType<typeof channelFrom>[]> {
-		const raw = super.bulk(ids);
-		if (raw instanceof Promise) {
-			return raw.then(channels => mapChannels(this.client, channels)) as never;
-		}
-		return mapChannels(this.client, raw) as ReturnCache<ReturnType<typeof channelFrom>[]>;
+		return mapRead(super.bulk(ids), mapChannels, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<Omit<APIChannel, 'permission_overwrites'>[]> {
@@ -51,11 +48,7 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<ReturnType<typeof channelFrom>[]> {
-		const raw = super.values(guild);
-		if (raw instanceof Promise) {
-			return raw.then(channels => mapChannels(this.client, channels)) as never;
-		}
-		return mapChannels(this.client, raw) as ReturnCache<ReturnType<typeof channelFrom>[]>;
+		return mapRead(super.values(guild), mapChannels, this.client);
 	}
 
 	valuesRaw(guild: string): ReturnCache<Omit<APIChannel, 'permission_overwrites'>[]> {

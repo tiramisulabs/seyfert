@@ -2,6 +2,7 @@ import type { ReturnCache } from '../..';
 import { PermissionsBitField } from '../../structures/extra/Permissions';
 import type { APIOverwrite, OverwriteType } from '../../types';
 import { GuildRelatedResource } from './default/guild-related';
+import { mapRead } from './default/read';
 
 type ParsedOverwrite = {
 	type: OverwriteType;
@@ -17,14 +18,18 @@ function mapOverwrites(rawOverwrites: (APIOverwrite & { guild_id: string })[]): 
 	for (let i = 0; i < len; i++) {
 		const rawOverwrite = rawOverwrites[i]!;
 		out[i] = {
-			allow: new PermissionsBitField(rawOverwrite.allow === '0' ? undefined : BigInt(rawOverwrite.allow)),
-			deny: new PermissionsBitField(rawOverwrite.deny === '0' ? undefined : BigInt(rawOverwrite.deny)),
+			allow: new PermissionsBitField(BigInt(rawOverwrite.allow)),
+			deny: new PermissionsBitField(BigInt(rawOverwrite.deny)),
 			id: rawOverwrite.id,
 			type: rawOverwrite.type,
 			guildId: rawOverwrite.guild_id,
 		};
 	}
 	return out;
+}
+
+function buildOverwrites(rawOverwrites: (APIOverwrite & { guild_id: string })[] | undefined) {
+	return rawOverwrites ? mapOverwrites(rawOverwrites) : undefined;
 }
 
 function mapOverwritesBatch(values: (APIOverwrite & { guild_id: string })[][]): ParsedOverwrite[][] {
@@ -50,24 +55,11 @@ export class Overwrites extends GuildRelatedResource<any, APIOverwrite[]> {
 	}
 
 	override get(id: string): ReturnCache<ParsedOverwrite[] | undefined> {
-		const raw = super.get(id) as
-			| (APIOverwrite & { guild_id: string })[]
-			| undefined
-			| Promise<(APIOverwrite & { guild_id: string })[] | undefined>;
-		if (raw instanceof Promise) {
-			return raw.then(rawOverwrites => (rawOverwrites ? mapOverwrites(rawOverwrites) : undefined)) as never;
-		}
-		return (raw ? mapOverwrites(raw) : undefined) as ReturnCache<ParsedOverwrite[] | undefined>;
+		return mapRead(super.get(id) as (APIOverwrite & { guild_id: string })[] | undefined, buildOverwrites);
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<ParsedOverwrite[][]> {
-		const raw = super.values(guild) as
-			| (APIOverwrite & { guild_id: string })[][]
-			| Promise<(APIOverwrite & { guild_id: string })[][]>;
-		if (raw instanceof Promise) {
-			return raw.then(mapOverwritesBatch) as never;
-		}
-		return mapOverwritesBatch(raw) as ReturnCache<ParsedOverwrite[][]>;
+		return mapRead(super.values(guild) as (APIOverwrite & { guild_id: string })[][], mapOverwritesBatch);
 	}
 
 	valuesRaw(guild: string): ReturnCache<(APIOverwrite & { guild_id: string })[][]> {
@@ -77,15 +69,7 @@ export class Overwrites extends GuildRelatedResource<any, APIOverwrite[]> {
 	override bulk(
 		ids: string[],
 	): ReturnCache<{ type: OverwriteType; id: string; deny: PermissionsBitField; allow: PermissionsBitField }[][]> {
-		const raw = super.bulk(ids) as
-			| (APIOverwrite & { guild_id: string })[][]
-			| Promise<(APIOverwrite & { guild_id: string })[][]>;
-		if (raw instanceof Promise) {
-			return raw.then(mapOverwritesBatch) as never;
-		}
-		return mapOverwritesBatch(raw) as ReturnCache<
-			{ type: OverwriteType; id: string; deny: PermissionsBitField; allow: PermissionsBitField }[][]
-		>;
+		return mapRead(super.bulk(ids) as (APIOverwrite & { guild_id: string })[][], mapOverwritesBatch);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<(APIOverwrite & { guild_id: string })[][]> {

@@ -3,8 +3,13 @@ import type { UsingClient } from '../../commands';
 import type { APIGuild, GatewayGuildCreateDispatchData } from '../../types';
 import type { Cache, CacheFrom, ReturnCache } from '..';
 import { BaseResource } from './default/base';
+import { mapRead } from './default/read';
 
-function mapGuilds(client: UsingClient, guilds: APIGuild[]): GuildStructure<'cached'>[] {
+function buildGuild(raw: APIGuild | undefined, client: UsingClient) {
+	return raw ? Transformers.Guild<'cached'>(client, raw) : undefined;
+}
+
+function mapGuilds(guilds: APIGuild[], client: UsingClient): GuildStructure<'cached'>[] {
 	const len = guilds.length;
 	const out = new Array<GuildStructure<'cached'>>(len);
 	for (let i = 0; i < len; i++) out[i] = Transformers.Guild<'cached'>(client, guilds[i]!);
@@ -15,13 +20,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 	namespace = 'guild';
 
 	override get(id: string): ReturnCache<GuildStructure<'cached'> | undefined> {
-		const raw = super.get(id);
-		if (raw instanceof Promise) {
-			return raw.then(guild => (guild ? Transformers.Guild<'cached'>(this.client, guild) : undefined)) as never;
-		}
-		return (raw ? Transformers.Guild<'cached'>(this.client, raw) : undefined) as ReturnCache<
-			GuildStructure<'cached'> | undefined
-		>;
+		return mapRead(super.get(id), buildGuild, this.client);
 	}
 
 	raw(id: string): ReturnCache<(APIGuild & { member_count?: number }) | undefined> {
@@ -41,11 +40,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 	}
 
 	override bulk(ids: string[]): ReturnCache<GuildStructure<'cached'>[]> {
-		const raw = super.bulk(ids) as APIGuild[] | Promise<APIGuild[]>;
-		if (raw instanceof Promise) {
-			return raw.then(guilds => mapGuilds(this.client, guilds)) as never;
-		}
-		return mapGuilds(this.client, raw) as ReturnCache<GuildStructure<'cached'>[]>;
+		return mapRead(super.bulk(ids) as APIGuild[], mapGuilds, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<(APIGuild & { member_count?: number })[]> {
@@ -53,11 +48,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 	}
 
 	override values(): ReturnCache<GuildStructure<'cached'>[]> {
-		const raw = super.values() as APIGuild[] | Promise<APIGuild[]>;
-		if (raw instanceof Promise) {
-			return raw.then(guilds => mapGuilds(this.client, guilds)) as never;
-		}
-		return mapGuilds(this.client, raw) as ReturnCache<GuildStructure<'cached'>[]>;
+		return mapRead(super.values() as APIGuild[], mapGuilds, this.client);
 	}
 
 	valuesRaw(): ReturnCache<(APIGuild & { member_count?: number })[]> {

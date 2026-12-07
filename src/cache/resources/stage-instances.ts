@@ -4,8 +4,13 @@ import type { UsingClient } from '../../commands';
 import type { APIStageInstance } from '../../types';
 import type { ReturnCache } from '../index';
 import { GuildRelatedResource } from './default/guild-related';
+import { mapRead } from './default/read';
 
-function mapStageInstances(client: UsingClient, instances: APIStageInstance[]): StageInstanceStructure[] {
+function buildStageInstance(raw: APIStageInstance | undefined, client: UsingClient) {
+	return raw ? Transformers.StageInstance(client, raw) : undefined;
+}
+
+function mapStageInstances(instances: APIStageInstance[], client: UsingClient): StageInstanceStructure[] {
 	const len = instances.length;
 	const out = new Array<StageInstanceStructure>(len);
 	for (let i = 0; i < len; i++) out[i] = Transformers.StageInstance(client, instances[i]!);
@@ -22,15 +27,7 @@ export class StageInstances extends GuildRelatedResource<any, APIStageInstance> 
 	}
 
 	override get(id: string): ReturnCache<StageInstanceStructure | undefined> {
-		const raw = super.get(id);
-		if (raw instanceof Promise) {
-			return raw.then(instance =>
-				instance ? Transformers.StageInstance(this.client, instance as APIStageInstance) : undefined,
-			) as never;
-		}
-		return (raw ? Transformers.StageInstance(this.client, raw as APIStageInstance) : undefined) as ReturnCache<
-			StageInstanceStructure | undefined
-		>;
+		return mapRead(super.get(id) as APIStageInstance | undefined, buildStageInstance, this.client);
 	}
 
 	raw(id: string): ReturnCache<APIStageInstance | undefined> {
@@ -38,11 +35,7 @@ export class StageInstances extends GuildRelatedResource<any, APIStageInstance> 
 	}
 
 	override bulk(ids: string[]): ReturnCache<StageInstanceStructure[]> {
-		const raw = super.bulk(ids) as APIStageInstance[] | Promise<APIStageInstance[]>;
-		if (raw instanceof Promise) {
-			return raw.then(instances => mapStageInstances(this.client, instances)) as never;
-		}
-		return mapStageInstances(this.client, raw) as ReturnCache<StageInstanceStructure[]>;
+		return mapRead(super.bulk(ids) as APIStageInstance[], mapStageInstances, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<APIStageInstance[]> {
@@ -50,11 +43,7 @@ export class StageInstances extends GuildRelatedResource<any, APIStageInstance> 
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<StageInstanceStructure[]> {
-		const raw = super.values(guild) as APIStageInstance[] | Promise<APIStageInstance[]>;
-		if (raw instanceof Promise) {
-			return raw.then(instances => mapStageInstances(this.client, instances)) as never;
-		}
-		return mapStageInstances(this.client, raw) as ReturnCache<StageInstanceStructure[]>;
+		return mapRead(super.values(guild) as APIStageInstance[], mapStageInstances, this.client);
 	}
 
 	valuesRaw(guild: string): ReturnCache<APIStageInstance[]> {
