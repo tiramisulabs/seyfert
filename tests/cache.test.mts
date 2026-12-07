@@ -2670,10 +2670,18 @@ describe('cached structure reuse', () => {
 
 	test('a hit returns the same instance until the entry changes', async () => {
 		const cache = await createCache(true);
-		assert.equal(cache.guilds!.get(guildId), cache.guilds!.get(guildId));
-		assert.equal(cache.channels!.get('channel-1'), cache.channels!.get('channel-1'));
-		assert.equal(cache.roles!.get(guildId), cache.roles!.get(guildId));
-		assert.equal(cache.overwrites!.get('channel-1'), cache.overwrites!.get('channel-1'));
+		const guild = cache.guilds!.get(guildId)!;
+		assert.equal(guild.name, 'guild');
+		assert.equal(cache.guilds!.get(guildId), guild);
+		const channel = cache.channels!.get('channel-1')!;
+		assert.equal((channel as { name?: string }).name, 'general');
+		assert.equal(cache.channels!.get('channel-1'), channel);
+		const role = cache.roles!.get(guildId)!;
+		assert.equal(role.name, '@everyone');
+		assert.equal(cache.roles!.get(guildId), role);
+		const overwrites = cache.overwrites!.get('channel-1')!;
+		assert.equal(overwrites[0]!.deny.bits, 1024n);
+		assert.equal(cache.overwrites!.get('channel-1'), overwrites);
 		assert.equal(cache.roles!.get('missing'), undefined);
 	});
 
@@ -2882,7 +2890,9 @@ describe('cached structure reuse', () => {
 			permissions: '0',
 			position: 1,
 		} as APIRole);
-		assert.equal(client.cache.roles!.get('role-1'), client.cache.roles!.get('role-1'));
+		const role = client.cache.roles!.get('role-1')!;
+		assert.equal(role.name, 'role');
+		assert.equal(client.cache.roles!.get('role-1'), role);
 		assert.equal(client.cache.guilds!.structures, undefined);
 	});
 });
