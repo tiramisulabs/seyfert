@@ -1,6 +1,6 @@
 import { apiMember, apiUser, createMockBot, mockWorld, Routes } from '@slipher/testing';
 import { describe, expect, test, vi } from 'vitest';
-import { GuildMember, PermissionFlagsBits } from '../lib';
+import { GuildMember, PermissionFlagsBits, Transformers } from '../lib';
 import { MemberShorter } from '../lib/common/shorters/members';
 
 const guildId = '100000000000000001';
@@ -16,6 +16,8 @@ const userData = (id: string, bot = false) =>
 		bot,
 		globalName: null,
 	});
+
+const rawRole = (id: string, position: number, permissions = 0n) => ({ id, position, permissions: `${permissions}` });
 
 const memberData = (roles: string[]) =>
 	apiMember({
@@ -35,10 +37,10 @@ const deferred = <T,>() => {
 
 describe('GuildMember roles', () => {
 	test('roles keys include the guild and permissions combine every listed role', async () => {
-		const everyoneRole = { id: guildId, position: 0, permissions: { bits: PermissionFlagsBits.ViewChannel } };
-		const targetRole = { id: targetRoleId, position: 10, permissions: { bits: PermissionFlagsBits.SendMessages } };
-		const list = vi.fn().mockResolvedValue([everyoneRole, targetRole]);
-		const client = { roles: { list } } as any;
+		const everyoneRole = rawRole(guildId, 0, PermissionFlagsBits.ViewChannel);
+		const targetRole = rawRole(targetRoleId, 10, PermissionFlagsBits.SendMessages);
+		const listRaw = vi.fn().mockResolvedValue([everyoneRole, targetRole]);
+		const client = { roles: { listRaw } } as any;
 		const member = createMember(client, targetId, [targetRoleId]);
 
 		expect(member.roles.keys).toEqual([targetRoleId, guildId]);
@@ -47,12 +49,46 @@ describe('GuildMember roles', () => {
 	});
 
 	test('highest resolves undefined when a partial role list omits the member role', async () => {
-		const list = vi.fn().mockResolvedValue([{ id: 'unrelated-role', position: 99 }]);
-		const client = { roles: { list } } as any;
+		const listRaw = vi.fn().mockResolvedValue([rawRole('unrelated-role', 99)]);
+		const client = { roles: { listRaw } } as any;
 		const member = createMember(client, targetId, [targetRoleId]);
 
 		await expect(member.roles.highest()).resolves.toBeUndefined();
-		expect(list).toHaveBeenCalledWith(guildId, false);
+		expect(listRaw).toHaveBeenCalledWith(guildId, false);
+	});
+
+	test('member role helpers build only the member roles and keep the force flag', async () => {
+		const guildRoles = [
+			rawRole(guildId, 0, PermissionFlagsBits.ViewChannel),
+			rawRole(botRoleId, 20, PermissionFlagsBits.BanMembers),
+			rawRole(targetRoleId, 10, PermissionFlagsBits.SendMessages),
+			...Array.from({ length: 50 }, (_, i) => rawRole(`${600000000000000000n + BigInt(i)}`, 30 + i)),
+		];
+		const listRaw = vi.fn().mockResolvedValue(guildRoles);
+		const client = { roles: { listRaw } } as any;
+		const member = createMember(client, targetId, [targetRoleId, botRoleId]);
+		const build = vi.spyOn(Transformers, 'GuildRole');
+		try {
+			const perms = await member.roles.permissions(true);
+			expect(perms.bits).toBe(
+				PermissionFlagsBits.ViewChannel | PermissionFlagsBits.BanMembers | PermissionFlagsBits.SendMessages,
+			);
+			expect(build).not.toHaveBeenCalled();
+			expect(listRaw).toHaveBeenLastCalledWith(guildId, true);
+
+			const list = await member.roles.list();
+			expect(list.map(role => role.id)).toEqual([guildId, botRoleId, targetRoleId]);
+			expect(build).toHaveBeenCalledTimes(3);
+			expect(listRaw).toHaveBeenLastCalledWith(guildId, false);
+
+			build.mockClear();
+			const highest = await member.roles.highest();
+			expect(highest?.id).toBe(botRoleId);
+			expect(build).toHaveBeenCalledTimes(1);
+			expect((await member.roles.sorted()).map(role => role.id)).toEqual([botRoleId, targetRoleId, guildId]);
+		} finally {
+			build.mockRestore();
+		}
 	});
 
 	test('member shorter sorts equal role positions by snowflake id', async () => {
@@ -66,11 +102,11 @@ describe('GuildMember roles', () => {
 	});
 
 	test('manageable retries forced role lookups and returns false when highest role data is missing', async () => {
-		const botRole = { id: botRoleId, position: 10 };
+		const botRole = rawRole(botRoleId, 10);
 		const list = vi.fn().mockResolvedValue([botRole]);
 		const client = {
 			botId,
-			roles: { list },
+			roles: { listRaw: list },
 			guilds: {
 				fetchSelf: vi.fn(),
 				fetch: vi.fn().mockResolvedValue({ ownerId: '900000000000000009' }),
@@ -85,9 +121,9 @@ describe('GuildMember roles', () => {
 	});
 
 	test('manageable retries when a partial cache only resolves the target everyone role', async () => {
-		const everyoneRole = { id: guildId, position: 0 };
-		const botRole = { id: botRoleId, position: 10 };
-		const targetRole = { id: targetRoleId, position: 20 };
+		const everyoneRole = rawRole(guildId, 0);
+		const botRole = rawRole(botRoleId, 10);
+		const targetRole = rawRole(targetRoleId, 20);
 		const list = vi
 			.fn()
 			.mockImplementation((_guildId: string, force = false) =>
@@ -95,7 +131,7 @@ describe('GuildMember roles', () => {
 			);
 		const client = {
 			botId,
-			roles: { list },
+			roles: { listRaw: list },
 			guilds: {
 				fetchSelf: vi.fn(),
 				fetch: vi.fn().mockResolvedValue({ ownerId: '900000000000000009' }),
@@ -110,13 +146,13 @@ describe('GuildMember roles', () => {
 	});
 
 	test('manageable uses snowflake ids to resolve equal role positions', async () => {
-		const everyoneRole = { id: guildId, position: 0 };
-		const olderRole = { id: botRoleId, position: 10 };
-		const newerRole = { id: targetRoleId, position: 10 };
+		const everyoneRole = rawRole(guildId, 0);
+		const olderRole = rawRole(botRoleId, 10);
+		const newerRole = rawRole(targetRoleId, 10);
 		const list = vi.fn().mockResolvedValue([everyoneRole, newerRole, olderRole]);
 		const client = {
 			botId,
-			roles: { list },
+			roles: { listRaw: list },
 			guilds: {
 				fetchSelf: vi.fn(),
 				fetch: vi.fn().mockResolvedValue({ ownerId: '900000000000000009' }),
@@ -136,15 +172,15 @@ describe('GuildMember roles', () => {
 	});
 
 	test('manageable starts self and guild fetches before waiting for either result', async () => {
-		const everyoneRole = { id: guildId, position: 0 };
-		const botRole = { id: botRoleId, position: 20 };
-		const targetRole = { id: targetRoleId, position: 10 };
+		const everyoneRole = rawRole(guildId, 0);
+		const botRole = rawRole(botRoleId, 20);
+		const targetRole = rawRole(targetRoleId, 10);
 		const list = vi.fn().mockResolvedValue([everyoneRole, botRole, targetRole]);
 		const self = deferred<GuildMember>();
 		const guild = deferred<{ ownerId: string }>();
 		const client = {
 			botId,
-			roles: { list },
+			roles: { listRaw: list },
 			guilds: {
 				fetchSelf: vi.fn(() => self.promise),
 				fetch: vi.fn(() => guild.promise),
@@ -168,12 +204,12 @@ describe('GuildMember roles', () => {
 describe('GuildMember moderation helpers', () => {
 	test('moderatable requires the bot to have ModerateMembers instead of KickMembers', async () => {
 		const createClient = (botPermissions: bigint) => {
-			const everyoneRole = { id: guildId, position: 0, permissions: { bits: 0n } };
-			const botRole = { id: botRoleId, position: 20, permissions: { bits: botPermissions } };
-			const targetRole = { id: targetRoleId, position: 10, permissions: { bits: 0n } };
+			const everyoneRole = rawRole(guildId, 0, 0n);
+			const botRole = rawRole(botRoleId, 20, botPermissions);
+			const targetRole = rawRole(targetRoleId, 10, 0n);
 			const client = {
 				botId,
-				roles: { list: vi.fn().mockResolvedValue([everyoneRole, botRole, targetRole]) },
+				roles: { listRaw: vi.fn().mockResolvedValue([everyoneRole, botRole, targetRole]) },
 				guilds: {
 					fetchSelf: vi.fn(),
 					fetch: vi.fn().mockResolvedValue({ ownerId: '900000000000000009' }),

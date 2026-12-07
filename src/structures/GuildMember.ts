@@ -31,6 +31,7 @@ import {
 import type {
 	APIGuildMember,
 	APIInteractionDataResolvedGuildMember,
+	APIRole,
 	APIUser,
 	GatewayGuildMemberAddDispatchData,
 	GatewayGuildMemberUpdateDispatchData,
@@ -166,22 +167,35 @@ export class BaseGuildMember extends DiscordBase {
 
 function memberRoles(member: BaseGuildMember, roles: string[]) {
 	const keys = Object.freeze(roles.concat(member.guildId)) as readonly string[];
+	// Filters the guild's raw roles first, so only the member's roles are ever built.
+	const rawRoles = (force: boolean) =>
+		member.client.roles.listRaw(member.guildId, force).then(guildRoles => {
+			const wanted = new Set(keys);
+			return guildRoles.filter(role => wanted.has(role.id));
+		});
+	const build = (role: APIRole) => Transformers.GuildRole(member.client, role, member.guildId);
 	const rolesApi = {
 		keys,
-		list: (force = false): Promise<GuildRoleStructure[]> =>
-			member.client.roles.list(member.guildId, force).then(roles => roles.filter(role => keys.includes(role.id))),
+		list: (force = false): Promise<GuildRoleStructure[]> => rawRoles(force).then(roles => roles.map(build)),
 		add: (id: string) => member.client.members.addRole(member.guildId, member.id, id),
 		remove: (id: string) => member.client.members.removeRole(member.guildId, member.id, id),
 		permissions: (force = false) =>
-			rolesApi.list(force).then(roles => {
+			rawRoles(force).then(roles => {
 				let bits = 0n;
-				for (let i = 0; i < roles.length; i++) bits |= BigInt(roles[i]!.permissions.bits);
+				for (let i = 0; i < roles.length; i++) bits |= BigInt(roles[i]!.permissions);
 				return new PermissionsBitField(bits);
 			}),
 		sorted: (force = false): Promise<GuildRoleStructure[]> =>
 			rolesApi.list(force).then(roles => roles.sort((a, b) => GuildRole.comparePositions(b, a))),
 		highest: (force = false): Promise<GuildRoleStructure | undefined> =>
-			rolesApi.sorted(force).then(roles => roles.at(0)),
+			rawRoles(force).then(roles => {
+				let highest: APIRole | undefined;
+				for (let i = 0; i < roles.length; i++) {
+					const role = roles[i]!;
+					if (!highest || GuildRole.comparePositions(role, highest) > 0) highest = role;
+				}
+				return highest && build(highest);
+			}),
 	};
 	return rolesApi;
 }
