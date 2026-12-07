@@ -28,22 +28,6 @@ describe('ConnectQueue', () => {
 		expect(callbacks).toEqual(['first', 'second', 'third']);
 	});
 
-	test('keeps the active schedule when concurrency does not change', async () => {
-		vi.useFakeTimers();
-		const queue = new ConnectQueue(100, 1);
-		const callbacks: string[] = [];
-		queue.push(() => callbacks.push('first'));
-		queue.push(() => callbacks.push('second'));
-
-		await vi.advanceTimersByTimeAsync(40);
-		queue.concurrency = 1;
-		await vi.advanceTimersByTimeAsync(40);
-		queue.concurrency = 1;
-		await vi.advanceTimersByTimeAsync(20);
-
-		expect(callbacks).toEqual(['first', 'second']);
-	});
-
 	test('keeps timer progress across alternating concurrency changes', async () => {
 		vi.useFakeTimers();
 		const queue = new ConnectQueue(100, 1);

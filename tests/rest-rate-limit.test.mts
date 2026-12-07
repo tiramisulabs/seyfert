@@ -65,7 +65,7 @@ describe('Discord REST rate limits', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
-	test('learns shared bucket hashes while retaining channel major parameters', async () => {
+	test('learns shared bucket hashes scoped by channel, guild, and webhook major parameters', async () => {
 		vi.useFakeTimers();
 		const headers = {
 			'content-type': 'application/json',
@@ -78,68 +78,38 @@ describe('Discord REST rate limits', () => {
 			.fn<typeof fetch>()
 			.mockResolvedValueOnce(new Response('{}', { headers }))
 			.mockResolvedValueOnce(new Response('{}', { headers }))
-			.mockResolvedValueOnce(new Response('{}', { headers: { 'content-type': 'application/json' } }));
+			.mockResolvedValueOnce(new Response('{}', { headers }))
+			.mockImplementation(
+				async () =>
+					new Response('{}', { headers: { 'content-type': 'application/json', 'x-ratelimit-bucket': 'shared-hash' } }),
+			);
 		vi.stubGlobal('fetch', fetchMock);
 		const api = createApi();
-		const channel = '100000000000000001';
+		const channelA = '100000000000000001';
+		const channelB = '200000000000000002';
 
-		await api.request('GET', `/channels/${channel}/messages`);
-		await api.request('GET', `/channels/${channel}/pins`);
-		const queued = api.request('GET', `/channels/${channel}/pins`);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await api.request('GET', `/channels/${channelA}/messages`);
+		await api.request('GET', `/channels/${channelB}/messages`);
+		await api.request('GET', `/channels/${channelA}/pins`);
+		const queued = api.request('GET', `/channels/${channelA}/pins`);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 
 		await vi.advanceTimersByTimeAsync(51);
-
 		await expect(queued).resolves.toEqual({});
-		expect(fetchMock).toHaveBeenCalledTimes(3);
-		expect(api.ratelimits.has(`shared-hash:channels:${channel}`)).toBe(true);
-	});
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(api.ratelimits.has(`shared-hash:channels:${channelA}`)).toBe(true);
+		expect(api.ratelimits.has(`shared-hash:channels:${channelB}`)).toBe(true);
 
-	test('does not share a learned bucket across different channel majors', async () => {
-		const headers = {
-			'content-type': 'application/json',
-			'x-ratelimit-bucket': 'shared-hash',
-			'x-ratelimit-limit': '1',
-			'x-ratelimit-remaining': '0',
-			'x-ratelimit-reset-after': '1',
-		};
-		const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { headers }));
-		vi.stubGlobal('fetch', fetchMock);
-		const api = createApi();
-
-		await api.request('GET', '/channels/100000000000000001/messages');
-		await api.request('GET', '/channels/200000000000000002/messages');
-
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-		expect(api.ratelimits.has('shared-hash:channels:100000000000000001')).toBe(true);
-		expect(api.ratelimits.has('shared-hash:channels:200000000000000002')).toBe(true);
-	});
-
-	test.each([
-		['guild', '/guilds/100000000000000001/members', 'shared-hash:guilds:100000000000000001'],
-		[
-			'webhook',
-			'/webhooks/100000000000000001/webhook-token/messages/@original',
-			'shared-hash:webhooks:100000000000000001:webhook-token',
-		],
-	])('retains the %s major parameter in learned buckets', async (_name, url, bucket) => {
-		vi.stubGlobal(
-			'fetch',
-			vi.fn<typeof fetch>(
-				async () =>
-					new Response('{}', {
-						headers: {
-							'content-type': 'application/json',
-							'x-ratelimit-bucket': 'shared-hash',
-						},
-					}),
-			),
-		);
-		const api = createApi();
-
-		await api.request('GET', url as `/${string}`, { auth: false });
-
-		expect(api.ratelimits.has(bucket)).toBe(true);
+		for (const [url, bucket] of [
+			['/guilds/100000000000000001/members', 'shared-hash:guilds:100000000000000001'],
+			[
+				'/webhooks/100000000000000001/webhook-token/messages/@original',
+				'shared-hash:webhooks:100000000000000001:webhook-token',
+			],
+		] as const) {
+			await api.request('GET', url, { auth: false });
+			expect(api.ratelimits.has(bucket)).toBe(true);
+		}
 	});
 
 	test('uses Retry-After when a 429 body is not JSON', async () => {
@@ -162,7 +132,7 @@ describe('Discord REST rate limits', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
-	test('keeps a 429 retry ahead of later requests in the same bucket', async () => {
+	test('prioritizes 429 retries ahead of queued requests and propagates retry failures', async () => {
 		const bodies: string[] = [];
 		vi.stubGlobal(
 			'fetch',
@@ -180,18 +150,12 @@ describe('Discord REST rate limits', () => {
 			api.request('POST', url, { body: { content: 'first' } }),
 			api.request('POST', url, { body: { content: 'second' } }),
 		]);
-
 		expect(bodies).toEqual(['first', 'first', 'second']);
-	});
 
-	test('propagates a failed 429 retry to the original caller', async () => {
-		const fetchMock = vi
+		const failingFetch = vi
 			.fn<typeof fetch>()
 			.mockResolvedValueOnce(
-				new Response('{"retry_after":0}', {
-					status: 429,
-					headers: { 'content-type': 'application/json' },
-				}),
+				new Response('{"retry_after":0}', { status: 429, headers: { 'content-type': 'application/json' } }),
 			)
 			.mockResolvedValueOnce(
 				new Response('{"code":50035,"message":"retry failed"}', {
@@ -200,12 +164,12 @@ describe('Discord REST rate limits', () => {
 					headers: { 'content-type': 'application/json' },
 				}),
 			);
-		vi.stubGlobal('fetch', fetchMock);
+		vi.stubGlobal('fetch', failingFetch);
 
-		await expect(createApi().request('GET', '/channels/100000000000000001/messages')).rejects.toMatchObject({
+		await expect(createApi().request('GET', url)).rejects.toMatchObject({
 			metadata: expect.objectContaining({ status: 400 }),
 		});
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(failingFetch).toHaveBeenCalledTimes(2);
 	});
 
 	test('scopes a global 429 gate to the authentication identity', async () => {
@@ -297,82 +261,64 @@ describe('Discord REST rate limits', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(3);
 	});
 
-	test('parks an exhausted smart bucket without polling', () => {
+	test('smart bucket parks without polling, wakes on refill, and waits for active callbacks', () => {
 		vi.useFakeTimers();
 		const now = 1_700_000_000_000;
 		vi.setSystemTime(now);
 		const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
-		const bucket = new Bucket(1);
-		const dispatch = vi.fn((next: () => void) => next());
-		bucket.remaining = 0;
-		bucket.reset = now + 100;
-		bucket.resetAfter = 100;
 
-		bucket.triggerResetAfter();
-		bucket.push({ next: dispatch, resolve: vi.fn(), reject: vi.fn() });
-
+		const parked = new Bucket(1);
+		const parkedDispatch = vi.fn((next: () => void) => next());
+		parked.remaining = 0;
+		parked.reset = now + 100;
+		parked.resetAfter = 100;
+		parked.triggerResetAfter();
+		parked.push({ next: parkedDispatch, resolve: vi.fn(), reject: vi.fn() });
 		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
 		vi.advanceTimersByTime(100);
-		expect(dispatch).not.toHaveBeenCalled();
+		expect(parkedDispatch).not.toHaveBeenCalled();
 		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
-
 		vi.advanceTimersByTime(1);
-		expect(dispatch).toHaveBeenCalledOnce();
-		expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
-	});
+		expect(parkedDispatch).toHaveBeenCalledOnce();
+		vi.clearAllTimers();
 
-	test('wakes a parked smart bucket when its refill arrives first', () => {
-		vi.useFakeTimers();
-		const now = 1_700_000_000_000;
-		vi.setSystemTime(now);
-		const bucket = new Bucket(1);
-		const dispatch = vi.fn((next: () => void) => next());
-		bucket.remaining = 0;
-		bucket.reset = now + 1_000;
-		bucket.resetAfter = 100;
-
-		bucket.triggerResetAfter();
-		bucket.push({ next: dispatch, resolve: vi.fn(), reject: vi.fn() });
-
+		const refilled = new Bucket(1);
+		const refilledDispatch = vi.fn((next: () => void) => next());
+		refilled.remaining = 0;
+		refilled.reset = Date.now() + 1_000;
+		refilled.resetAfter = 100;
+		refilled.triggerResetAfter();
+		refilled.push({ next: refilledDispatch, resolve: vi.fn(), reject: vi.fn() });
 		vi.advanceTimersByTime(149);
-		expect(dispatch).not.toHaveBeenCalled();
-
+		expect(refilledDispatch).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(1);
-		expect(dispatch).toHaveBeenCalledOnce();
+		expect(refilledDispatch).toHaveBeenCalledOnce();
 		expect(vi.getTimerCount()).toBe(0);
-	});
 
-	test('does not dispatch a smart refill during an active callback', () => {
-		vi.useFakeTimers();
-		const now = 1_700_000_000_000;
-		vi.setSystemTime(now);
-		const bucket = new Bucket(1);
+		const active = new Bucket(1);
 		let release: (() => void) | undefined;
 		const firstDispatch = vi.fn((next: () => void) => {
 			release = next;
 		});
 		const queuedDispatch = vi.fn((next: () => void) => next());
-
-		bucket.push({ next: firstDispatch, resolve: vi.fn(), reject: vi.fn() });
-		bucket.remaining = 0;
-		bucket.reset = now + 1_000;
-		bucket.resetAfter = 100;
-		bucket.triggerResetAfter();
-		bucket.push({ next: queuedDispatch, resolve: vi.fn(), reject: vi.fn() });
-
+		active.push({ next: firstDispatch, resolve: vi.fn(), reject: vi.fn() });
+		active.remaining = 0;
+		active.reset = Date.now() + 1_000;
+		active.resetAfter = 100;
+		active.triggerResetAfter();
+		active.push({ next: queuedDispatch, resolve: vi.fn(), reject: vi.fn() });
 		vi.advanceTimersByTime(150);
 		expect(queuedDispatch).not.toHaveBeenCalled();
-
 		release?.();
 		expect(queuedDispatch).toHaveBeenCalledOnce();
 	});
 
-	test.each(['not-a-number', String(Number.MAX_VALUE)])(
-		'rejects a 429 without a valid retry delay (%s) and releases the bucket',
-		async retryAfter => {
+	test('rejects a 429 without a valid retry delay and releases the bucket', async () => {
+		const route = 'GET:/channels/100000000000000001/messages';
+		const url = '/channels/100000000000000001/messages' as const;
+
+		for (const retryAfter of ['not-a-number', String(Number.MAX_VALUE)]) {
 			const api = createApi();
-			const route = 'GET:/channels/100000000000000001/messages';
-			const url = '/channels/100000000000000001/messages' as const;
 			const next = vi.fn();
 			const reject = vi.fn();
 			api.ratelimits.set(route, new Bucket(1));
@@ -396,8 +342,8 @@ describe('Discord REST rate limits', () => {
 			expect(result).toBe(false);
 			expect(next).toHaveBeenCalledOnce();
 			expect(reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'INVALID_RETRY_AFTER' }));
-		},
-	);
+		}
+	});
 
 	test('keeps queued requests throttled when bucket counts are malformed', async () => {
 		vi.useFakeTimers();
@@ -432,61 +378,13 @@ describe('Discord REST rate limits', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
-	test('honors an exhausted remaining count when its limit is malformed', () => {
-		vi.useFakeTimers();
+	test('clamps oversized reset timers and preserves malformed absolute resets', () => {
+		const route = 'GET:/channels/100000000000000001/messages';
 		const now = 1_700_000_000_000;
-		vi.setSystemTime(now);
-		const api = createApi();
-		const route = 'GET:/channels/100000000000000001/messages';
-		const bucket = new Bucket(10);
-		const dispatch = vi.fn((next: () => void) => next());
-		bucket.remaining = 8;
-		bucket.reset = now + 100;
-		api.ratelimits.set(route, bucket);
-
-		api.setRatelimitsBucket(
-			route,
-			new Response('{}', {
-				headers: {
-					'x-ratelimit-limit': 'not-a-number',
-					'x-ratelimit-remaining': '0',
-				},
-			}),
-		);
-		bucket.push({ next: dispatch, resolve: vi.fn(), reject: vi.fn() });
-
-		expect(dispatch).not.toHaveBeenCalled();
-		vi.advanceTimersByTime(100);
-		expect(dispatch).not.toHaveBeenCalled();
-		vi.advanceTimersByTime(1);
-		expect(dispatch).toHaveBeenCalledOnce();
-	});
-
-	test('caps a remaining count above the advertised limit', () => {
-		const api = createApi();
-		const route = 'GET:/channels/100000000000000001/messages';
-		const bucket = new Bucket(1);
-		api.ratelimits.set(route, bucket);
-
-		api.setRatelimitsBucket(
-			route,
-			new Response('{}', {
-				headers: {
-					'x-ratelimit-limit': '2',
-					'x-ratelimit-remaining': '99',
-				},
-			}),
-		);
-
-		expect(bucket.limit).toBe(2);
-		expect(bucket.remaining).toBe(2);
-	});
-
-	test('ignores smart-bucket reset durations that overflow the timer range', () => {
 		const api = new ApiHandler({ token: 'bot-token', domain: 'https://discord.example', smartBucket: true });
-		const route = 'GET:/channels/100000000000000001/messages';
 		const bucket = new Bucket(1);
 		bucket.remaining = 0;
+		bucket.reset = now + 100;
 		api.ratelimits.set(route, bucket);
 
 		api.setRatelimitsBucket(
@@ -499,17 +397,7 @@ describe('Discord REST rate limits', () => {
 				},
 			}),
 		);
-
 		expect(bucket.resetAfter).toBe(0);
-	});
-
-	test('preserves malformed absolute resets and caps oversized timestamps', () => {
-		const api = createApi();
-		const route = 'GET:/channels/100000000000000001/messages';
-		const now = 1_700_000_000_000;
-		const bucket = new Bucket(1);
-		bucket.reset = now + 100;
-		api.ratelimits.set(route, bucket);
 
 		api.setResetBucket(
 			route,

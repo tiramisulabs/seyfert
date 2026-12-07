@@ -30,8 +30,17 @@ class AwaitProfileCommand extends Command {
 }
 
 describe('CommandContext.modal', () => {
-	test('opens and awaits modal submissions through interaction contexts', async () => {
-		await using bot = await createMockBot({ commands: [OpenProfileCommand, AwaitProfileCommand] });
+	test('opens and awaits modals for interactions and rejects prefix contexts', async () => {
+		const onRunError = vi.fn();
+		class ObservedOpenProfileCommand extends OpenProfileCommand {
+			onRunError(_ctx: CommandContext, error: unknown) {
+				onRunError(error);
+			}
+		}
+		await using bot = await createMockBot({
+			commands: [ObservedOpenProfileCommand, AwaitProfileCommand],
+			prefixes: ['!'],
+		});
 
 		const opened = await bot.slash({ name: 'open-profile' });
 		expect(opened.modal).toEqual({ customId: 'profile', title: 'Profile' });
@@ -39,21 +48,8 @@ describe('CommandContext.modal', () => {
 		await bot.slash({ name: 'await-profile' });
 		const submitted = await bot.submitModal('profile', { name: 'socram' });
 		expect(submitted.content).toBe('socram');
-	});
-
-	test('reports a clear error for prefix command contexts', async () => {
-		const onRunError = vi.fn();
-		class ObservedOpenProfileCommand extends OpenProfileCommand {
-			onRunError(_ctx: CommandContext, error: unknown) {
-				onRunError(error);
-			}
-		}
-		await using bot = await createMockBot({ commands: [ObservedOpenProfileCommand], prefixes: ['!'] });
 
 		await bot.say('!open-profile');
-
-		expect(onRunError).toHaveBeenCalledWith(
-			expect.objectContaining({ message: 'Cannot use modal without an interaction.' }),
-		);
+		expect(onRunError).toHaveBeenCalledWith(expect.objectContaining({ code: 'CANNOT_USE_MODAL' }));
 	});
 });

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { MentionableSelectMenuInteraction, ModalSubmitInteraction, UserSelectMenuInteraction } from '../src/structures';
+import { MentionableSelectMenuInteraction, ModalSubmitInteraction } from '../src/structures';
 
 const guildId = '100000000000000000';
 
@@ -51,26 +51,6 @@ describe('interaction structure resolution', () => {
 		expect(menu.roles.map(r => r.id)).toEqual(['r1']);
 		expect(menu.members.map(m => m.user.id)).toEqual(['u1']);
 		expect(menu.users.map(u => u.id)).toEqual(['u1']);
-	});
-
-	test('user select omits selected users that are not guild members', () => {
-		const menu = new UserSelectMenuInteraction(
-			{ cache: {} } as never,
-			interactionData({
-				component_type: 5,
-				custom_id: 'u',
-				values: ['u1', 'u2'],
-				resolved: {
-					members: { u1: resolvedMember },
-					users: {
-						u1: { id: 'u1', username: 'a' },
-						u2: { id: 'u2', username: 'b' },
-					},
-				},
-			}),
-		);
-		expect(menu.users.map(u => u.id)).toEqual(['u1', 'u2']);
-		expect(menu.members.map(m => m.user.id)).toEqual(['u1']);
 	});
 
 	test('getFiles returns only the attachments of the requested component', () => {

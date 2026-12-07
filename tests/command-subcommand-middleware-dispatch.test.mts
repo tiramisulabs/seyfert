@@ -37,28 +37,23 @@ describe('subcommand middleware dispatch', () => {
 		vi.clearAllMocks();
 	});
 
-	test('runs inherited parent and child middlewares once for slash commands', async () => {
-		await using bot = await createMockBot({ commands: [ParentCommand], middlewares: middlewares as never });
-		const commands = bot.client.commands.values;
-		bot.client.commands.values = [];
-		bot.client.commands.set(commands);
-
-		const result = await bot.slash({ name: 'parent', subcommand: 'child' });
-
-		expect(result.content).toBe('ran child');
-		expect(calls).toEqual(['parent', 'shared', 'child']);
-	});
-
-	test('runs inherited parent and child middlewares once for text commands', async () => {
+	test('runs inherited parent and child middlewares once for slash and text commands', async () => {
 		await using bot = await createMockBot({
 			commands: [ParentCommand],
 			middlewares: middlewares as never,
 			prefixes: ['!'],
 		});
+		const commands = bot.client.commands.values;
+		bot.client.commands.values = [];
+		bot.client.commands.set(commands);
 
-		const result = await bot.say('!parent child');
+		const slash = await bot.slash({ name: 'parent', subcommand: 'child' });
+		expect(slash.content).toBe('ran child');
+		expect(calls).toEqual(['parent', 'shared', 'child']);
 
-		expect(result.content).toBe('ran child');
+		calls.length = 0;
+		const text = await bot.say('!parent child');
+		expect(text.content).toBe('ran child');
 		expect(calls).toEqual(['parent', 'shared', 'child']);
 	});
 });
