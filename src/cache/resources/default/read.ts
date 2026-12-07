@@ -27,14 +27,6 @@ export function isDirectMemoryValues(adapter: Adapter): adapter is MemoryAdapter
 	);
 }
 
-export function readDirectMemory(adapter: MemoryAdapter<any>, namespace: string, bucketKey: string): any {
-	const bucket = adapter.buckets.get(namespace);
-	if (!bucket) return null;
-	const data = bucket.get(bucketKey);
-	if (data === undefined && !bucket.has(bucketKey)) return null;
-	return adapter.options.decode(data!);
-}
-
 export function nullToUndefined<T>(data: T | null | undefined): T | undefined {
 	return data ?? undefined;
 }

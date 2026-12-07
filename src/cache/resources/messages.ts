@@ -3,7 +3,7 @@ import { type MessageStructure, Transformers } from '../../client/transformers';
 import type { UsingClient } from '../../commands';
 import type { APIMessage, APIUser } from '../../types';
 import { GuildRelatedResource } from './default/guild-related';
-import { isDirectMemoryBulkGet, isDirectMemoryGet, readDirectMemory } from './default/read';
+import { isDirectMemoryBulkGet, isDirectMemoryGet } from './default/read';
 
 function joinMessagesAndUsers(
 	client: UsingClient,
@@ -33,20 +33,14 @@ function hydrateMessages(resource: Messages, messages: APIMessageResource[]): Re
 	const adapter = resource.adapter;
 	const userNs = usersResource.namespace;
 	if (isDirectMemoryBulkGet(adapter) && userNs.indexOf('.') === -1) {
-		const userBucket = adapter.buckets.get(userNs);
-		if (!userBucket) return [] as ReturnCache<MessageStructure[]>;
-		const options = adapter.options;
 		const client = resource.client;
 		const result: MessageStructure[] = [];
 		for (let i = 0; i < len; i++) {
 			const message = messages[i]!;
 			const userId = message.user_id;
 			if (!userId) continue;
-			const rawUser = userBucket.get(userId);
-			if (rawUser !== undefined || userBucket.has(userId)) {
-				const user = options.decode(rawUser!) as APIUser | null | undefined;
-				if (user) result.push(Transformers.Message(client, { ...message, author: user }));
-			}
+			const user = adapter.readEntry(userNs, userId) as APIUser | null | undefined;
+			if (user) result.push(Transformers.Message(client, { ...message, author: user }));
 		}
 		return result as ReturnCache<MessageStructure[]>;
 	}
@@ -103,7 +97,7 @@ export class Messages extends GuildRelatedResource<any, MessageData> {
 		const userNs = usersResource.namespace;
 		const rawUser = (
 			isDirectMemoryGet(adapter) && userNs.indexOf('.') === -1
-				? readDirectMemory(adapter, userNs, raw.user_id)
+				? adapter.readEntry(userNs, raw.user_id)
 				: adapter.get(usersResource.hashId(raw.user_id))
 		) as APIUser | undefined | Promise<APIUser | undefined>;
 		if (rawUser instanceof Promise) {

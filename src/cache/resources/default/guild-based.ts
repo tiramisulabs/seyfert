@@ -8,7 +8,6 @@ import {
 	isDirectMemoryBulkGet,
 	isDirectMemoryGet,
 	isDirectMemoryValues,
-	readDirectMemory,
 } from './read';
 
 export class GuildBasedResource<T = any, S = any> {
@@ -52,7 +51,7 @@ export class GuildBasedResource<T = any, S = any> {
 		const ns = this.namespace;
 		if (isDirectMemoryGet(adapter) && ns.indexOf('.') === -1) {
 			const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : `${guild}.${id}`;
-			return readDirectMemory(adapter, ns, bucketKey);
+			return adapter.readEntry(ns, bucketKey);
 		}
 		return adapter.get(this.hashGuildId(guild, id));
 	}
@@ -62,18 +61,11 @@ export class GuildBasedResource<T = any, S = any> {
 		const ns = this.namespace;
 		const len = ids.length;
 		if (isDirectMemoryBulkGet(adapter) && ns.indexOf('.') === -1) {
-			const bucket = adapter.buckets.get(ns);
-			if (!bucket) return [] as ReturnCache<(T & { guild_id: string })[]>;
-			const options = adapter.options;
 			const result: (T & { guild_id: string })[] = [];
 			for (let i = 0; i < len; i++) {
 				const id = ids[i]!;
-				const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : `${guild}.${id}`;
-				const data = bucket.get(bucketKey);
-				if (data !== undefined || bucket.has(bucketKey)) {
-					const decoded = options.decode(data!);
-					if (decoded) result.push(decoded as T & { guild_id: string });
-				}
+				const decoded = adapter.readEntry(ns, hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : `${guild}.${id}`);
+				if (decoded) result.push(decoded as T & { guild_id: string });
 			}
 			return result as ReturnCache<(T & { guild_id: string })[]>;
 		}

@@ -46,19 +46,12 @@ function hydrateMembers(
 		usersResource.bulkRaw === defaultUsersBulkRaw &&
 		userNs.indexOf('.') === -1
 	) {
-		const userBucket = userAdapter.buckets.get(userNs);
-		if (!userBucket) return [] as ReturnCache<GuildMemberStructure[]>;
-		const options = userAdapter.options;
 		const client = resource.client;
 		const result: GuildMemberStructure[] = [];
 		for (let i = 0; i < len; i++) {
 			const rawMember = members[i]!;
-			const id = rawMember.id;
-			const rawUser = userBucket.get(id);
-			if (rawUser !== undefined || userBucket.has(id)) {
-				const user = options.decode(rawUser!) as APIUser | null | undefined;
-				if (user) result.push(Transformers.GuildMember(client, rawMember, user, guildOverride ?? rawMember.guild_id));
-			}
+			const user = userAdapter.readEntry(userNs, rawMember.id) as APIUser | null | undefined;
+			if (user) result.push(Transformers.GuildMember(client, rawMember, user, guildOverride ?? rawMember.guild_id));
 		}
 		return result as ReturnCache<GuildMemberStructure[]>;
 	}

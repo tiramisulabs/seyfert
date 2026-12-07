@@ -2,14 +2,7 @@ import type { UsingClient } from '../../../commands';
 import { fakePromise } from '../../../common/it/fake-promise';
 import type { GatewayIntentBits } from '../../../types';
 import type { Cache, CacheFrom, ReturnCache } from '../../index';
-import {
-	filterTruthy,
-	hasNamespacePrefix,
-	isDirectMemoryBulkGet,
-	isDirectMemoryGet,
-	nullToUndefined,
-	readDirectMemory,
-} from './read';
+import { filterTruthy, hasNamespacePrefix, isDirectMemoryBulkGet, isDirectMemoryGet, nullToUndefined } from './read';
 
 export class BaseResource<T = any, S = any> {
 	namespace = 'base';
@@ -46,7 +39,7 @@ export class BaseResource<T = any, S = any> {
 		const ns = this.namespace;
 		if (isDirectMemoryGet(adapter) && ns.indexOf('.') === -1) {
 			const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id;
-			const data = readDirectMemory(adapter, ns, bucketKey);
+			const data = adapter.readEntry(ns, bucketKey);
 			return (data ?? undefined) as ReturnCache<T | undefined>;
 		}
 		const data = adapter.get(this.hashId(id));
@@ -59,18 +52,11 @@ export class BaseResource<T = any, S = any> {
 		const ns = this.namespace;
 		const len = ids.length;
 		if (isDirectMemoryBulkGet(adapter) && ns.indexOf('.') === -1) {
-			const bucket = adapter.buckets.get(ns);
-			if (!bucket) return [] as ReturnCache<T[]>;
-			const options = adapter.options;
 			const result: T[] = [];
 			for (let i = 0; i < len; i++) {
 				const id = ids[i]!;
-				const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id;
-				const data = bucket.get(bucketKey);
-				if (data !== undefined || bucket.has(bucketKey)) {
-					const decoded = options.decode(data!);
-					if (decoded) result.push(decoded as T);
-				}
+				const decoded = adapter.readEntry(ns, hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id);
+				if (decoded) result.push(decoded as T);
 			}
 			return result as ReturnCache<T[]>;
 		}

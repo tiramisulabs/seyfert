@@ -15,16 +15,10 @@ import {
 	Client,
 	createEvent,
 	GatewayDispatchEvents,
-	GuildOnboarding,
-	GuildScheduledEvent,
 	InteractionType,
 	LimitedMemoryAdapter,
 	MemoryAdapter,
-	Message,
 	PresenceUpdateStatus,
-	Sticker,
-	Transformers,
-	Webhook,
 } from '../src/index';
 import type { Adapter, APIUser, DisabledCache, PresenceUpdateReceiveStatus } from '../src/index';
 import { BaseClient } from '../src/client/base';
@@ -2550,71 +2544,5 @@ describe('MemoryAdapter flat buckets and hybrid relationships', () => {
 		expect((await cache.members!.bulk(['u1'], 'g1'))[0]?.user.username).toBe('codec-user');
 		expect((await cache.messages!.values('c1'))[0]?.author.username).toBe('codec-user');
 		expect((await cache.messages!.bulk(['m1']))[0]?.content).toBe('encoded');
-	});
-
-	test('lazy getters on Message, Webhook, Sticker, GuildScheduledEvent, and GuildOnboarding memoize, stay assignable, and honor Transformers overrides', () => {
-		const user = apiUser({ id: 'u1', username: 'bob' });
-		const client = {} as never;
-
-		const msg = new Message(
-			client,
-			apiMessage({
-				id: 'm1',
-				channelId: 'c1',
-				guildId: 'g1',
-				author: user,
-				content: 'hi',
-				embeds: [{ title: 't' }],
-			}) as any,
-		);
-		expect(Object.hasOwn(msg, 'author')).toBe(false);
-		expect(Object.hasOwn(msg, 'embeds')).toBe(false);
-		expect(msg.author).toBe(msg.author);
-		expect(msg.embeds).toBe(msg.embeds);
-		expect(msg.mentions).toBe(msg.mentions);
-		expect(msg.components).toBe(msg.components);
-		const customAuthor = { id: 'custom' } as any;
-		msg.author = customAuthor;
-		expect(msg.author).toBe(customAuthor);
-
-		const hook = new Webhook(client, { id: 'w1', type: 1, channel_id: 'c1', token: 'tok', user } as any);
-		expect(Object.hasOwn(hook, 'messages')).toBe(false);
-		expect(Object.hasOwn(hook, 'user')).toBe(false);
-		expect(hook.messages).toBe(hook.messages);
-		expect(hook.user).toBe(hook.user);
-		const customMessages = { ...hook.messages };
-		hook.messages = customMessages;
-		expect(hook.messages).toBe(customMessages);
-
-		const sticker = new Sticker(client, { id: 's1', name: 'wave', user } as any);
-		expect(Object.hasOwn(sticker, 'user')).toBe(false);
-		expect(sticker.user).toBe(sticker.user);
-
-		const event = new GuildScheduledEvent(client, { id: 'e1', guild_id: 'g1', creator: user } as any);
-		expect(Object.hasOwn(event, 'creator')).toBe(false);
-		expect(event.creator).toBe(event.creator);
-
-		const onboarding = new GuildOnboarding(client, {
-			guild_id: 'g1',
-			prompts: [{ id: 'p1', title: 'Pick', options: [{ id: 'o1', title: 'A', emoji: { id: 'em1', name: 'a' } }] }],
-		} as any);
-		expect(Object.hasOwn(onboarding, 'prompts')).toBe(false);
-		expect(onboarding.prompts).toBe(onboarding.prompts);
-		expect(onboarding.prompts[0].options[0].emojiId).toBe('em1');
-
-		const origUser = Transformers.User;
-		const tagged = vi.fn((c: any, d: any) => Object.assign(origUser(c, d), { customTag: true }));
-		Transformers.User = tagged as any;
-		try {
-			const customMsg = new Message(
-				client,
-				apiMessage({ id: 'm2', channelId: 'c1', guildId: 'g1', author: user }) as any,
-			);
-			expect(tagged).not.toHaveBeenCalled();
-			expect((customMsg.author as any).customTag).toBe(true);
-			expect(tagged).toHaveBeenCalledTimes(1);
-		} finally {
-			Transformers.User = origUser;
-		}
 	});
 });

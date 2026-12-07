@@ -146,9 +146,16 @@ export class MemoryAdapter<T> implements Adapter {
 	get(key: string) {
 		const dot = key.indexOf('.');
 		if (dot === -1) return null;
-		const bucket = this.buckets.get(key.slice(0, dot));
+		return this.readEntry(key.slice(0, dot), key.slice(dot + 1));
+	}
+
+	/**
+	 * Reads one entry by resource and bucket key, so resources can skip building and splitting a composite key.
+	 * @internal
+	 */
+	readEntry(resource: string, bucketKey: string): any {
+		const bucket = this.buckets.get(resource);
 		if (!bucket) return null;
-		const bucketKey = key.slice(dot + 1);
 		const data = bucket.get(bucketKey);
 		if (data === undefined && !bucket.has(bucketKey)) return null;
 		return this.options.decode(data!);
