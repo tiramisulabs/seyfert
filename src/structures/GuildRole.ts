@@ -22,7 +22,7 @@ export class GuildRole extends DiscordBase {
 		readonly guildId: string,
 	) {
 		super(client, data);
-		this.permissions = new PermissionsBitField(BigInt(data.permissions));
+		this.permissions = new PermissionsBitField(data.permissions === '0' ? undefined : BigInt(data.permissions));
 	}
 
 	/**

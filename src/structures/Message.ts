@@ -33,11 +33,15 @@ import type {
 } from '../types';
 import type { AllChannels } from './channels';
 import { DiscordBase } from './extra/DiscordBase';
+import { defineLazyProperties } from './extra/lazy';
 import type {
 	MessageWebhookMethodEditParams,
 	MessageWebhookMethodWriteParams,
 	MessageWebhookMethodWriteWaitParams,
 } from './Webhook';
+
+const RAW_MESSAGE = Symbol('seyfert.rawMessage');
+type BaseMessageInternal = BaseMessage & { [RAW_MESSAGE]?: MessageData };
 
 export type MessageData = APIMessage | GatewayMessageCreateDispatchData;
 
@@ -58,18 +62,11 @@ export interface BaseMessage
 	};
 }
 export class BaseMessage extends DiscordBase {
-	embeds: InMessageEmbed[];
+	declare embeds: InMessageEmbed[];
 
 	constructor(client: UsingClient, data: MessageData) {
 		super(client, data);
-		this.mentions = {
-			roles: data.mention_roles ?? [],
-			channels: data.mention_channels ?? [],
-			users: [],
-		};
-		this.components = (data.components?.map(componentFactory) as TopLevelComponents[]) ?? [];
-		this.embeds = data.embeds.map(embed => new InMessageEmbed(embed));
-		this.patch(data);
+		(this as BaseMessageInternal)[RAW_MESSAGE] = data;
 	}
 
 	get user(): UserStructure {
@@ -119,37 +116,59 @@ export class BaseMessage extends DiscordBase {
 	react(emoji: EmojiResolvable) {
 		return this.client.reactions.add(this.id, this.channelId, emoji);
 	}
+}
 
-	private patch(data: MessageData) {
-		if ('timestamp' in data && data.timestamp) {
-			this.timestamp = Date.parse(data.timestamp);
-		}
-
-		if ('author' in data && data.author) {
-			this.author = Transformers.User(this.client, data.author);
-		}
-
-		if ('member' in data && data.member) {
-			this.member = Transformers.GuildMember(this.client, data.member, data.author, this.guildId!);
-		}
-
-		if (data.mentions?.length) {
-			this.mentions.users = this.guildId
-				? data.mentions.map(m => {
+defineLazyProperties(BaseMessage, {
+	timestamp: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		return 'timestamp' in raw && raw.timestamp ? Date.parse(raw.timestamp) : undefined;
+	},
+	author: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		return ('author' in raw && raw.author ? Transformers.User(message.client, raw.author) : undefined) as UserStructure;
+	},
+	member: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		return 'member' in raw && raw.member
+			? Transformers.GuildMember(message.client, raw.member, raw.author, message.guildId!)
+			: undefined;
+	},
+	mentions: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		let users: (GuildMemberStructure | UserStructure)[];
+		if (raw.mentions?.length) {
+			const guildId = message.guildId;
+			users = guildId
+				? raw.mentions.map(m => {
 						const memberData = (m as APIUser & { member?: Omit<APIGuildMember, 'user'> }).member;
 						if (memberData) {
-							return Transformers.GuildMember(this.client, { ...memberData, user: m }, m, this.guildId!);
+							return Transformers.GuildMember(message.client, { ...memberData, user: m }, m, guildId);
 						}
-						return Transformers.User(this.client, m);
+						return Transformers.User(message.client, m);
 					})
-				: data.mentions.map(u => Transformers.User(this.client, u));
+				: raw.mentions.map(u => Transformers.User(message.client, u));
+		} else {
+			users = [];
 		}
-
-		if (data.poll) {
-			this.poll = Transformers.Poll(this.client, data.poll, this.channelId, this.id);
-		}
-	}
-}
+		return {
+			roles: raw.mention_roles ?? [],
+			channels: raw.mention_channels ?? [],
+			users,
+		};
+	},
+	components: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		return raw.components?.length ? (raw.components.map(componentFactory) as TopLevelComponents[]) : [];
+	},
+	embeds: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		return raw.embeds.length ? raw.embeds.map(embed => new InMessageEmbed(embed)) : [];
+	},
+	poll: message => {
+		const raw = (message as BaseMessageInternal)[RAW_MESSAGE]!;
+		return raw.poll ? Transformers.Poll(message.client, raw.poll, message.channelId, message.id) : undefined;
+	},
+});
 
 export interface Message
 	extends BaseMessage,

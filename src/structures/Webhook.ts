@@ -30,6 +30,10 @@ import type {
 } from '../types';
 import type { AllChannels } from './channels';
 import { DiscordBase } from './extra/DiscordBase';
+import { defineLazyProperties } from './extra/lazy';
+
+const RAW_WEBHOOK = Symbol('seyfert.rawWebhook');
+type WebhookInternal = Webhook & { [RAW_WEBHOOK]?: APIWebhook };
 
 export interface Webhook extends DiscordBase, ObjectToLower<Omit<APIWebhook, 'user' | 'source_guild'>> {}
 
@@ -38,11 +42,11 @@ export interface Webhook extends DiscordBase, ObjectToLower<Omit<APIWebhook, 'us
  */
 export class Webhook extends DiscordBase {
 	/** The user associated with the webhook, if applicable. */
-	user?: UserStructure;
+	declare user?: UserStructure;
 	/** The source guild of the webhook, if applicable. */
-	sourceGuild?: Partial<AnonymousGuildStructure>;
+	declare sourceGuild?: Partial<AnonymousGuildStructure>;
 	/** Methods related to interacting with messages through the webhook. */
-	messages!: ReturnType<typeof Webhook.messages>;
+	declare messages: ReturnType<typeof Webhook.messages>;
 	/**
 	 * Constructs a new Webhook instance.
 	 * @param client The Discord client instance.
@@ -50,18 +54,7 @@ export class Webhook extends DiscordBase {
 	 */
 	constructor(client: UsingClient, data: APIWebhook) {
 		super(client, data);
-
-		if (data.user) {
-			this.user = Transformers.User(this.client, data.user);
-		}
-
-		if (data.source_guild) {
-			this.sourceGuild = Transformers.AnonymousGuild(this.client, data.source_guild);
-		}
-
-		Object.assign(this, {
-			messages: Webhook.messages({ client, webhookId: this.id, webhookToken: this.token! }),
-		});
+		if (data.user || data.source_guild) (this as WebhookInternal)[RAW_WEBHOOK] = data;
 	}
 
 	/**
@@ -194,6 +187,19 @@ export class Webhook extends DiscordBase {
 		};
 	}
 }
+
+defineLazyProperties(Webhook, {
+	user: webhook => {
+		const raw = (webhook as WebhookInternal)[RAW_WEBHOOK]?.user;
+		return raw ? Transformers.User(webhook.client, raw) : undefined;
+	},
+	sourceGuild: webhook => {
+		const raw = (webhook as WebhookInternal)[RAW_WEBHOOK]?.source_guild;
+		return raw ? Transformers.AnonymousGuild(webhook.client, raw) : undefined;
+	},
+	messages: webhook =>
+		Webhook.messages({ client: webhook.client, webhookId: webhook.id, webhookToken: webhook.token! }),
+});
 
 /** Type definition for parameters of editing a message through a webhook. */
 export type MessageWebhookMethodEditParams = MessageWebhookPayload<

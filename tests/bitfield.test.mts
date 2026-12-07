@@ -1,5 +1,7 @@
 import { assert, describe, expect, test } from 'vitest';
+import { BitField } from '../src/structures/extra/BitField';
 import { PermissionsBitField } from '../src/structures/extra/Permissions';
+import { PermissionFlagsBits } from '../src/types';
 
 describe('PermissionsBitField', () => {
 	test('rejects unknown permission names at compile time', () => {
@@ -55,5 +57,28 @@ describe('PermissionsBitField', () => {
 		assert.equal(p.strictHas('Connect'), false);
 		assert.equal(p.strictHas(['CreateEvents', 'SendMessages']), true);
 		assert.equal(p.strictHas(['CreateEvents', 'Connect']), false);
+	});
+
+	test('fast-path construction preserves Flags ownership, zero handling, and validation', () => {
+		const zeroFromStr = new PermissionsBitField('0');
+		const zeroFromBigInt = new PermissionsBitField(0n);
+		const send = new PermissionsBitField(PermissionFlagsBits.SendMessages);
+		const admin = new PermissionsBitField(PermissionFlagsBits.Administrator);
+
+		expect(zeroFromStr.bits).toBe(0n);
+		expect(zeroFromBigInt.bits).toBe(0n);
+		expect(send.bits).toBe(PermissionFlagsBits.SendMessages);
+		expect(send.Flags).toBe(PermissionFlagsBits);
+		expect(Object.keys(send)).toEqual(['Flags', 'bit']);
+
+		expect(() => new PermissionsBitField(-1n)).toThrow(TypeError);
+		expect(() => new BitField(-1n)).toThrow(TypeError);
+		expect(admin.has('SendMessages')).toBe(true);
+		expect(() => admin.has('NotAPermission' as never)).toThrow(TypeError);
+
+		const plainA = new BitField();
+		const plainB = new BitField();
+		plainA.Flags.Custom = 1n;
+		expect(plainB.Flags.Custom).toBeUndefined();
 	});
 });

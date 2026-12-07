@@ -3,18 +3,25 @@ import type { Attachment, AttachmentBuilder } from '../builders';
 import type { ReturnCache } from '../cache';
 import { Transformers, type UserStructure } from '../client/transformers';
 import type { MethodContext, ObjectToLower } from '../common';
-import type { APISticker, RESTPatchAPIGuildStickerJSONBody, RESTPostAPIGuildStickerFormDataBody } from '../types';
+import type {
+	APISticker,
+	APIUser,
+	RESTPatchAPIGuildStickerJSONBody,
+	RESTPostAPIGuildStickerFormDataBody,
+} from '../types';
 import { DiscordBase } from './extra/DiscordBase';
+import { defineLazyProperties } from './extra/lazy';
+
+const RAW_STICKER_USER = Symbol('seyfert.rawStickerUser');
+type StickerInternal = Sticker & { [RAW_STICKER_USER]?: APIUser };
 
 export interface Sticker extends DiscordBase, ObjectToLower<Omit<APISticker, 'user'>> {}
 
 export class Sticker extends DiscordBase {
-	user?: UserStructure;
+	declare user?: UserStructure;
 	constructor(client: UsingClient, data: APISticker) {
 		super(client, data);
-		if (data.user) {
-			this.user = Transformers.User(this.client, data.user);
-		}
+		if (data.user) (this as StickerInternal)[RAW_STICKER_USER] = data.user;
 	}
 
 	guild(mode?: 'rest' | 'flow'): Promise<GuildStructure<'cached' | 'api'> | undefined>;
@@ -61,6 +68,13 @@ export class Sticker extends DiscordBase {
 		};
 	}
 }
+
+defineLazyProperties(Sticker, {
+	user: sticker => {
+		const raw = (sticker as StickerInternal)[RAW_STICKER_USER];
+		return raw ? Transformers.User(sticker.client, raw) : undefined;
+	},
+});
 
 export interface CreateStickerBodyRequest extends Omit<RESTPostAPIGuildStickerFormDataBody, 'file'> {
 	file: Attachment | AttachmentBuilder | RawFile;

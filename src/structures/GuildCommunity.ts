@@ -13,6 +13,10 @@ import type {
 	RESTPutAPIGuildOnboardingJSONBody,
 } from '../types';
 import { DiscordBase } from './extra/DiscordBase';
+import { defineLazyProperties } from './extra/lazy';
+
+const RAW_PROMPTS = Symbol('seyfert.rawOnboardingPrompts');
+type OnboardingInternal = GuildOnboarding & { [RAW_PROMPTS]?: APIGuildOnboardingPrompt[] };
 
 export interface GuildOnboardingPromptOptionData extends ObjectToLower<Omit<APIGuildOnboardingPromptOption, 'emoji'>> {
 	emojiId?: string | null;
@@ -30,20 +34,13 @@ export interface GuildOnboarding extends DiscordBase, ObjectToLower<Omit<APIGuil
 }
 
 export class GuildOnboarding extends DiscordBase<APIGuildOnboarding & { id: string }> {
-	guildId!: string;
-	prompts!: GuildOnboardingPromptData[];
+	declare guildId: string;
+	declare prompts: GuildOnboardingPromptData[];
 	constructor(client: UsingClient, data: APIGuildOnboarding) {
-		super(client, { ...data, id: data.guild_id });
+		super(client, data as APIGuildOnboarding & { id: string });
+		this.id = data.guild_id;
 		this.guildId = data.guild_id;
-		this.prompts = (data.prompts ?? []).map(prompt => ({
-			...toCamelCase(prompt),
-			options: (prompt.options ?? []).map(option => ({
-				...toCamelCase(option),
-				emojiId: option.emoji?.id ?? null,
-				emojiName: option.emoji?.name ?? null,
-				emojiAnimated: option.emoji?.animated ?? null,
-			})),
-		}));
+		if (data.prompts?.length) (this as OnboardingInternal)[RAW_PROMPTS] = data.prompts;
 	}
 
 	guild(mode?: 'rest' | 'flow'): Promise<GuildStructure<'cached' | 'api'>>;
@@ -69,6 +66,22 @@ export class GuildOnboarding extends DiscordBase<APIGuildOnboarding & { id: stri
 	}
 }
 
+defineLazyProperties(GuildOnboarding, {
+	prompts: onboarding => {
+		const rawPrompts = (onboarding as OnboardingInternal)[RAW_PROMPTS];
+		if (!rawPrompts?.length) return [];
+		return rawPrompts.map(prompt => ({
+			...toCamelCase(prompt),
+			options: (prompt.options ?? []).map(option => ({
+				...toCamelCase(option),
+				emojiId: option.emoji?.id ?? null,
+				emojiName: option.emoji?.name ?? null,
+				emojiAnimated: option.emoji?.animated ?? null,
+			})),
+		}));
+	},
+});
+
 export interface GuildWelcomeScreenChannelData extends ObjectToLower<APIGuildWelcomeScreenChannel> {}
 
 export interface GuildWelcomeScreen
@@ -79,12 +92,13 @@ export interface GuildWelcomeScreen
 }
 
 export class GuildWelcomeScreen extends DiscordBase<APIGuildWelcomeScreen & { id: string }> {
-	guildId!: string;
-	welcomeChannels!: GuildWelcomeScreenChannelData[];
+	declare guildId: string;
+	declare welcomeChannels: GuildWelcomeScreenChannelData[];
 	constructor(client: UsingClient, data: APIGuildWelcomeScreen, guildId: string) {
-		super(client, { ...data, id: guildId });
+		super(client, data as APIGuildWelcomeScreen & { id: string });
+		this.id = guildId;
 		this.guildId = guildId;
-		this.welcomeChannels = (data.welcome_channels ?? []).map(channel => toCamelCase(channel));
+		if (!this.welcomeChannels) this.welcomeChannels = [];
 	}
 
 	guild(mode?: 'rest' | 'flow'): Promise<GuildStructure<'cached' | 'api'>>;
