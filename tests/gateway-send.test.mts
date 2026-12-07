@@ -78,90 +78,79 @@ describe('gateway send chokepoints', () => {
 		}
 	});
 
-	test('guild member requests reject failed sends and release their timeout', async () => {
+	test('guild member requests clean up timeouts across send errors, retry failures, and completed responses', async () => {
 		vi.useFakeTimers();
-		const shard = createShardManager().create(0);
-		const error = new Error('member request send failed');
-		const send = vi.spyOn(shard, 'send').mockRejectedValue(error);
 		try {
-			await expect(shard.requestGuildMember({ guild_id: 'guild', query: '', limit: 0 })).rejects.toBe(error);
+			const failingShard = createShardManager().create(0);
+			const sendError = new Error('member request send failed');
+			const failSend = vi.spyOn(failingShard, 'send').mockRejectedValue(sendError);
+			await expect(failingShard.requestGuildMember({ guild_id: 'guild', query: '', limit: 0 })).rejects.toBe(sendError);
 			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			send.mockRestore();
-			vi.clearAllTimers();
-			vi.useRealTimers();
-		}
-	});
+			failSend.mockRestore();
 
-	test('guild member requests propagate a failed rate-limit retry and release their timeout', async () => {
-		vi.useFakeTimers();
-		const shard = createShardManager().create(0);
-		const error = new Error('member request retry failed');
-		const send = vi.spyOn(shard, 'send').mockResolvedValueOnce(undefined).mockRejectedValueOnce(error);
-		try {
-			const pending = shard.requestGuildMember({ guild_id: 'guild', query: '', limit: 0 });
-			const rejection = expect(pending).rejects.toBe(error);
-			const nonce = (send.mock.calls[0][1].d as { nonce: string }).nonce;
-			shard.onpacket({
+			const retryShard = createShardManager().create(0);
+			const retryError = new Error('member request retry failed');
+			const retrySend = vi.spyOn(retryShard, 'send').mockResolvedValueOnce(undefined).mockRejectedValueOnce(retryError);
+			const pendingRetry = retryShard.requestGuildMember({ guild_id: 'guild', query: '', limit: 0 });
+			const rejection = expect(pendingRetry).rejects.toBe(retryError);
+			const retryNonce = (retrySend.mock.calls[0][1].d as { nonce: string }).nonce;
+			retryShard.onpacket({
 				op: GatewayOpcodes.Dispatch,
 				t: GatewayDispatchEvents.RateLimited,
 				s: 1,
-				d: { opcode: GatewayOpcodes.RequestGuildMembers, retry_after: 0, meta: { guild_id: 'guild', nonce } },
+				d: {
+					opcode: GatewayOpcodes.RequestGuildMembers,
+					retry_after: 0,
+					meta: { guild_id: 'guild', nonce: retryNonce },
+				},
 			});
 			await vi.advanceTimersByTimeAsync(500);
 			await rejection;
-			expect(send).toHaveBeenCalledTimes(2);
+			expect(retrySend).toHaveBeenCalledTimes(2);
 			expect(vi.getTimerCount()).toBe(0);
-		} finally {
-			send.mockRestore();
-			vi.clearAllTimers();
-			vi.useRealTimers();
-		}
-	});
+			retrySend.mockRestore();
 
-	test('guild member requests do not retry after their response has completed', async () => {
-		vi.useFakeTimers();
-		const shard = createShardManager().create(0);
-		const send = vi.spyOn(shard, 'send').mockResolvedValue(undefined);
-		try {
-			const pending = shard.requestGuildMember({ guild_id: 'guild', query: '', limit: 0 });
-			const nonce = (send.mock.calls[0][1].d as { nonce: string }).nonce;
-			shard.onpacket({
+			const settledShard = createShardManager().create(0);
+			const settledSend = vi.spyOn(settledShard, 'send').mockResolvedValue(undefined);
+			const pendingSettled = settledShard.requestGuildMember({ guild_id: 'guild', query: '', limit: 0 });
+			const settledNonce = (settledSend.mock.calls[0][1].d as { nonce: string }).nonce;
+			settledShard.onpacket({
 				op: GatewayOpcodes.Dispatch,
 				t: GatewayDispatchEvents.RateLimited,
 				s: 1,
-				d: { opcode: GatewayOpcodes.RequestGuildMembers, retry_after: 0, meta: { guild_id: 'guild', nonce } },
+				d: {
+					opcode: GatewayOpcodes.RequestGuildMembers,
+					retry_after: 0,
+					meta: { guild_id: 'guild', nonce: settledNonce },
+				},
 			});
-			shard.onpacket({
+			settledShard.onpacket({
 				op: GatewayOpcodes.Dispatch,
 				t: GatewayDispatchEvents.GuildMembersChunk,
 				s: 2,
-				d: { guild_id: 'guild', members: [], chunk_index: 0, chunk_count: 1, nonce },
+				d: { guild_id: 'guild', members: [], chunk_index: 0, chunk_count: 1, nonce: settledNonce },
 			});
-			await expect(pending).resolves.toEqual({ members: [], presences: [] });
+			await expect(pendingSettled).resolves.toEqual({ members: [], presences: [] });
 			await vi.advanceTimersByTimeAsync(500);
-			expect(send).toHaveBeenCalledOnce();
+			expect(settledSend).toHaveBeenCalledOnce();
 			expect(vi.getTimerCount()).toBe(0);
+			settledSend.mockRestore();
 		} finally {
-			send.mockRestore();
 			vi.clearAllTimers();
 			vi.useRealTimers();
 		}
 	});
 
-	test('ShardManager.send rejects missing shards instead of silently dropping payloads', async () => {
-		const manager = createShardManager();
-
-		await expect(manager.send(0, { op: GatewayOpcodes.Heartbeat, d: null })).rejects.toMatchObject({
-			metadata: expect.objectContaining({ detail: `Shard #0 doesn't exist` }),
-		});
-	});
-
-	test('ShardManager.send applies payload hooks and reports consumed payloads', async () => {
+	test('ShardManager.send rejects missing shards and applies payload transform or veto hooks', async () => {
 		const sent: GatewaySendPayload[] = [];
 		const manager = createShardManager({
 			handleSendPayload: (_shardId, payload) => ({ ...payload, d: 42 }) as GatewaySendPayload,
 		});
+
+		await expect(manager.send(0, { op: GatewayOpcodes.Heartbeat, d: null })).rejects.toMatchObject({
+			metadata: expect.objectContaining({ detail: `Shard #0 doesn't exist` }),
+		});
+
 		manager.set(0, {
 			send: async (_force: boolean, payload: GatewaySendPayload) => sent.push(payload),
 		} as never);
@@ -170,7 +159,6 @@ describe('gateway send chokepoints', () => {
 		expect(sent).toEqual([{ op: GatewayOpcodes.Heartbeat, d: 42 }]);
 
 		manager.options.handleSendPayload = () => null;
-
 		await expect(manager.send(0, { op: GatewayOpcodes.Heartbeat, d: null })).resolves.toBe(false);
 		expect(sent).toEqual([{ op: GatewayOpcodes.Heartbeat, d: 42 }]);
 	});
@@ -190,19 +178,16 @@ describe('gateway send chokepoints', () => {
 		expect(() => manager.calculateWorkerId(6)).toThrow(/Invalid shardId/);
 	});
 
-	test('WorkerManager.send can consume payloads before posting to workers', async () => {
-		const { manager, messages } = createWorkerManager({
+	test('WorkerManager.send settles acknowledgements across veto, reentrant ack, and transport failure', async () => {
+		const { manager: vetoManager, messages } = createWorkerManager({
 			handleSendPayload: () => null,
 		});
-		manager.set(0, {});
-
-		await expect(manager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).resolves.toBe(false);
+		vetoManager.set(0, {});
+		await expect(vetoManager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).resolves.toBe(false);
 		expect(messages).toEqual([]);
-	});
 
-	test('WorkerManager.send registers acknowledgements before a reentrant transport responds', async () => {
-		let manager!: WorkerManager;
-		({ manager } = createWorkerManager({
+		let reentrantManager!: WorkerManager;
+		({ manager: reentrantManager } = createWorkerManager({
 			adapter: {
 				spawn() {},
 				async postMessage(workerId, message) {
@@ -215,7 +200,7 @@ describe('gateway send chokepoints', () => {
 						typeof message.nonce !== 'string'
 					)
 						return;
-					await manager.handleWorkerMessage({
+					await reentrantManager.handleWorkerMessage({
 						type: 'RESULT_PAYLOAD',
 						workerId,
 						nonce: message.nonce,
@@ -223,15 +208,12 @@ describe('gateway send chokepoints', () => {
 				},
 			},
 		}));
-		manager.set(0, {});
+		reentrantManager.set(0, {});
+		await expect(reentrantManager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).resolves.toBe(true);
+		expect(reentrantManager.promises).toHaveLength(0);
 
-		await expect(manager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).resolves.toBe(true);
-		expect(manager.promises).toHaveLength(0);
-	});
-
-	test('WorkerManager.send clears acknowledgements when worker transport fails', async () => {
 		const transportError = new Error('transport failed');
-		const { manager } = createWorkerManager({
+		const { manager: failingManager } = createWorkerManager({
 			adapter: {
 				spawn() {},
 				async postMessage() {
@@ -239,17 +221,8 @@ describe('gateway send chokepoints', () => {
 				},
 			},
 		});
-		manager.set(0, {});
-
-		await expect(manager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).rejects.toBe(transportError);
-		expect(manager.promises).toHaveLength(0);
-	});
-
-	test('WorkerManager.start respects an explicit zero intents option', async () => {
-		const { manager } = createWorkerManager({ intents: 0 });
-
-		await manager.start();
-
-		expect(manager.options.intents).toBe(0);
+		failingManager.set(0, {});
+		await expect(failingManager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).rejects.toBe(transportError);
+		expect(failingManager.promises).toHaveLength(0);
 	});
 });

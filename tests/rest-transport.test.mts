@@ -18,22 +18,12 @@ afterEach(() => {
 });
 
 describe('Discord REST transport', () => {
-	test.each([
-		['false', false],
-		['null', null],
-	])('preserves JSON %s', async (_name, value) => {
-		vi.stubGlobal(
-			'fetch',
-			vi.fn<typeof fetch>(async () => jsonResponse(value)),
-		);
-
-		await expect(createApi().request('GET', '/users/@me')).resolves.toEqual(value);
-	});
-
-	test('decodes documented JSON, text, binary, and empty responses', async () => {
+	test('decodes documented JSON primitives, problem+json, text, binary, and empty responses', async () => {
 		const bytes = new Uint8Array([137, 80, 78, 71, 0, 255]);
 		const fetchMock = vi
 			.fn<typeof fetch>()
+			.mockResolvedValueOnce(jsonResponse(false))
+			.mockResolvedValueOnce(jsonResponse(null))
 			.mockResolvedValueOnce(jsonResponse({ detail: 'problem' }, 'application/problem+json'))
 			.mockResolvedValueOnce(new Response('id,name\n1,Seyfert', { headers: { 'content-type': 'text/csv' } }))
 			.mockResolvedValueOnce(new Response(bytes, { headers: { 'content-type': 'image/png' } }))
@@ -41,6 +31,8 @@ describe('Discord REST transport', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		const api = createApi();
 
+		await expect(api.request('GET', '/users/@me')).resolves.toBe(false);
+		await expect(api.request('GET', '/users/@me')).resolves.toBeNull();
 		await expect(api.request('GET', '/responses/problem')).resolves.toEqual({ detail: 'problem' });
 		await expect(api.request('GET', '/applications/1/entitlements')).resolves.toBe('id,name\n1,Seyfert');
 		const binary = await api.request('GET', '/guilds/1/widget.png');

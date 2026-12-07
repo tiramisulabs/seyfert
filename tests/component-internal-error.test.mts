@@ -61,11 +61,13 @@ describe('component command internal errors', () => {
 		vi.clearAllMocks();
 	});
 
-	test('passes the component command instance before the error', async () => {
-		await using bot = await createMockBot({ components: [FailingBeforeMiddlewaresComponent] });
+	test('passes the component or modal command instance before the error', async () => {
+		await using bot = await createMockBot({
+			commands: [OpenFailingModal],
+			components: [FailingBeforeMiddlewaresComponent, FailingBeforeMiddlewaresModal],
+		});
 
 		await bot.clickButton('component-internal-error', { allowSyntheticSource: true });
-
 		expect(componentRunError).not.toHaveBeenCalled();
 		expect(componentRun).not.toHaveBeenCalled();
 		expect(componentInternalError).toHaveBeenCalledTimes(1);
@@ -74,17 +76,9 @@ describe('component command internal errors', () => {
 			expect.any(FailingBeforeMiddlewaresComponent),
 			expect.objectContaining({ message: 'component infrastructure failure' }),
 		);
-	});
 
-	test('passes the modal command instance before the error', async () => {
-		await using bot = await createMockBot({
-			commands: [OpenFailingModal],
-			components: [FailingBeforeMiddlewaresModal],
-		});
 		await bot.slash({ name: 'open-failing-modal' });
-
 		await bot.submitModal('modal-internal-error', { value: 'test' });
-
 		expect(modalRunError).not.toHaveBeenCalled();
 		expect(modalRun).not.toHaveBeenCalled();
 		expect(modalInternalError).toHaveBeenCalledTimes(1);

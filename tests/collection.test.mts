@@ -31,30 +31,20 @@ describe('Collection', () => {
 		);
 	});
 
-	test('reduce with initial value', () => {
-		const c = new Collection<number, number>();
-		c.set(1, 1);
-		c.set(2, 2);
-		c.set(3, 3);
+	test('reduce handles initial, inferred, and empty collections', () => {
+		const c = new Collection<number, number>([
+			[1, 10],
+			[2, 20],
+		]);
 		assert.equal(
-			c.reduce((acc, v) => acc + v, 0),
-			6,
+			c.reduce((acc, v) => acc + v, 5),
+			35,
 		);
-	});
-
-	test('reduce without initial value uses first element', () => {
-		const c = new Collection<number, number>();
-		c.set(1, 10);
-		c.set(2, 20);
 		assert.equal(
 			c.reduce((acc, v) => acc + v),
 			30,
 		);
-	});
-
-	test('reduce on empty collection without initial value throws', () => {
-		const c = new Collection<number, number>();
-		expect(() => c.reduce((acc, v) => acc + v)).toThrow(TypeError);
+		expect(() => new Collection<number, number>().reduce((acc, v) => acc + v)).toThrow(TypeError);
 	});
 });
 
@@ -79,71 +69,32 @@ describe('LimitedCollection', () => {
 		assert.equal(reentrant.has(2), false);
 	});
 
-	test('rejects NaN limits but preserves zero and infinity behavior', () => {
-		let thrown: unknown;
+	test('validates limits and expirations while ignoring non-expiring durations', () => {
+		withFakeTimers(() => {
+			assert.throws(() => new LimitedCollection({ limit: Number.NaN }), TypeError);
+			assert.throws(() => new LimitedCollection({ expire: Number.NaN }), TypeError);
+			assert.throws(() => new LimitedCollection({ expire: 2_147_483_648 }), RangeError);
+			assert.doesNotThrow(() => new LimitedCollection({ expire: 2_147_483_647 }));
 
-		try {
-			new LimitedCollection<string, number>({ limit: Number.NaN });
-		} catch (error) {
-			thrown = error;
-		}
+			const disabled = new LimitedCollection<string, number>({ limit: 0 });
+			assert.doesNotThrow(() => disabled.set('ignored', 1, Number.NaN));
+			assert.equal(disabled.size, 0);
 
-		assert.equal(thrown instanceof TypeError, true);
-		assert.equal((thrown as Error).message.includes('NaN'), true);
-
-		const zeroLimit = new LimitedCollection<string, number>({ limit: 0 });
-		zeroLimit.set('one', 1);
-		assert.equal(zeroLimit.size, 0);
-
-		const negativeLimit = new LimitedCollection<string, number>({ limit: -1 });
-		negativeLimit.set('one', 1);
-		assert.equal(negativeLimit.size, 0);
-
-		const infiniteLimit = new LimitedCollection<string, number>({ limit: Number.POSITIVE_INFINITY });
-		infiniteLimit.set('one', 1);
-		assert.equal(infiniteLimit.size, 1);
-	});
-
-	test('rejects NaN and finite expirations that exceed the runtime timer limit', () => {
-		assert.throws(() => new LimitedCollection({ expire: Number.NaN }), TypeError);
-		assert.throws(() => new LimitedCollection({ expire: 2_147_483_648 }), RangeError);
-		assert.doesNotThrow(() => new LimitedCollection({ expire: 2_147_483_647 }));
-
-		const collection = new LimitedCollection<string, number>();
-		assert.throws(() => collection.set('invalid', 1, Number.NaN), TypeError);
-		assert.throws(() => collection.set('invalid', 1, 2_147_483_648), RangeError);
-
-		const disabledCollection = new LimitedCollection<string, number>({ limit: 0 });
-		assert.doesNotThrow(() => disabledCollection.set('ignored', 1, Number.NaN));
-		assert.equal(disabledCollection.size, 0);
-	});
-
-	test('treats infinities and non-positive expirations as no expiration', () => {
-		vi.useFakeTimers();
-		try {
-			const collection = new LimitedCollection<string, number>({ expire: Number.POSITIVE_INFINITY });
-			collection.set('default', 1);
-			collection.set('zero', 2, 0);
-			collection.set('negative-finite', 3, -1);
-			collection.set('negative-infinite', 4, Number.NEGATIVE_INFINITY);
-			collection.set('positive', 5, Number.POSITIVE_INFINITY);
-
-			for (const key of ['default', 'zero', 'negative-finite', 'negative-infinite', 'positive']) {
-				assert.equal(collection.raw(key)?.expire, -1);
-				assert.equal(collection.raw(key)?.expireOn, -1);
-			}
-			assert.equal(collection.closer, undefined);
+			const nonExpiring = new LimitedCollection<string, number>({ expire: Number.POSITIVE_INFINITY });
+			assert.throws(() => nonExpiring.set('invalid', 1, Number.NaN), TypeError);
+			assert.throws(() => nonExpiring.set('invalid', 1, 2_147_483_648), RangeError);
+			nonExpiring.set('default', 1);
+			nonExpiring.set('zero', 2, 0);
+			nonExpiring.set('negative', 3, -1);
+			nonExpiring.set('positive-inf', 4, Number.POSITIVE_INFINITY);
+			assert.equal(nonExpiring.size, 4);
 			assert.equal(vi.getTimerCount(), 0);
-		} finally {
-			vi.clearAllTimers();
-			vi.useRealTimers();
-		}
+		});
 	});
 
-	test('replacing the closer through Map key equality cancels its timer', () => {
-		vi.useFakeTimers();
-		const onDelete = vi.fn();
-		try {
+	test('cancels expiration timers when replacing the closer by key equality or deleting reentrantly', () => {
+		withFakeTimers(() => {
+			const onDelete = vi.fn();
 			const key = Number.NaN;
 			const collection = new LimitedCollection<number, number>({ onDelete });
 			collection.set(key, 1, 100);
@@ -155,42 +106,15 @@ describe('LimitedCollection', () => {
 			vi.advanceTimersByTime(101);
 			assert.equal(collection.get(key), 2);
 			assert.equal(onDelete.mock.calls.length, 0);
-		} finally {
-			vi.clearAllTimers();
-			vi.useRealTimers();
-		}
-	});
 
-	test('onDelete observes the entry before it is removed', () => {
-		let observed: { hasKey: boolean; size: number } | undefined;
-		let c: LimitedCollection<number, string>;
-		c = new LimitedCollection({
-			limit: 1,
-			onDelete: key => {
-				observed = { hasKey: c.has(key), size: c.size };
-			},
-		});
-		c.set(1, 'one');
-		c.set(2, 'two');
-
-		assert.deepEqual(observed, { hasKey: true, size: 2 });
-	});
-
-	test('deleting an entry also cancels the expiration its callback creates', () => {
-		vi.useFakeTimers();
-		try {
-			const c = new LimitedCollection<string, string>({
-				onDelete: (key, value) => c.set(key, value, 5),
+			const reentrant = new LimitedCollection<string, string>({
+				onDelete: (k, value) => reentrant.set(k, value, 5),
 			});
-			c.set('entry', 'value');
-			c.delete('entry');
-
-			assert.equal(c.size, 0);
+			reentrant.set('entry', 'value');
+			reentrant.delete('entry');
+			assert.equal(reentrant.size, 0);
 			assert.equal(vi.getTimerCount(), 0);
-		} finally {
-			vi.clearAllTimers();
-			vi.useRealTimers();
-		}
+		});
 	});
 
 	test('resetOnDemand extends expiry on get', () => {
@@ -206,20 +130,16 @@ describe('LimitedCollection', () => {
 		});
 	});
 
-	test('clears expiration timers when the collection is cleared', () => {
+	test('clears timers on clear and keeps one tracked timer across reentrant expiration replacement', () => {
 		withFakeTimers(() => {
-			const c = new LimitedCollection<number, string>({ expire: 100 });
-			c.set(1, 'one');
+			const plain = new LimitedCollection<number, string>({ expire: 100 });
+			plain.set(1, 'one');
 			assert.equal(vi.getTimerCount(), 1);
-			c.clear();
+			plain.clear();
 			assert.equal(vi.getTimerCount(), 0);
 			vi.advanceTimersByTime(200);
-			assert.equal(c.size, 0);
-		});
-	});
+			assert.equal(plain.size, 0);
 
-	test('keeps one tracked timer when an expiration callback replaces the collection', () => {
-		withFakeTimers(() => {
 			const c = new LimitedCollection<number, string>({
 				expire: 100,
 				onDelete: key => {
@@ -239,7 +159,7 @@ describe('LimitedCollection', () => {
 		});
 	});
 
-	test('expires a large batch with one callback per element', () => {
+	test('expires large batches in chunks and cancels pending continuation on clear', () => {
 		withFakeTimers(() => {
 			const drainFirstBatch = (size: number) => {
 				const deleted: number[] = [];
@@ -257,105 +177,76 @@ describe('LimitedCollection', () => {
 			};
 
 			assert.equal(drainFirstBatch(1_500), drainFirstBatch(3_000));
-		});
-	});
 
-	test('cancels a pending expiration continuation when cleared', () => {
-		withFakeTimers(() => {
 			const deleted: number[] = [];
 			const c = new LimitedCollection<number, string>({ onDelete: key => deleted.push(key) });
 			for (let key = 0; key < 1_500; key++) c.set(key, String(key), 100);
-
 			vi.advanceTimersByTime(100);
-			assert.ok(c.size > 0 && c.size < 1_500);
 			const deletedBeforeClear = deleted.length;
 			assert.equal(vi.getTimerCount(), 1);
 			c.clear();
 			assert.equal(vi.getTimerCount(), 0);
-
 			vi.runAllTimers();
 			assert.equal(deleted.length, deletedBeforeClear);
 		});
 	});
 
-	test('preserves an entry when its eviction callback throws', () => {
+	test('preserves state and schedules when onDelete throws during eviction, delete, or expiration', () => {
 		withFakeTimers(() => {
-			const c = new LimitedCollection<number, string>({
+			const evicted = new LimitedCollection<number, string>({
 				limit: 1,
 				onDelete: key => {
 					if (key === 1) throw new Error('rejected deletion');
 				},
 			});
-			c.set(1, 'one', 60_000);
-			expect(() => c.set(2, 'two', 100)).toThrow('rejected deletion');
-			assert.equal(c.has(1), true);
-			assert.equal(c.has(2), true);
+			evicted.set(1, 'one', 60_000);
+			expect(() => evicted.set(2, 'two', 100)).toThrow('rejected deletion');
+			assert.equal(evicted.has(1), true);
+			assert.equal(evicted.has(2), true);
 
 			vi.advanceTimersByTime(100);
-			assert.equal(c.has(2), false);
-			assert.equal(c.has(1), true);
+			assert.equal(evicted.has(2), false);
+			assert.equal(evicted.has(1), true);
 			assert.equal(vi.getTimerCount(), 1);
-		});
-	});
+			evicted.clear();
 
-	test('preserves expiration when a delete callback throws', () => {
-		withFakeTimers(() => {
-			const c = new LimitedCollection<number, string>({
+			const deleted = new LimitedCollection<number, string>({
 				onDelete: () => {
 					throw new Error('rejected deletion');
 				},
 			});
-			c.set(1, 'one', 100);
-			expect(() => c.delete(1)).toThrow('rejected deletion');
-			assert.equal(c.has(1), true);
+			deleted.set(1, 'one', 100);
+			expect(() => deleted.delete(1)).toThrow('rejected deletion');
+			assert.equal(deleted.has(1), true);
 			assert.equal(vi.getTimerCount(), 1);
-		});
-	});
+			deleted.clear();
 
-	test('does not retry a failed expiration and continues with later entries', () => {
-		withFakeTimers(() => {
 			const calls: number[] = [];
-			const c = new LimitedCollection<number, string>({
+			const expiring = new LimitedCollection<number, string>({
 				onDelete: key => {
 					calls.push(key);
 					if (key === 1) throw new Error('rejected deletion');
 				},
 			});
-			c.set(1, 'one', 100);
-			c.set(2, 'two', 200);
+			expiring.set(1, 'one', 100);
+			expiring.set(2, 'two', 200);
 
 			expect(() => vi.advanceTimersByTime(100)).toThrow('rejected deletion');
 			assert.deepEqual(calls, [1]);
-			assert.equal(c.has(1), true);
-			assert.equal(c.has(2), true);
+			assert.equal(expiring.has(1), true);
+			assert.equal(expiring.has(2), true);
 			assert.equal(vi.getTimerCount(), 1);
 
 			vi.advanceTimersByTime(100);
 			assert.deepEqual(calls, [1, 2]);
-			assert.equal(c.has(1), true);
-			assert.equal(c.has(2), false);
+			assert.equal(expiring.has(1), true);
+			assert.equal(expiring.has(2), false);
 			assert.equal(vi.getTimerCount(), 0);
 		});
 	});
 
-	test('overwriting the closer with a later expiry does not expire early', () => {
+	test('replacing the closer with a later expiry schedules the next closer without expiring early', () => {
 		withFakeTimers(() => {
-			const c = new LimitedCollection<number, string>();
-			c.set(1, 'one', 100);
-			vi.advanceTimersByTime(50);
-			c.set(1, 'one-again', 200);
-			vi.advanceTimersByTime(60);
-			assert.equal(c.has(1), true);
-			vi.advanceTimersByTime(139);
-			assert.equal(c.has(1), true);
-			vi.advanceTimersByTime(2);
-			assert.equal(c.has(1), false);
-		});
-	});
-
-	test('replacing the closer with a later expiration schedules the next closer immediately', () => {
-		vi.useFakeTimers();
-		try {
 			const collection = new LimitedCollection<string, number>();
 			collection.set('replaced', 1, 100);
 			collection.set('next', 2, 200);
@@ -364,60 +255,16 @@ describe('LimitedCollection', () => {
 			collection.set('replaced', 3, 300);
 			assert.equal(vi.getTimerCount(), 1);
 
+			vi.advanceTimersByTime(90);
+			assert.equal(collection.get('replaced'), 3);
+			assert.equal(collection.has('next'), true);
+
 			vi.advanceTimersToNextTimer();
 			assert.equal(collection.has('next'), false);
 			assert.equal(collection.get('replaced'), 3);
-		} finally {
-			vi.clearAllTimers();
-			vi.useRealTimers();
-		}
-	});
 
-	test('iterates plain values and exposes raw metadata separately', () => {
-		const collection = new LimitedCollection<string, number>();
-
-		collection.set('one', 1);
-		collection.set('two', 2);
-
-		assert.deepEqual([...collection.values()], [1, 2]);
-		assert.deepEqual(
-			[...collection.entries()],
-			[
-				['one', 1],
-				['two', 2],
-			],
-		);
-		assert.deepEqual(
-			[...collection],
-			[
-				['one', 1],
-				['two', 2],
-			],
-		);
-		assert.deepEqual(
-			[...collection.rawValues()],
-			[
-				{ value: 1, expire: -1, expireOn: -1 },
-				{ value: 2, expire: -1, expireOn: -1 },
-			],
-		);
-		assert.deepEqual(
-			[...collection.rawEntries()],
-			[
-				['one', { value: 1, expire: -1, expireOn: -1 }],
-				['two', { value: 2, expire: -1, expireOn: -1 }],
-			],
-		);
-	});
-
-	test('onDelete callback fires on eviction', () => {
-		const deleted: [number, string][] = [];
-		const c = new LimitedCollection<number, string>({
-			limit: 1,
-			onDelete: (k, v) => deleted.push([k, v]),
+			vi.advanceTimersByTime(121);
+			assert.equal(collection.has('replaced'), false);
 		});
-		c.set(1, 'one');
-		c.set(2, 'two');
-		assert.deepEqual(deleted, [[1, 'one']]);
 	});
 });

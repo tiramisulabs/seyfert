@@ -34,13 +34,13 @@ describe('client collectors', () => {
 		expect(collectors.values.has('RAW' as never)).toBe(false);
 	});
 
-	test('passes custom-event arguments as a tuple', async () => {
+	test('preserves tuple payloads for custom and transformed gateway events', async () => {
 		const client = new Client({ getRC: async () => ({ locations: {} }), plugins: [] } as never);
-		const seen: unknown[] = [];
+		const customSeen: unknown[] = [];
 		client.collectors.create({
 			event: 'commandsLoaded',
 			filter(arg) {
-				seen.push(arg);
+				customSeen.push(arg);
 				return true;
 			},
 			run: () => {},
@@ -51,17 +51,15 @@ describe('client collectors', () => {
 			items: [],
 			plugin: { total: 0, sources: {} },
 		});
-		expect(seen).toEqual([[{ kind: 'commands', total: 0, items: [], plugin: { total: 0, sources: {} } }]]);
-	});
+		expect(customSeen).toEqual([[{ kind: 'commands', total: 0, items: [], plugin: { total: 0, sources: {} } }]]);
 
-	test('preserves tuple payloads from gateway event transformers', async () => {
 		const collectors = new Collectors();
 		const oldUser = { id: 'u1' };
-		const seen: unknown[] = [];
+		const gatewaySeen: unknown[] = [];
 		collectors.create({
 			event: 'userUpdate',
 			filter(value) {
-				seen.push(value);
+				gatewaySeen.push(value);
 				return true;
 			},
 			run: () => {},
@@ -71,6 +69,6 @@ describe('client collectors', () => {
 			{ id: 'u1', username: 'updated', discriminator: '0', avatar: null } as never,
 			{ cache: { users: { get: async () => oldUser } } } as never,
 		);
-		expect(seen).toEqual([[expect.objectContaining({ id: 'u1', username: 'updated' }), oldUser]]);
+		expect(gatewaySeen).toEqual([[expect.objectContaining({ id: 'u1', username: 'updated' }), oldUser]]);
 	});
 });

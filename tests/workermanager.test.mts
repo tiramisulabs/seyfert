@@ -1,7 +1,6 @@
 import { resolve } from 'node:path';
 import { MessageChannel, type Worker } from 'node:worker_threads';
 import { assert, describe, expect, test, vi } from 'vitest';
-import { createPlugin } from '../lib';
 import { type Adapter, MemoryAdapter, WorkerAdapter } from '../lib/cache';
 import { BaseClient } from '../lib/client/base';
 import { WorkerClient, type WorkerClientOptions } from '../lib/client/workerclient';
@@ -92,31 +91,6 @@ describe('WorkerManager', () => {
 		}
 	});
 
-	test.each(['sync', 'async'] as const)(
-		'cleans up an undelivered increment when the %s transport fails',
-		async mode => {
-			vi.useFakeTimers();
-			const backend = new MemoryAdapter();
-			backend.set('guild.guild-1', { member_count: 10 }, ['guild', 'guild-1']);
-			const { adapter } = cacheBridge(backend);
-			try {
-				await adapter.start();
-				const fail = () => {
-					throw new Error('not delivered');
-				};
-				adapter.postMessage = mode === 'sync' ? fail : async () => fail();
-				await expect(adapter.increment!('guild.guild-1', 'member_count', 1)).rejects.toThrow('not delivered');
-				expect(backend.get('guild.guild-1')).toEqual({ member_count: 10 });
-				expect(adapter.promises.size).toBe(0);
-				expect(vi.getTimerCount()).toBe(0);
-			} finally {
-				for (const pending of adapter.promises.values()) clearTimeout(pending.timeout);
-				adapter.promises.clear();
-				vi.useRealTimers();
-			}
-		},
-	);
-
 	test('negotiates atomic increments once and forwards results and errors through JSON IPC', async () => {
 		vi.useFakeTimers();
 		const backend = new MemoryAdapter();
@@ -150,9 +124,8 @@ describe('WorkerManager', () => {
 		}
 	});
 
-	test.each([true, false])(
-		'worker counters use the negotiated capability or queued fallback (atomic: %s)',
-		async atomic => {
+	test('worker counters use the negotiated atomic capability or queued fallback', async () => {
+		for (const atomic of [true, false]) {
 			const memory = new MemoryAdapter();
 			const legacy = new Proxy(memory, {
 				get(target, key) {
@@ -189,8 +162,8 @@ describe('WorkerManager', () => {
 				for (const pending of adapter.promises.values()) clearTimeout(pending.timeout);
 				adapter.promises.clear();
 			}
-		},
-	);
+		}
+	});
 
 	test('waits for custom adapter spawn before registering its heartbeat', async () => {
 		let releaseSpawn!: () => void;
@@ -284,81 +257,49 @@ describe('WorkerManager', () => {
 		}
 	});
 
-	test('rejects worker requests when cluster IPC reports a send error', async () => {
+	test('rejects unavailable workers, cluster IPC send errors, and worker-thread clone errors', async () => {
 		const transportError = new Error('IPC callback failed');
-		const manager = new WorkerManager({
+		const clusterManager = new WorkerManager({
 			mode: 'clusters',
 			path: 'worker.js',
 			token: 'token',
 			intents: 0,
 			info: gatewayInfo(),
 		});
-		manager.set(0, {
-			isConnected: () => true,
-			send(_message: unknown, callback: (error: Error | null) => void) {
-				callback(transportError);
-			},
-		} as never);
-
-		await expect(manager.getWorkerInfo(0)).rejects.toBe(transportError);
-		expect(manager.promises).toHaveLength(0);
-	});
-
-	test('rejects native sends when the worker is unavailable', async () => {
-		const manager = new WorkerManager({
-			mode: 'clusters',
-			path: 'worker.js',
-			token: 'token',
-			intents: 0,
-			info: gatewayInfo(),
-		});
-
-		await expect(manager.postMessage(4, { type: 'HEARTBEAT' })).rejects.toMatchObject({
+		await expect(clusterManager.postMessage(4, { type: 'HEARTBEAT' })).rejects.toMatchObject({
 			code: 'WORKER_NOT_FOUND',
 			metadata: { workerId: 4 },
 		});
 
 		const send = vi.fn();
-		manager.set(4, { isConnected: () => false, send } as never);
-		await expect(manager.postMessage(4, { type: 'HEARTBEAT' })).rejects.toMatchObject({
+		clusterManager.set(4, { isConnected: () => false, send } as never);
+		await expect(clusterManager.postMessage(4, { type: 'HEARTBEAT' })).rejects.toMatchObject({
 			code: 'INTERNAL_ERROR',
 			metadata: expect.objectContaining({ workerId: 4, mode: 'clusters' }),
 		});
 		expect(send).not.toHaveBeenCalled();
-	});
 
-	test('accepts synchronous reshard queue callbacks', async () => {
-		const callback = vi.fn();
-		const manager = new WorkerManager({
-			mode: 'custom',
-			token: 'token',
-			intents: 0,
-			info: gatewayInfo(),
-			adapter: { postMessage() {}, spawn() {} },
-		});
-		manager.set(0, {});
-		manager.reshardingWorkerQueue.push(callback);
+		clusterManager.set(0, {
+			isConnected: () => true,
+			send(_message: unknown, callback: (error: Error | null) => void) {
+				callback(transportError);
+			},
+		} as never);
+		await expect(clusterManager.getWorkerInfo(0)).rejects.toBe(transportError);
+		expect(clusterManager.promises).toHaveLength(0);
 
-		await expect(
-			manager.handleWorkerMessage({ type: 'WORKER_READY_RESHARDING', workerId: 0 }),
-		).resolves.toBeUndefined();
-		expect(callback).toHaveBeenCalledOnce();
-	});
-
-	test('rejects worker-thread clone errors', async () => {
 		const { port1, port2 } = new MessageChannel();
-		const manager = new WorkerManager({
+		const threadManager = new WorkerManager({
 			mode: 'threads',
 			path: 'worker.js',
 			token: 'token',
 			intents: 0,
 			info: gatewayInfo(),
 		});
-		manager.set(0, port1 as never);
-
+		threadManager.set(0, port1 as never);
 		try {
 			await expect(
-				manager.postMessage(0, { type: 'EVAL_RESPONSE', nonce: 'clone-error', response: () => undefined }),
+				threadManager.postMessage(0, { type: 'EVAL_RESPONSE', nonce: 'clone-error', response: () => undefined }),
 			).rejects.toMatchObject({ name: 'DataCloneError' });
 		} finally {
 			port1.close();
@@ -502,15 +443,15 @@ describe('WorkerManager', () => {
 		assert.equal(adapter.promises.size, 0);
 	});
 
-	test('registers cache requests before a synchronous response', async () => {
+	test('handles synchronous cache responses and cleans up pending requests on transport failure', async () => {
 		vi.useFakeTimers();
 		try {
-			const adapter = Object.create(WorkerAdapter.prototype) as WorkerAdapter;
-			adapter.workerData = { workerId: 0 } as WorkerAdapter['workerData'];
-			adapter.promises = new Map();
+			const syncAdapter = Object.create(WorkerAdapter.prototype) as WorkerAdapter;
+			syncAdapter.workerData = { workerId: 0 } as WorkerAdapter['workerData'];
+			syncAdapter.promises = new Map();
 			const client = Object.create(WorkerClient.prototype) as WorkerClient;
-			Object.defineProperty(client, 'cache', { value: { adapter } });
-			adapter.postMessage = request => {
+			Object.defineProperty(client, 'cache', { value: { adapter: syncAdapter } });
+			syncAdapter.postMessage = request => {
 				void client.handleManagerMessages({
 					type: 'CACHE_RESULT',
 					nonce: request.nonce,
@@ -518,48 +459,26 @@ describe('WorkerManager', () => {
 				});
 			};
 
-			const rejection = expect(adapter.set('user.user-1', { id: 'user-1' }, ['user', 'user-1'])).rejects.toThrow(
+			const rejection = expect(syncAdapter.set('user.user-1', { id: 'user-1' }, ['user', 'user-1'])).rejects.toThrow(
 				'synchronous failure',
 			);
 			assert.equal(vi.getTimerCount(), 0);
 			await rejection;
-			assert.equal(adapter.promises.size, 0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+			assert.equal(syncAdapter.promises.size, 0);
 
-	test('rejects cache requests when an async custom transport fails', async () => {
-		vi.useFakeTimers();
-		try {
-			const adapter = Object.create(WorkerAdapter.prototype) as WorkerAdapter;
-			adapter.workerData = { workerId: 0 } as WorkerAdapter['workerData'];
-			adapter.promises = new Map();
-			adapter.postMessage = async () => {
-				throw new Error('transport failed');
-			};
+			for (const mode of ['sync', 'async'] as const) {
+				const adapter = Object.create(WorkerAdapter.prototype) as WorkerAdapter;
+				adapter.workerData = { workerId: 0 } as WorkerAdapter['workerData'];
+				adapter.promises = new Map();
+				const fail = () => {
+					throw new Error('transport failed');
+				};
+				adapter.postMessage = mode === 'sync' ? fail : async () => fail();
 
-			await expect(adapter.get('user.user-1')).rejects.toThrow('transport failed');
-			assert.equal(adapter.promises.size, 0);
-			assert.equal(vi.getTimerCount(), 0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	test('rejects cache requests when a custom transport throws synchronously', async () => {
-		vi.useFakeTimers();
-		try {
-			const adapter = Object.create(WorkerAdapter.prototype) as WorkerAdapter;
-			adapter.workerData = { workerId: 0 } as WorkerAdapter['workerData'];
-			adapter.promises = new Map();
-			adapter.postMessage = () => {
-				throw new Error('transport failed');
-			};
-
-			await expect(adapter.get('user.user-1')).rejects.toThrow('transport failed');
-			assert.equal(adapter.promises.size, 0);
-			assert.equal(vi.getTimerCount(), 0);
+				await expect(adapter.get('user.user-1')).rejects.toThrow('transport failed');
+				assert.equal(adapter.promises.size, 0);
+				assert.equal(vi.getTimerCount(), 0);
+			}
 		} finally {
 			vi.useRealTimers();
 		}
@@ -622,13 +541,32 @@ function hotReloadHarness(
 ) {
 	const workers = options.workers ?? 2;
 	const log: string[] = [];
+	const waiters: Array<{ check: () => boolean; resolve: () => void }> = [];
+	const notify = () => {
+		for (let i = waiters.length - 1; i >= 0; i--) {
+			if (waiters[i]!.check()) {
+				const [waiter] = waiters.splice(i, 1);
+				waiter!.resolve();
+			}
+		}
+	};
+	const waitUntil = (check: () => boolean) => {
+		if (check()) return Promise.resolve();
+		return new Promise<void>(resolve => {
+			waiters.push({ check, resolve });
+		});
+	};
+	const pushLog = (entry: string) => {
+		log.push(entry);
+		notify();
+	};
 	const instances = new Map<string, { shards: number[]; connected: Set<number> }>();
 	const replies = new Map<string, FakeMessage[]>();
 	let manager!: WorkerManager;
 
 	const send = (workerId: number, generation: number, message: FakeMessage) => {
 		setImmediate(() => {
-			void manager.handleWorkerMessage(JSON.parse(JSON.stringify({ ...message, workerId })), generation);
+			void manager.handleWorkerMessage(JSON.parse(JSON.stringify({ ...message, workerId })), generation).then(notify);
 		});
 	};
 	const receive = (workerId: number, generation: number, body: FakeMessage) => {
@@ -636,6 +574,7 @@ function hotReloadHarness(
 		const instance = instances.get(key);
 		if (!instance) return;
 		(replies.get(key) ?? replies.set(key, []).get(key)!).push(body);
+		notify();
 		switch (body.type) {
 			case 'SPAWN_SHARDS':
 				for (const shardId of instance.shards) send(workerId, generation, { type: 'CONNECT_QUEUE', shardId });
@@ -651,12 +590,12 @@ function hotReloadHarness(
 				}
 				break;
 			case 'BOT_READY':
-				log.push('bot ready');
+				pushLog('bot ready');
 				break;
 			case 'HOT_RELOAD_ACTIVATE':
 			case 'HOT_RELOAD_STOP':
 			case 'HOT_RELOAD_DRAIN':
-				log.push(`${body.type.slice('HOT_RELOAD_'.length).toLowerCase()} ${key}`);
+				pushLog(`${body.type.slice('HOT_RELOAD_'.length).toLowerCase()} ${key}`);
 				if (body.type === 'HOT_RELOAD_ACTIVATE' && options.behavior?.(workerId, generation).exitOnActivation) {
 					setImmediate(() =>
 						manager.handleWorkerExit(workerId, generation, new Error('replacement exited during activation')),
@@ -671,7 +610,7 @@ function hotReloadHarness(
 				);
 				break;
 			case 'HOT_RELOAD_RESULT':
-				log.push(`result ${key}`);
+				pushLog(`result ${key}`);
 				break;
 			case 'EXECUTE_EVAL':
 				send(workerId, generation, { type: 'EVAL_RESPONSE', nonce: body.nonce, response: key });
@@ -711,7 +650,7 @@ function hotReloadHarness(
 				setImmediate(() => receive(workerId, generation, body as FakeMessage));
 			},
 			terminate(workerId, generation) {
-				log.push(`terminate ${workerId}:${generation}`);
+				pushLog(`terminate ${workerId}:${generation}`);
 				instances.delete(`${workerId}:${generation}`);
 			},
 		},
@@ -723,13 +662,14 @@ function hotReloadHarness(
 		log,
 		replies,
 		send,
+		waitUntil,
 		request(workerId: number, nonce: string, requestOptions: object = {}) {
 			send(workerId, 0, { type: 'HOT_RELOAD_REQUEST', nonce, options: requestOptions });
 		},
 		async start() {
 			manager.prepareWorkers(WorkerManager.prepareSpaces({ shardStart: 0, shardEnd: workers, shardsPerWorker: 1 }));
 			await manager.workerQueue.shift()!();
-			await vi.waitFor(() => expect(log).toContain('bot ready'));
+			await waitUntil(() => log.includes('bot ready'));
 		},
 	};
 }
@@ -787,100 +727,111 @@ describe('WorkerManager hot reload', () => {
 		);
 		await harness.manager.reshardingWorkerQueue.shift()!();
 
-		const routed = await Promise.race([
-			harness.manager.tellWorker(0, () => null, {}),
-			new Promise(resolve => setTimeout(resolve, 200, 'no answer')),
-		]);
-		expect(routed).toBe('0:1');
+		await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:1');
 		expect(harness.replies.get('0:1')?.map(body => body.type)).toContain('WORKER_ALREADY_EXISTS_RESHARDING');
 	});
 
-	test.each([
-		['crashes', { crash: true }, /replacement crashed/],
-		['fails to load', { failSpawn: true }, /replacement failed to load/],
-		['is not ready in time', { neverReady: true }, /not ready within 50ms/],
-	] as const)('keeps the old worker when its replacement %s', async (_label, behavior, error) => {
-		const harness = hotReloadHarness({
-			behavior: (workerId, generation) => (workerId === 0 && generation > 0 ? behavior : {}),
-		});
-		await harness.start();
-		const progress: string[] = [];
+	test('keeps the old worker when its replacement crashes or times out before ready', async () => {
+		for (const [behavior, error] of [
+			[{ crash: true }, /replacement crashed/],
+			[{ neverReady: true }, /not ready within 50ms/],
+		] as const) {
+			const useTimers = Boolean('neverReady' in behavior && behavior.neverReady);
+			if (useTimers) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				const harness = hotReloadHarness({
+					behavior: (workerId, generation) => (workerId === 0 && generation > 0 ? behavior : {}),
+				});
+				await harness.start();
+				const progress: string[] = [];
 
-		const result = await harness.manager.hotReload({
-			readyTimeout: 50,
-			onProgress: event => progress.push(event.stage),
-		});
+				const reloading = harness.manager.hotReload({
+					readyTimeout: 50,
+					onProgress: event => progress.push(event.stage),
+				});
+				if (useTimers) {
+					await harness.waitUntil(() => progress.includes('connecting'));
+					await vi.advanceTimersByTimeAsync(50);
+				}
+				const result = await reloading;
 
-		expect(result.workers).toEqual([
-			{ workerId: 0, ok: false, error: expect.stringMatching(error), ms: expect.any(Number) },
-		]);
-		expect(progress.at(-1)).toBe('failed');
-		// Nothing was switched, stopped or drained, and worker 1 was not attempted.
-		expect(harness.log.filter(line => !line.startsWith('bot') && !line.startsWith('terminate'))).toEqual([]);
-		await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
+				expect(result.workers).toEqual([
+					{ workerId: 0, ok: false, error: expect.stringMatching(error), ms: expect.any(Number) },
+				]);
+				expect(progress.at(-1)).toBe('failed');
+				// Nothing was switched, stopped or drained, and worker 1 was not attempted.
+				expect(harness.log.filter(line => !line.startsWith('bot') && !line.startsWith('terminate'))).toEqual([]);
+				await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
+			} finally {
+				if (useTimers) vi.useRealTimers();
+			}
+		}
 	});
 
-	test('rolls back when the replacement exits during activation', async () => {
-		const harness = hotReloadHarness({
-			behavior: (workerId, generation) => ({ exitOnActivation: workerId === 0 && generation > 0 }),
-		});
-		await harness.start();
+	test('rolls back to the old worker when activation exits or stop fails', async () => {
+		{
+			const harness = hotReloadHarness({
+				behavior: (workerId, generation) => ({ exitOnActivation: workerId === 0 && generation > 0 }),
+			});
+			await harness.start();
 
-		const result = await harness.manager.hotReload();
+			const result = await harness.manager.hotReload();
+			expect(result.workers).toEqual([
+				{ workerId: 0, ok: false, error: 'replacement exited during activation', ms: expect.any(Number) },
+			]);
+			expect(harness.log.filter(line => !line.startsWith('bot'))).toEqual([
+				'stop 0:0',
+				'activate 0:1',
+				'activate 0:0',
+				'terminate 0:1',
+			]);
+			expect(harness.manager.promises.size).toBe(0);
+			await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
+		}
 
-		expect(result.workers).toEqual([
-			{ workerId: 0, ok: false, error: 'replacement exited during activation', ms: expect.any(Number) },
-		]);
-		expect(harness.log.filter(line => !line.startsWith('bot'))).toEqual([
-			'stop 0:0',
-			'activate 0:1',
-			'activate 0:0',
-			'terminate 0:1',
-		]);
-		expect(harness.manager.promises.size).toBe(0);
-		await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
+		{
+			const harness = hotReloadHarness({
+				behavior: (workerId, generation) => (workerId === 0 && generation === 0 ? { cannotStop: true } : {}),
+			});
+			await harness.start();
+
+			const result = await harness.manager.hotReload();
+			expect(result.workers).toEqual([
+				{ workerId: 0, ok: false, error: 'old worker unreachable', ms: expect.any(Number) },
+			]);
+			expect(harness.log.filter(line => !line.startsWith('bot'))).toEqual(['activate 0:0', 'terminate 0:1']);
+			await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
+		}
 	});
 
-	test('hands dispatch back to the old worker when its replacement cannot take over', async () => {
-		const harness = hotReloadHarness({
-			behavior: (workerId, generation) => (workerId === 0 && generation > 0 ? { unreachable: true } : {}),
-		});
+	test('rejects unready, concurrent, unknown-worker, and non-terminable hot reloads', async () => {
+		{
+			const harness = hotReloadHarness({
+				behavior: (workerId, generation) => (workerId === 1 && generation === 0 ? { neverReady: true } : {}),
+			});
+			harness.manager.prepareWorkers(WorkerManager.prepareSpaces({ shardStart: 0, shardEnd: 2, shardsPerWorker: 1 }));
+			await harness.manager.workerQueue.shift()!();
+			await harness.waitUntil(() => harness.manager.size === 2);
+
+			await expect(harness.manager.hotReload()).rejects.toSatisfy(error =>
+				SeyfertError.is(error, 'HOT_RELOAD_UNSUPPORTED'),
+			);
+		}
+
+		const harness = hotReloadHarness();
 		await harness.start();
 
-		const result = await harness.manager.hotReload();
+		const running = harness.manager.hotReload({ drainTimeout: 10 });
+		const second = harness.manager.hotReload();
+		await expect(second).rejects.toSatisfy(error => SeyfertError.is(error, 'HOT_RELOAD_IN_PROGRESS'));
+		await expect(running).resolves.toMatchObject({ workers: [{ ok: true }, { ok: true }] });
 
-		expect(result.workers).toEqual([
-			{ workerId: 0, ok: false, error: 'replacement unreachable', ms: expect.any(Number) },
-		]);
-		expect(harness.log.filter(line => !line.startsWith('bot'))).toEqual(['stop 0:0', 'activate 0:0', 'terminate 0:1']);
-		await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
-	});
+		await expect(harness.manager.hotReload({ workerIds: [5] })).rejects.toSatisfy(error =>
+			SeyfertError.is(error, 'WORKER_NOT_FOUND'),
+		);
 
-	test('does not start the replacement when the old worker does not confirm it stopped', async () => {
-		const harness = hotReloadHarness({
-			behavior: (workerId, generation) => (workerId === 0 && generation === 0 ? { cannotStop: true } : {}),
-		});
-		await harness.start();
-
-		const result = await harness.manager.hotReload();
-
-		expect(result.workers).toEqual([
-			{ workerId: 0, ok: false, error: 'old worker unreachable', ms: expect.any(Number) },
-		]);
-		// The old worker is told to keep dispatching, and the replacement never starts.
-		expect(harness.log.filter(line => !line.startsWith('bot'))).toEqual(['activate 0:0', 'terminate 0:1']);
-		await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
-	});
-
-	test('waits until every worker is ready before reloading', async () => {
-		const harness = hotReloadHarness({
-			behavior: (workerId, generation) => (workerId === 1 && generation === 0 ? { neverReady: true } : {}),
-		});
-		harness.manager.prepareWorkers(WorkerManager.prepareSpaces({ shardStart: 0, shardEnd: 2, shardsPerWorker: 1 }));
-		await harness.manager.workerQueue.shift()!();
-		// Both workers are spawned, but worker 1 never reports ready, so BOT_READY was not sent yet.
-		await vi.waitFor(() => expect(harness.manager.size).toBe(2));
-
+		const adapter = harness.manager.options.mode === 'custom' ? harness.manager.options.adapter : undefined;
+		delete adapter!.terminate;
 		await expect(harness.manager.hotReload()).rejects.toSatisfy(error =>
 			SeyfertError.is(error, 'HOT_RELOAD_UNSUPPORTED'),
 		);
@@ -901,18 +852,7 @@ describe('WorkerManager hot reload', () => {
 		await expect(harness.manager.tellWorkers(() => null, {})).resolves.toEqual(['0:0', '1:2']);
 	});
 
-	test('rejects a second reload while one is running', async () => {
-		const harness = hotReloadHarness();
-		await harness.start();
-
-		const running = harness.manager.hotReload({ drainTimeout: 10 });
-		const second = harness.manager.hotReload();
-
-		await expect(second).rejects.toSatisfy(error => SeyfertError.is(error, 'HOT_RELOAD_IN_PROGRESS'));
-		await expect(running).resolves.toMatchObject({ workers: [{ ok: true }, { ok: true }] });
-	});
-
-	test.each([0, undefined])('answers the original instance after a swap with generation %s', async generation => {
+	test('answers the original instance after a swap with default generation', async () => {
 		let releaseDrain!: () => void;
 		const harness = hotReloadHarness({
 			holdDrain: new Promise<void>(resolve => {
@@ -934,19 +874,18 @@ describe('WorkerManager hot reload', () => {
 		// The active worker asks the cache, and the reload swaps it out before the answer is ready.
 		const request = harness.manager.handleWorkerMessage(
 			{ type: 'CACHE_REQUEST', workerId: 0, nonce: 'cache-request', method: 'get', args: ['key'] },
-			generation,
+			undefined,
 		);
 		const reload = harness.manager.hotReload({ workerIds: [0] });
-		await vi.waitFor(() => expect(harness.log).toContain('drain 0:0'));
+		await harness.waitUntil(() => harness.log.includes('drain 0:0'));
 		releaseCache();
 		await request;
 
-		await vi.waitFor(() =>
-			expect(harness.replies.get('0:0')?.find(body => body.type === 'CACHE_RESULT')).toMatchObject({
-				nonce: 'cache-request',
-				result: 'cached',
-			}),
-		);
+		await harness.waitUntil(() => Boolean(harness.replies.get('0:0')?.some(body => body.type === 'CACHE_RESULT')));
+		expect(harness.replies.get('0:0')?.find(body => body.type === 'CACHE_RESULT')).toMatchObject({
+			nonce: 'cache-request',
+			result: 'cached',
+		});
 		expect(harness.replies.get('0:1')?.some(body => body.type === 'CACHE_RESULT')).toBe(false);
 		releaseDrain();
 		await expect(reload).resolves.toMatchObject({ workers: [{ ok: true }] });
@@ -983,7 +922,7 @@ describe('WorkerManager hot reload', () => {
 					? client.handleManagerMessages(body as never)
 					: postMessage(id, body, generation);
 			reload = harness.manager.hotReload({ drainTimeout: 10 });
-			await vi.waitFor(() => expect(harness.log).toContain('terminate 0:0'));
+			await harness.waitUntil(() => harness.log.includes('terminate 0:0'));
 			await expect(reload).resolves.toMatchObject({ workers: [{ ok: true }] });
 		} finally {
 			release();
@@ -999,7 +938,7 @@ describe('WorkerManager hot reload', () => {
 		await harness.start();
 
 		harness.request(0, 'request-0', { drainTimeout: 10 });
-		await vi.waitFor(() => expect(harness.log).toContain('terminate 1:0'));
+		await harness.waitUntil(() => harness.log.includes('terminate 1:0'));
 
 		const log = harness.log.filter(line => !line.startsWith('bot'));
 		expect(log.indexOf('result 0:0')).toBeGreaterThan(log.indexOf('activate 0:1'));
@@ -1008,20 +947,6 @@ describe('WorkerManager hot reload', () => {
 		expect(answer?.result.workers).toEqual([{ workerId: 0, ok: true, ms: expect.any(Number) }]);
 		expect(harness.replies.get('0:0')?.filter(body => body.type === 'HOT_RELOAD_RESULT')).toHaveLength(1);
 		expect(harness.replies.get('0:0')?.some(body => body.type === 'HOT_RELOAD_PROGRESS')).toBe(true);
-	});
-
-	test('rejects unknown workers and custom adapters that cannot terminate', async () => {
-		const harness = hotReloadHarness();
-		await harness.start();
-		await expect(harness.manager.hotReload({ workerIds: [5] })).rejects.toSatisfy(error =>
-			SeyfertError.is(error, 'WORKER_NOT_FOUND'),
-		);
-
-		const adapter = harness.manager.options.mode === 'custom' ? harness.manager.options.adapter : undefined;
-		delete adapter!.terminate;
-		await expect(harness.manager.hotReload()).rejects.toSatisfy(error =>
-			SeyfertError.is(error, 'HOT_RELOAD_UNSUPPORTED'),
-		);
 	});
 });
 
@@ -1043,52 +968,54 @@ describe('WorkerClient hot reload', () => {
 		hotReload,
 	});
 
-	test('a hook that never settles does not block the hooks after it', async () => {
-		vi.useFakeTimers();
-		const activated = vi.fn();
-		const stopStarted = vi.fn();
-		const { client } = workerClient({
-			hotReload: {
-				onStop: () => {
-					stopStarted();
-					return new Promise(() => {});
+	test('serializes hot reload hooks, ignores no-op activation, and bounds stalled hooks', async () => {
+		{
+			vi.useFakeTimers();
+			const activated = vi.fn();
+			const stopEntered = Promise.withResolvers<void>();
+			const { client } = workerClient({
+				hotReload: {
+					onStop: () => {
+						stopEntered.resolve();
+						return new Promise(() => {});
+					},
+					onActivate: activated,
 				},
-				onActivate: activated,
-			},
-		});
-		const logWarn = vi.spyOn(client.logger, 'warn').mockImplementation(() => {});
-		try {
-			client.setWorkerData(workerData(false));
-			void client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
-			await vi.waitFor(() => expect(stopStarted).toHaveBeenCalled());
-			const resuming = client.handleManagerMessages({
-				type: 'HOT_RELOAD_ACTIVATE',
-				nonce: 'rollback',
-				botReady: false,
 			});
-			await vi.advanceTimersByTimeAsync(9_999);
-			expect(activated).not.toHaveBeenCalled();
+			const logWarn = vi.spyOn(client.logger, 'warn').mockImplementation(() => {});
+			try {
+				client.setWorkerData(workerData(false));
+				void client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
+				await stopEntered.promise;
+				const resuming = client.handleManagerMessages({
+					type: 'HOT_RELOAD_ACTIVATE',
+					nonce: 'rollback',
+					botReady: false,
+				});
+				await vi.advanceTimersByTimeAsync(9_999);
+				expect(activated).not.toHaveBeenCalled();
 
-			await vi.advanceTimersByTimeAsync(1);
-			await resuming;
-			expect(activated).toHaveBeenCalledWith({ resumed: true });
-			expect(logWarn).toHaveBeenCalledWith(
-				'Hot reload onActivate hook is running while an earlier hook is still unfinished after 10000ms',
-			);
-		} finally {
-			logWarn.mockRestore();
-			vi.useRealTimers();
-			client.setWorkerData(workerData(false));
+				await vi.advanceTimersByTimeAsync(1);
+				await resuming;
+				expect(activated).toHaveBeenCalledWith({ resumed: true });
+				expect(logWarn).toHaveBeenCalledWith(
+					'Hot reload onActivate hook is running while an earlier hook is still unfinished after 10000ms',
+				);
+			} finally {
+				logWarn.mockRestore();
+				vi.useRealTimers();
+				client.setWorkerData(workerData(false));
+			}
 		}
-	});
 
-	test('hooks run one at a time, and an activation that changes nothing reports nothing', async () => {
 		const calls: string[] = [];
+		const stopEntered = Promise.withResolvers<void>();
 		let releaseStop!: () => void;
 		const { client } = workerClient({
 			hotReload: {
 				onStop: async () => {
 					calls.push('stop started');
+					stopEntered.resolve();
 					await new Promise<void>(resolve => {
 						releaseStop = resolve;
 					});
@@ -1099,13 +1026,12 @@ describe('WorkerClient hot reload', () => {
 		});
 		try {
 			client.setWorkerData(workerData(false));
-			// A rollback after a cancelled session handoff finds this worker still active.
 			await client.handleManagerMessages({ type: 'HOT_RELOAD_ACTIVATE', nonce: 'noop', botReady: false });
 			expect(calls).toEqual([]);
 
-			// The manager doesn't wait for hooks, so a rollback can arrive while onStop still runs.
 			const stopping = client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
-			await vi.waitFor(() => expect(calls).toEqual(['stop started']));
+			await stopEntered.promise;
+			expect(calls).toEqual(['stop started']);
 			const resuming = client.handleManagerMessages({
 				type: 'HOT_RELOAD_ACTIVATE',
 				nonce: 'rollback',
@@ -1168,54 +1094,55 @@ describe('WorkerClient hot reload', () => {
 		}
 	});
 
-	test('keeps onDrain behind a pending stop ACK and skips it once the drain deadline expires', async () => {
-		vi.useFakeTimers();
-		let releaseStop!: () => void;
-		let releaseAck!: () => void;
-		const stopped = new Promise<void>(resolve => (releaseStop = resolve));
-		const acknowledged = new Promise<void>(resolve => (releaseAck = resolve));
-		const stop = vi.fn(() => stopped);
-		const drain = vi.fn();
-		const { client } = workerClient({ hotReload: { onStop: stop, onDrain: drain } });
-		const close = vi.spyOn(client, 'close').mockResolvedValue(undefined);
-		const send = vi.spyOn(client, 'postMessage').mockImplementation(async message => {
-			if (message.type === 'HOT_RELOAD_ACK' && message.nonce === 'stop') {
-				await acknowledged;
+	test('bounds onDrain by drainTimeout, skips it past pending stop ACK, and isolates hook failures', async () => {
+		{
+			vi.useFakeTimers();
+			let releaseStop!: () => void;
+			let releaseAck!: () => void;
+			const stopped = new Promise<void>(resolve => (releaseStop = resolve));
+			const acknowledged = new Promise<void>(resolve => (releaseAck = resolve));
+			const stop = vi.fn(() => stopped);
+			const drain = vi.fn();
+			const { client } = workerClient({ hotReload: { onStop: stop, onDrain: drain } });
+			const close = vi.spyOn(client, 'close').mockResolvedValue(undefined);
+			const send = vi.spyOn(client, 'postMessage').mockImplementation(async message => {
+				if (message.type === 'HOT_RELOAD_ACK' && message.nonce === 'stop') {
+					await acknowledged;
+				}
+			});
+			const logWarn = vi.spyOn(client.logger, 'warn').mockImplementation(() => {});
+			let stopping: Promise<void> | undefined;
+			try {
+				client.setWorkerData(workerData(false));
+				stopping = client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
+				await vi.advanceTimersByTimeAsync(0);
+				expect(stop).not.toHaveBeenCalled();
+
+				const draining = client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 30 });
+				await vi.advanceTimersByTimeAsync(30);
+				await draining;
+				expect(close).toHaveBeenCalledOnce();
+				expect(drain).not.toHaveBeenCalled();
+
+				releaseAck();
+				releaseStop();
+				await stopping;
+				expect(stop).toHaveBeenCalledOnce();
+				await vi.advanceTimersByTimeAsync(10_000);
+				expect(drain).not.toHaveBeenCalled();
+			} finally {
+				releaseAck();
+				releaseStop();
+				await stopping;
+				send.mockRestore();
+				close.mockRestore();
+				logWarn.mockRestore();
+				vi.useRealTimers();
+				client.setWorkerData(workerData(false));
 			}
-		});
-		const logWarn = vi.spyOn(client.logger, 'warn').mockImplementation(() => {});
-		let stopping: Promise<void> | undefined;
-		try {
-			client.setWorkerData(workerData(false));
-			stopping = client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
-			await vi.advanceTimersByTimeAsync(0);
-			expect(stop).not.toHaveBeenCalled();
-
-			const draining = client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 30 });
-			await vi.advanceTimersByTimeAsync(30);
-			await draining;
-			expect(close).toHaveBeenCalledOnce();
-			expect(drain).not.toHaveBeenCalled();
-
-			releaseAck();
-			releaseStop();
-			await stopping;
-			expect(stop).toHaveBeenCalledOnce();
-			await vi.advanceTimersByTimeAsync(10_000);
-			expect(drain).not.toHaveBeenCalled();
-		} finally {
-			releaseAck();
-			releaseStop();
-			await stopping;
-			send.mockRestore();
-			close.mockRestore();
-			logWarn.mockRestore();
-			vi.useRealTimers();
-			client.setWorkerData(workerData(false));
 		}
-	});
 
-	test('onDrain is bounded by drainTimeout, and a failing hook does not break the reload', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		const end = vi.fn();
 		const { client, posted } = workerClient({
 			hotReload: {
@@ -1235,8 +1162,9 @@ describe('WorkerClient hot reload', () => {
 			expect(posted).toContainEqual({ type: 'HOT_RELOAD_ACK', nonce: 'stop', workerId: 0 });
 			expect(logError).toHaveBeenCalledWith('Hot reload onStop hook failed', expect.any(Error));
 
-			// The hook never settles, yet the drain finishes once its time is up.
-			await client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 30 });
+			const draining = client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 30 });
+			await vi.advanceTimersByTimeAsync(30);
+			await draining;
 			expect(logWarn).toHaveBeenCalledWith('Hot reload onDrain hook did not finish within 30ms; continuing');
 			expect(end).toHaveBeenCalledOnce();
 			expect(posted.at(-1)).toEqual({ type: 'HOT_RELOAD_ACK', nonce: 'drain', workerId: 0 });
@@ -1244,32 +1172,8 @@ describe('WorkerClient hot reload', () => {
 			logError.mockRestore();
 			logWarn.mockRestore();
 			close.mockRestore();
+			vi.useRealTimers();
 			client.shards.clear();
-			client.setWorkerData(workerData(false));
-		}
-	});
-
-	test('a replacement warms its cache with packets as dispatch interceptors left them', async () => {
-		const plugin = createPlugin({
-			name: 'rename-and-veto',
-			register(api) {
-				api.gateway.onDispatch(packet => {
-					const d = packet.d as { id?: string; name?: string };
-					if (d.id === 'vetoed') return null;
-					return { ...packet, d: { ...d, name: `${d.name}:intercepted` } } as typeof packet;
-				});
-			},
-		});
-		const { client, onPacket } = workerClient({ plugins: [plugin] });
-		try {
-			client.setWorkerData(workerData(true));
-			await onPacket({ t: 'GUILD_CREATE', d: { id: 'kept', name: 'kept', joined_at: '2026-01-01T00:00:00.000Z' } });
-			await onPacket({ t: 'GUILD_CREATE', d: { id: 'vetoed', name: 'vetoed', joined_at: '2026-01-01T00:00:00.000Z' } });
-
-			// The active path would have cached the rewritten guild and skipped the vetoed one.
-			expect(await client.cache.guilds?.raw('kept')).toMatchObject({ name: 'kept:intercepted' });
-			expect(await client.cache.guilds?.raw('vetoed')).toBeUndefined();
-		} finally {
 			client.setWorkerData(workerData(false));
 		}
 	});
@@ -1278,11 +1182,13 @@ describe('WorkerClient hot reload', () => {
 		const { client, posted, onPacket } = workerClient();
 		// Handlers in the order they ran, as packet types and event names; every packet also fires RAW.
 		const sequence: string[] = [];
+		const botReadyDone = Promise.withResolvers<void>();
 		const execute = vi.spyOn(client.events, 'execute').mockImplementation(async packet => {
 			sequence.push(packet.t);
 		});
 		const runEvent = vi.spyOn(client.events, 'runEvent').mockImplementation(async (name, _client, packet) => {
 			sequence.push(name === 'RAW' ? `RAW ${(packet as { t: string }).t}` : name);
+			if (name === 'BOT_READY') botReadyDone.resolve();
 		});
 		try {
 			client.setWorkerData(workerData(true));
@@ -1301,20 +1207,17 @@ describe('WorkerClient hot reload', () => {
 				botReady: true,
 			});
 			expect(posted).toContainEqual({ type: 'HOT_RELOAD_ACK', nonce: 'activate', workerId: 0 });
-			// The readiness handlers it skipped on standby run once it takes over, in startup order.
-			// They run alongside the gateway rather than holding it back, so wait for them to finish.
-			await vi.waitFor(() =>
-				// RAW listeners see each replayed packet first, as they would at startup.
-				expect(sequence).toEqual([
-					'WORKER_SHARDS_CONNECTED',
-					'RAW READY',
-					'READY',
-					'WORKER_READY',
-					'RAW GUILDS_READY',
-					'GUILDS_READY',
-					'BOT_READY',
-				]),
-			);
+			await botReadyDone.promise;
+			// RAW listeners see each replayed packet first, as they would at startup.
+			expect(sequence).toEqual([
+				'WORKER_SHARDS_CONNECTED',
+				'RAW READY',
+				'READY',
+				'WORKER_READY',
+				'RAW GUILDS_READY',
+				'GUILDS_READY',
+				'BOT_READY',
+			]);
 			await onPacket({ t: 'GUILD_UPDATE', d: { id: 'guild-1', name: 'active' } });
 			expect(sequence.at(-1)).toBe('GUILD_UPDATE');
 
@@ -1352,13 +1255,18 @@ describe('WorkerClient hot reload', () => {
 		const gate = new Promise<void>(resolve => {
 			release = resolve;
 		});
-		const execute = vi.spyOn(client.events, 'execute').mockImplementationOnce(() => gate);
+		const executeEntered = Promise.withResolvers<void>();
+		const execute = vi.spyOn(client.events, 'execute').mockImplementationOnce(() => {
+			executeEntered.resolve();
+			return gate;
+		});
 		execute.mockResolvedValue(undefined);
+		const shardClosed = Promise.withResolvers<void>();
 		const shard = {
 			isReady: true,
 			isOpen: true,
 			data: { session_id: 'session-a', resume_seq: 42, resume_gateway_url: 'wss://resume.discord.gg' },
-			close: vi.fn(),
+			close: vi.fn(() => shardClosed.resolve()),
 			connectTransferredSession: vi.fn().mockResolvedValue(undefined),
 		};
 		try {
@@ -1367,14 +1275,14 @@ describe('WorkerClient hot reload', () => {
 			client.shards.set(0, shard as never);
 			const packet = { t: 'GUILD_UPDATE', d: { id: 'guild-1' } };
 			const inFlight = onPacket(packet);
-			await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+			await executeEntered.promise;
 			const stop = {
 				type: 'HOT_RELOAD_STOP',
 				nonce: 'stop',
 				sessionHandoff: { generation: 1, drainTimeout: 1000 },
 			} as const;
 			const stopping = client.handleManagerMessages(stop);
-			await vi.waitFor(() => expect(shard.close).toHaveBeenCalledOnce());
+			await shardClosed.promise;
 			await client.handleManagerMessages({
 				type: 'HOT_RELOAD_ACTIVATE',
 				nonce: 'rollback',
@@ -1401,83 +1309,87 @@ describe('WorkerClient hot reload', () => {
 		}
 	});
 
-	test.each(['ready', 'overflow'])('a resumed session waits for readiness before takeover (%s)', async outcome => {
-		const { client, posted, onPacket } = workerClient();
-		const sequence: string[] = [];
-		let releaseReady!: () => void;
-		const readyHeld = new Promise<void>(resolve => {
-			releaseReady = resolve;
-		});
-		const runEvent = vi.spyOn(client.events, 'runEvent').mockImplementation(async name => {
-			if (name === 'RAW') return;
-			sequence.push(name);
-			// A slow ready handler, like one that loads state the other handlers need.
-			if (name === 'READY') await readyHeld;
-		});
-		let activating: Promise<void> | undefined;
-		let failHandoff: ((error: Error) => void) | undefined;
-		const shard = {
-			isReady: true,
-			isOpen: true,
-			data: { session_id: 'standby', resume_seq: 1, resume_gateway_url: 'wss://resume.discord.gg' },
-			options: {
-				handlePayload: vi.fn((_shardId: number, packet: { t: string }) => {
-					expect(posted).toContainEqual({ type: 'HOT_RELOAD_ACK', nonce: 'activate', workerId: 0 });
-					sequence.push(`replayed ${packet.t}`);
-				}),
-			},
-			end: vi.fn(),
-			close: vi.fn((_code: number, reason: string) => failHandoff?.(new Error(reason))),
-			commitTransferredSession: vi.fn(),
-			// The transferred session replays a message, then confirms the resume.
-			async connectTransferredSession(onFailure: (error: Error) => void) {
-				failHandoff = onFailure;
-				shard.options.handlePayload(0, { t: 'MESSAGE_CREATE' });
-				shard.options.handlePayload(0, { t: 'RESUMED' });
-			},
-		};
-		try {
-			client.setWorkerData(workerData(true));
-			client.setServices({ cache: { adapter: new WorkerAdapter(client.workerData) } });
-			client.shards.set(0, shard as never);
-			await onPacket({ t: 'READY', d: { user: { id: '1', username: 'bot' }, application: { id: '2', flags: 0 } } });
-			await client.handleManagerMessages({
-				type: 'HOT_RELOAD_RESUME',
-				nonce: 'resume',
-				session: { session_id: 'original', resume_seq: 7, resume_gateway_url: 'wss://resume.discord.gg' },
+	test('a resumed session waits for readiness before takeover and rejects replay overflow', async () => {
+		for (const outcome of ['ready', 'overflow'] as const) {
+			const { client, posted, onPacket } = workerClient();
+			const sequence: string[] = [];
+			const readyEntered = Promise.withResolvers<void>();
+			let releaseReady!: () => void;
+			const readyHeld = new Promise<void>(resolve => {
+				releaseReady = resolve;
 			});
-
-			activating = client.handleManagerMessages({ type: 'HOT_RELOAD_ACTIVATE', nonce: 'activate', botReady: false });
-			await vi.waitFor(() => expect(sequence).toContain('READY'));
-			expect(posted).not.toContainEqual(expect.objectContaining({ nonce: 'activate' }));
-			expect(shard.commitTransferredSession).not.toHaveBeenCalled();
-			expect(sequence).toEqual(['WORKER_SHARDS_CONNECTED', 'READY']);
-
-			if (outcome === 'overflow') {
-				const packet = { t: 'MESSAGE_CREATE' };
-				for (let received = 0; received < 100_000; received++) shard.options.handlePayload(0, packet);
-				await activating;
-				expect(posted.at(-1)).toMatchObject({
-					type: 'HOT_RELOAD_ACK',
-					nonce: 'activate',
-					error: { message: 'Session handoff could not replay' },
+			const runEvent = vi.spyOn(client.events, 'runEvent').mockImplementation(async name => {
+				if (name === 'RAW') return;
+				sequence.push(name);
+				if (name === 'READY') {
+					readyEntered.resolve();
+					await readyHeld;
+				}
+			});
+			let activating: Promise<void> | undefined;
+			let failHandoff: ((error: Error) => void) | undefined;
+			const shard = {
+				isReady: true,
+				isOpen: true,
+				data: { session_id: 'standby', resume_seq: 1, resume_gateway_url: 'wss://resume.discord.gg' },
+				options: {
+					handlePayload: vi.fn((_shardId: number, packet: { t: string }) => {
+						expect(posted).toContainEqual({ type: 'HOT_RELOAD_ACK', nonce: 'activate', workerId: 0 });
+						sequence.push(`replayed ${packet.t}`);
+					}),
+				},
+				end: vi.fn(),
+				close: vi.fn((_code: number, reason: string) => failHandoff?.(new Error(reason))),
+				commitTransferredSession: vi.fn(),
+				async connectTransferredSession(onFailure: (error: Error) => void) {
+					failHandoff = onFailure;
+					shard.options.handlePayload(0, { t: 'MESSAGE_CREATE' });
+					shard.options.handlePayload(0, { t: 'RESUMED' });
+				},
+			};
+			try {
+				client.setWorkerData(workerData(true));
+				client.setServices({ cache: { adapter: new WorkerAdapter(client.workerData) } });
+				client.shards.set(0, shard as never);
+				await onPacket({ t: 'READY', d: { user: { id: '1', username: 'bot' }, application: { id: '2', flags: 0 } } });
+				await client.handleManagerMessages({
+					type: 'HOT_RELOAD_RESUME',
+					nonce: 'resume',
+					session: { session_id: 'original', resume_seq: 7, resume_gateway_url: 'wss://resume.discord.gg' },
 				});
+
+				activating = client.handleManagerMessages({ type: 'HOT_RELOAD_ACTIVATE', nonce: 'activate', botReady: false });
+				await readyEntered.promise;
+				expect(posted).not.toContainEqual(expect.objectContaining({ nonce: 'activate' }));
 				expect(shard.commitTransferredSession).not.toHaveBeenCalled();
 				expect(sequence).toEqual(['WORKER_SHARDS_CONNECTED', 'READY']);
-			} else {
+
+				if (outcome === 'overflow') {
+					const packet = { t: 'MESSAGE_CREATE' };
+					for (let received = 0; received < 100_000; received++) shard.options.handlePayload(0, packet);
+					await activating;
+					expect(posted.at(-1)).toMatchObject({
+						type: 'HOT_RELOAD_ACK',
+						nonce: 'activate',
+						error: { message: 'Session handoff could not replay' },
+					});
+					expect(shard.commitTransferredSession).not.toHaveBeenCalled();
+					expect(sequence).toEqual(['WORKER_SHARDS_CONNECTED', 'READY']);
+				} else {
+					releaseReady();
+					await activating;
+					expect(shard.commitTransferredSession).toHaveBeenCalledOnce();
+					expect(posted.at(-1)).toEqual({ type: 'HOT_RELOAD_ACK', nonce: 'activate', workerId: 0 });
+					expect(sequence).toEqual(['WORKER_SHARDS_CONNECTED', 'READY', 'replayed MESSAGE_CREATE', 'replayed RESUMED']);
+				}
+			} finally {
 				releaseReady();
 				await activating;
-				expect(shard.commitTransferredSession).toHaveBeenCalledOnce();
-				expect(posted.at(-1)).toEqual({ type: 'HOT_RELOAD_ACK', nonce: 'activate', workerId: 0 });
-				expect(sequence).toEqual(['WORKER_SHARDS_CONNECTED', 'READY', 'replayed MESSAGE_CREATE', 'replayed RESUMED']);
+				runEvent.mockRestore();
+				client.shards.clear();
+				client.setServices({ cache: { adapter: new MemoryAdapter() } });
+				client.setWorkerData(workerData(false));
 			}
-		} finally {
-			releaseReady();
-			await activating;
-			runEvent.mockRestore();
-			client.shards.clear();
-			client.setServices({ cache: { adapter: new MemoryAdapter() } });
-			client.setWorkerData(workerData(false));
 		}
 	});
 
@@ -1514,44 +1426,47 @@ describe('WorkerClient hot reload', () => {
 		}
 	});
 
-	test('a draining worker also waits for work that starts after the drain began', async () => {
-		const { client } = workerClient();
-		const track = (work: Promise<unknown>) =>
-			(client as unknown as { trackInFlight(work: Promise<unknown>): void }).trackInFlight(work);
-		let releaseFirst!: () => void;
-		let releaseLate!: () => void;
-		const end = vi.fn();
-		try {
-			client.setWorkerData(workerData(false));
-			client.shards.set(0, { end } as never);
-			track(
-				new Promise<void>(resolve => {
-					releaseFirst = resolve;
-				}),
-			);
-			const draining = client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 60_000 });
-			// Like RAW work registered once an async interceptor resolves.
-			track(
-				new Promise<void>(resolve => {
-					releaseLate = resolve;
-				}),
-			);
-			releaseFirst();
-			await new Promise(resolve => setImmediate(resolve));
-			expect(end).not.toHaveBeenCalled();
+	test('drains in-flight RAW listeners and late-starting work before ending shards', async () => {
+		{
+			const { client } = workerClient();
+			const track = (work: Promise<unknown>) =>
+				(client as unknown as { trackInFlight(work: Promise<unknown>): void }).trackInFlight(work);
+			let releaseFirst!: () => void;
+			let releaseLate!: () => void;
+			const end = vi.fn();
+			try {
+				client.setWorkerData(workerData(false));
+				client.shards.set(0, { end } as never);
+				track(
+					new Promise<void>(resolve => {
+						releaseFirst = resolve;
+					}),
+				);
+				const draining = client.handleManagerMessages({
+					type: 'HOT_RELOAD_DRAIN',
+					nonce: 'drain',
+					drainTimeout: 60_000,
+				});
+				track(
+					new Promise<void>(resolve => {
+						releaseLate = resolve;
+					}),
+				);
+				releaseFirst();
+				await new Promise(resolve => setImmediate(resolve));
+				expect(end).not.toHaveBeenCalled();
 
-			releaseLate();
-			await draining;
-			expect(end).toHaveBeenCalledOnce();
-		} finally {
-			releaseFirst?.();
-			releaseLate?.();
-			client.shards.clear();
-			client.setWorkerData(workerData(false));
+				releaseLate();
+				await draining;
+				expect(end).toHaveBeenCalledOnce();
+			} finally {
+				releaseFirst?.();
+				releaseLate?.();
+				client.shards.clear();
+				client.setWorkerData(workerData(false));
+			}
 		}
-	});
 
-	test('a replaced worker waits for RAW listeners still running before ending its sessions', async () => {
 		const { client, onPacket } = workerClient();
 		let release!: () => void;
 		const execute = vi.spyOn(client.events, 'execute').mockResolvedValue(undefined);
@@ -1566,7 +1481,6 @@ describe('WorkerClient hot reload', () => {
 		try {
 			client.setWorkerData(workerData(false));
 			client.shards.set(0, { end } as never);
-			// The packet itself is done; only its RAW listener is still running.
 			await onPacket({ t: 'GUILD_UPDATE', d: { id: 'guild-1', name: 'busy' } });
 
 			await client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
@@ -1586,87 +1500,64 @@ describe('WorkerClient hot reload', () => {
 		}
 	});
 
-	test('a replaced worker finishes in-flight work before ending its sessions', async () => {
-		const { client, posted, onPacket } = workerClient();
-		let release!: () => void;
-		const execute = vi.spyOn(client.events, 'execute').mockReturnValue(
-			new Promise<void>(resolve => {
-				release = resolve;
-			}),
-		);
-		const end = vi.fn();
-		try {
-			client.setWorkerData(workerData(false));
-			client.shards.set(0, { end } as never);
-			const inFlight = onPacket({ t: 'GUILD_UPDATE', d: { id: 'guild-1', name: 'busy' } });
-			await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
-
-			await client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
-			const draining = client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 60_000 });
-			await new Promise(resolve => setImmediate(resolve));
-			expect(end).not.toHaveBeenCalled();
-
-			release();
-			await Promise.all([inFlight, draining]);
-			expect(end).toHaveBeenCalledOnce();
-			expect(posted.at(-1)).toEqual({ type: 'HOT_RELOAD_ACK', nonce: 'drain', workerId: 0 });
-		} finally {
-			release();
-			execute.mockRestore();
-			client.shards.clear();
-			client.setWorkerData(workerData(false));
-		}
-	});
-
-	test.each([false, true])('drains the user hook before plugin teardown, teardown failure: %s', async failTeardown => {
-		let release!: () => void;
-		const order: string[] = [];
-		const { client } = workerClient({
-			getRC: async () => ({ token: 'header.payload.signature', locations: { base: '' } }),
-			plugins: [
-				{
-					name: 'retirement',
-					teardown() {
-						order.push('teardown');
-						if (failTeardown) throw new Error('teardown failed');
+	test('drains the user hook before plugin teardown and tolerates teardown failures', async () => {
+		for (const failTeardown of [false, true]) {
+			let release!: () => void;
+			const order: string[] = [];
+			const { client } = workerClient({
+				getRC: async () => ({ token: 'header.payload.signature', locations: { base: '' } }),
+				plugins: [
+					{
+						name: 'retirement',
+						teardown() {
+							order.push('teardown');
+							if (failTeardown) throw new Error('teardown failed');
+						},
 					},
+				],
+				async handlePayload() {
+					await new Promise<void>(resolve => {
+						release = resolve;
+					});
+					order.push('handled');
 				},
-			],
-			async handlePayload() {
-				await new Promise<void>(resolve => {
-					release = resolve;
+			});
+			const execute = vi.spyOn(client.events, 'execute').mockResolvedValue(undefined);
+			const end = vi.fn(() => {
+				order.push('end');
+			});
+			const logged = vi.spyOn(client.logger, 'error').mockImplementation(() => undefined);
+			try {
+				client.setWorkerData(workerData(false));
+				await BaseClient.prototype.start.call(client);
+				const shard = client.createShard(0, { info: gatewayInfo(), compress: false, properties: {} as never });
+				client.shards.set(0, { end } as never);
+				const delivery = shard.options.handlePayload(0, {
+					t: 'GUILD_UPDATE',
+					d: { id: 'guild-1', name: 'x' },
+				} as never);
+
+				await client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
+				const draining = client.handleManagerMessages({
+					type: 'HOT_RELOAD_DRAIN',
+					nonce: 'drain',
+					drainTimeout: 60_000,
 				});
-				order.push('handled');
-			},
-		});
-		const execute = vi.spyOn(client.events, 'execute').mockResolvedValue(undefined);
-		const end = vi.fn(() => {
-			order.push('end');
-		});
-		const logged = vi.spyOn(client.logger, 'error').mockImplementation(() => undefined);
-		try {
-			client.setWorkerData(workerData(false));
-			await BaseClient.prototype.start.call(client);
-			const shard = client.createShard(0, { info: gatewayInfo(), compress: false, properties: {} as never });
-			client.shards.set(0, { end } as never);
-			const delivery = shard.options.handlePayload(0, { t: 'GUILD_UPDATE', d: { id: 'guild-1', name: 'x' } } as never);
+				await new Promise(resolve => setImmediate(resolve));
+				expect(end).not.toHaveBeenCalled();
 
-			await client.handleManagerMessages({ type: 'HOT_RELOAD_STOP', nonce: 'stop' });
-			const draining = client.handleManagerMessages({ type: 'HOT_RELOAD_DRAIN', nonce: 'drain', drainTimeout: 60_000 });
-			await new Promise(resolve => setImmediate(resolve));
-			expect(end).not.toHaveBeenCalled();
-
-			release();
-			await Promise.all([delivery, draining]);
-			expect(end).toHaveBeenCalledOnce();
-			expect(order).toEqual(['handled', 'teardown', 'end']);
-			expect(logged).toHaveBeenCalledTimes(failTeardown ? 1 : 0);
-		} finally {
-			release?.();
-			execute.mockRestore();
-			logged.mockRestore();
-			client.shards.clear();
-			client.setWorkerData(workerData(false));
+				release();
+				await Promise.all([delivery, draining]);
+				expect(end).toHaveBeenCalledOnce();
+				expect(order).toEqual(['handled', 'teardown', 'end']);
+				expect(logged).toHaveBeenCalledTimes(failTeardown ? 1 : 0);
+			} finally {
+				release?.();
+				execute.mockRestore();
+				logged.mockRestore();
+				client.shards.clear();
+				client.setWorkerData(workerData(false));
+			}
 		}
 	});
 

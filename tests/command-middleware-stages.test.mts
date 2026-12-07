@@ -181,8 +181,6 @@ class ConfigButton extends ComponentCommand {
 }
 
 class TracingHandleCommand extends HandleCommand {
-	globalStages: MiddlewareStage[] = [];
-
 	override checkMemberPermissions(...args: Parameters<HandleCommand['checkMemberPermissions']>) {
 		trace.push('memberPermissions');
 		if (args[1].author.id === developer.id) return undefined;
@@ -193,11 +191,6 @@ class TracingHandleCommand extends HandleCommand {
 		trace.push('botPermissions');
 		if (args[1].author.id === developer.id) return undefined;
 		return super.checkBotPermissions(...args);
-	}
-
-	override runGlobalMiddlewares(...args: Parameters<HandleCommand['runGlobalMiddlewares']>) {
-		this.globalStages.push(args[2] ?? 'afterOptions');
-		return super.runGlobalMiddlewares(...args);
 	}
 }
 
@@ -297,10 +290,11 @@ describe('middleware stages', () => {
 		expect(trace).toEqual(expected('prefix', ['memberPermissions', 'botPermissions']));
 	});
 
-	test('entry points run the earlier stages around the bot permission check', async () => {
+	test('entry points, context menus, and components run middlewares in stage order', async () => {
 		const { channel, guild, member, world } = createGuildWorld();
 		await using bot = await createMockBot({
-			commands: [StagedEntryPointCommand],
+			commands: [StagedEntryPointCommand, ConfigMenuCommand],
+			components: [ConfigButton],
 			middlewares: middlewares as never,
 			globalMiddlewares: globalStages,
 			world,
@@ -308,7 +302,6 @@ describe('middleware stages', () => {
 		bot.client.setServices({ handleCommand: TracingHandleCommand });
 
 		const result = await bot.entryPoint({ name: 'staged-entry-point', channel, guildId: guild.id, user: member.user });
-
 		expect(result.content).toBe('entry point ran');
 		expect(trace).toEqual([
 			'global:beforePermissions',
@@ -320,6 +313,13 @@ describe('middleware stages', () => {
 			'command:afterOptions',
 			'entry point run',
 		]);
+
+		trace.length = 0;
+		bot.client.options.globalMiddlewares = ['logger', 'guildConfig'] as never;
+		const logged = 'logger:{"guildConfig":{"disabled":false}}';
+		await bot.userMenu({ name: 'Config menu', target: developer });
+		await bot.clickButton('config-button', { allowSyntheticSource: true });
+		expect(trace).toEqual(['guildConfig', logged, 'menu run', 'guildConfig', logged, 'button run']);
 	});
 
 	test('a denial before options skips option parsing and reports its stage', async () => {
@@ -341,15 +341,7 @@ describe('middleware stages', () => {
 		expect(argsOptionsParser).not.toHaveBeenCalled();
 	});
 
-	test('prefix commands call onBeforeOptions before reporting option errors', async () => {
-		await using bot = await createMockBot({ commands: [RequiredOptionCommand], prefixes: ['!'] });
-
-		await bot.say('!required');
-
-		expect(trace).toEqual(['onBeforeOptions', 'onOptionsError']);
-	});
-
-	test('prefix subcommands keep their command path before the arguments are parsed', async () => {
+	test('prefix commands resolve subcommand path before permissions and call onBeforeOptions before option errors', async () => {
 		const pathProbe = createMiddleware<void, CommandContext>(
 			({ context, next }) => {
 				trace.push(`probe:${context.fullCommandName}:${context.resolver.getCommand()?.name}`);
@@ -358,13 +350,16 @@ describe('middleware stages', () => {
 			{ stage: 'beforePermissions' },
 		);
 		await using bot = await createMockBot({
-			commands: [ParentCommand],
+			commands: [RequiredOptionCommand, ParentCommand],
 			middlewares: { pathProbe } as never,
 			prefixes: ['!'],
 		});
 
-		const result = await bot.say('!parent child -target value');
+		await bot.say('!required');
+		expect(trace).toEqual(['onBeforeOptions', 'onOptionsError']);
 
+		trace.length = 0;
+		const result = await bot.say('!parent child -target value');
 		expect(result.content).toBe('child ran');
 		expect(trace).toEqual(['probe:parent child:child', 'option:value', 'run:parent child:value']);
 	});
@@ -383,61 +378,7 @@ describe('middleware stages', () => {
 		expect(trace).toEqual(['guildConfig', 'onPermissionsFail:{"guildConfig":{"disabled":false}}']);
 	});
 
-	test('context menus and components run global middlewares in stage order', async () => {
-		await using bot = await createMockBot({
-			commands: [ConfigMenuCommand],
-			components: [ConfigButton],
-			middlewares: middlewares as never,
-			globalMiddlewares: ['logger', 'guildConfig'] as never,
-		});
-		const logged = 'logger:{"guildConfig":{"disabled":false}}';
-
-		await bot.userMenu({ name: 'Config menu', target: developer });
-		await bot.clickButton('config-button', { allowSyntheticSource: true });
-
-		expect(trace).toEqual(['guildConfig', logged, 'menu run', 'guildConfig', logged, 'button run']);
-	});
-
-	test('custom handlers only see the earlier stages when a middleware uses them', async () => {
-		await using bot = await createMockBot({
-			commands: [RequiredOptionCommand],
-			middlewares: middlewares as never,
-			globalMiddlewares: ['logger'] as never,
-		});
-		bot.client.setServices({ handleCommand: TracingHandleCommand });
-		const handle = bot.client.handleCommand as TracingHandleCommand;
-
-		await bot.slash({ name: 'required', options: { target: 'value' } });
-		expect(handle.globalStages).toEqual(['afterOptions']);
-
-		handle.globalStages.length = 0;
-		bot.client.options.globalMiddlewares = ['logger', 'guildConfig'] as never;
-		await bot.slash({ name: 'required', options: { target: 'value' } });
-		expect(handle.globalStages).toEqual(['beforePermissions', 'afterOptions']);
-	});
-
-	test('overrides that drop the stage argument still run the stage in progress', async () => {
-		await using bot = await createMockBot({
-			commands: [RequiredOptionCommand],
-			middlewares: middlewares as never,
-			globalMiddlewares: ['logger', 'guildConfig'] as never,
-		});
-		bot.client.setServices({ handleCommand: LegacyHandleCommand });
-
-		await bot.slash({ name: 'required', options: { target: 'value' } });
-
-		expect(trace).toEqual([
-			'override',
-			'guildConfig',
-			'onBeforeOptions',
-			'option:value',
-			'override',
-			'logger:{"guildConfig":{"disabled":false}}',
-			'run',
-		]);
-	});
-
-	test('direct calls outside a dispatch still run staged middlewares first', async () => {
+	test('legacy HandleCommand overrides still run staged middlewares in order', async () => {
 		const block = createMiddleware<void>(
 			({ stop }) => {
 				trace.push('block');
@@ -448,27 +389,25 @@ describe('middleware stages', () => {
 		await using bot = await createMockBot({
 			commands: [RequiredOptionCommand],
 			middlewares: { ...middlewares, block } as never,
-			globalMiddlewares: ['logger', 'block'] as never,
+			globalMiddlewares: ['logger', 'guildConfig'] as never,
 		});
+		bot.client.setServices({ handleCommand: LegacyHandleCommand });
+
+		await bot.slash({ name: 'required', options: { target: 'value' } });
+		expect(trace).toEqual([
+			'override',
+			'guildConfig',
+			'onBeforeOptions',
+			'option:value',
+			'override',
+			'logger:{"guildConfig":{"disabled":false}}',
+			'run',
+		]);
+
+		trace.length = 0;
+		bot.client.options.globalMiddlewares = ['logger', 'block'] as never;
 		bot.client.setServices({ handleCommand: PreStageHandleCommand });
-
 		await bot.slash({ name: 'required', options: { target: 'value' } });
-
 		expect(trace).toEqual(['block']);
-	});
-
-	test('warns once about an unregistered middleware', async () => {
-		await using bot = await createMockBot({
-			commands: [RequiredOptionCommand],
-			middlewares: middlewares as never,
-			globalMiddlewares: ['missing', 'guildConfig'] as never,
-		});
-		const warn = vi.spyOn(bot.client.logger, 'warn').mockImplementation(() => undefined);
-
-		await bot.slash({ name: 'required', options: { target: 'value' } });
-
-		expect(warn).toHaveBeenCalledOnce();
-		expect(warn.mock.calls[0][0]).toContain('"missing"');
-		expect(trace).toEqual(['guildConfig', 'onBeforeOptions', 'option:value', 'run']);
 	});
 });

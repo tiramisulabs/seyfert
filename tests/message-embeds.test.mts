@@ -97,11 +97,11 @@ describe('message embed body serialization', () => {
 		expect(interactionBody.attachments).toEqual(expected);
 	});
 
-	test('serializes received embeds in channel message bodies', async () => {
+	test('serializes received embeds in channel and interaction message bodies', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild();
 		const channel = world.registerChannel(guild.id);
-		await using bot = await createMockBot({ world });
+		await using bot = await createMockBot({ commands: [ForwardEmbedsCommand], world });
 
 		await bot.client.messages.write(channel.id, {
 			embeds: forwardedEmbeds(new InMessageEmbed(channelEmbedData)),
@@ -111,13 +111,8 @@ describe('message embed body serialization', () => {
 		expect(action).toMatchObject({ params: { channelId: channel.id } });
 		expect(action?.body?.embeds).toEqual([{ title: 'Builder', fields: [] }, { title: 'Raw' }, channelEmbedData]);
 		expect(action?.body?.embeds).not.toContainEqual({ data: channelEmbedData });
-	});
-
-	test('serializes received embeds in interaction message bodies', async () => {
-		await using bot = await createMockBot({ commands: [ForwardEmbedsCommand] });
 
 		const result = await bot.slash({ name: 'forward-embeds' });
-
 		expect(result.embeds).toEqual([{ title: 'Builder', fields: [] }, { title: 'Raw' }, interactionEmbedData]);
 		expect(result.embeds).not.toContainEqual({ data: interactionEmbedData });
 	});

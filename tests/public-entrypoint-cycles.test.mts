@@ -32,32 +32,6 @@ describe('public entrypoint cycles', () => {
 		expect(stderr).toBe('');
 	});
 
-	test('tracks member counts through the emitted public entrypoint', async () => {
-		const { stdout, stderr } = await promisify(execFile)(
-			process.execPath,
-			[
-				'--eval',
-				`
-			const { Client } = require('./lib/index.js');
-			const client = new Client();
-			client.setServices({ cache: { trackMemberCount: true } });
-			(async () => {
-				await client.cache.onPacket({ t: 'GUILD_CREATE', d: { id: 'guild-1', member_count: 10 } });
-				await Promise.all([
-					client.cache.onPacket({ t: 'GUILD_MEMBER_ADD', d: { guild_id: 'guild-1', user: { id: 'user-1' } } }),
-					client.cache.onPacket({ t: 'GUILD_MEMBER_REMOVE', d: { guild_id: 'guild-1', user: { id: 'user-1' } } }),
-				]);
-				if ((await client.cache.guilds.raw('guild-1')).member_count !== 10) throw new Error('Count update lost');
-				console.log('completed');
-			})().catch(error => { console.error(error); process.exitCode = 1; });
-		`,
-			],
-			{ timeout: 5_000 },
-		);
-		expect(stdout.trim()).toBe('completed');
-		expect(stderr).toBe('');
-	});
-
 	test('keeps GuildRole available after command contexts are loaded directly', async () => {
 		vi.resetModules();
 

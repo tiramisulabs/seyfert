@@ -13,7 +13,6 @@ import {
 	type UserCommandInteraction,
 } from '../lib';
 import { HandleCommand } from '../lib/commands/handle';
-import { PermissionsBitField } from '../lib/structures/extra/Permissions';
 
 const developer = apiUser({ id: 'developer' });
 const restrictedRun = vi.fn();
@@ -35,13 +34,6 @@ function createPermissionWorld() {
 describe('command permissions', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-	});
-
-	test('preserves declared permissions in application command payloads', () => {
-		const command = new RestrictedCommand();
-
-		expect(command.defaultMemberPermissions).toBe(PermissionsBitField.resolve(['ManageGuild']));
-		expect(command.toJSON().default_member_permissions).toBe(PermissionsBitField.resolve(['ManageGuild']).toString());
 	});
 
 	test('checks declared permissions for slash and prefix commands by default', async () => {

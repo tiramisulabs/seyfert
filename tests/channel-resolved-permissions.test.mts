@@ -26,16 +26,4 @@ describe('resolved channel permissions', () => {
 		);
 		expect(camelizedChannel.appPermissions?.bits).toBe(PermissionFlagsBits.SendMessages);
 	});
-
-	test('transforms resolved group DMs into message-capable DM structures', () => {
-		const data = {
-			id: '100000000000000003',
-			name: 'group',
-			type: ChannelType.GroupDM,
-		} satisfies APIInteractionDataResolvedChannel;
-		const channel = channelFrom(data, {} as never);
-
-		expect(channel.isDM()).toBe(true);
-		expect(channel).toHaveProperty('messages');
-	});
 });

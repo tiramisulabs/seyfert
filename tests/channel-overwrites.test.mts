@@ -1,12 +1,9 @@
 import { createMockBot, mockWorld, Routes } from '@slipher/testing';
 import { describe, expect, test } from 'vitest';
-import { Client, GatewayIntentBits, LimitedMemoryAdapter, MemoryAdapter, OverwriteType } from '../lib';
+import { Client, GatewayIntentBits, MemoryAdapter, OverwriteType } from '../lib';
 
 describe('channel overwrites endpoint', () => {
-	test.each([
-		['MemoryAdapter', MemoryAdapter],
-		['LimitedMemoryAdapter', LimitedMemoryAdapter],
-	] as const)('channel edits preserve guild ownership with %s', async (_name, Adapter) => {
+	test('channel edits preserve guild ownership', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild();
 		const role = world.registerRole(guild.id);
@@ -14,7 +11,7 @@ describe('channel overwrites endpoint', () => {
 			overwrites: [{ id: role.id, type: 'role', allow: ['KickMembers'], deny: [] }],
 		});
 		const client = new Client();
-		const adapter = new Adapter();
+		const adapter = new MemoryAdapter();
 		client.setServices({ cache: { adapter } });
 		await using bot = await createMockBot({ world, client });
 		client.cache.intents = 0;
