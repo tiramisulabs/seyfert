@@ -39,17 +39,14 @@ import type {
 	RESTPatchAPIGuildMemberJSONBody,
 	RESTPutAPIGuildMemberJSONBody,
 } from '../types';
-import { defineLazyProperties } from './extra/lazy';
 import { PermissionsBitField } from './extra/Permissions';
 import { GuildRole } from './GuildRole';
 
 export interface BaseGuildMember extends DiscordBase, ObjectToLower<Omit<APIGuildMember, 'user' | 'roles'>> {}
 export class BaseGuildMember extends DiscordBase {
-	/** @internal */
-	_roles: string[];
+	private _roles: string[];
 	joinedTimestamp?: number;
 	communicationDisabledUntilTimestamp?: number | null;
-	declare roles: ReturnType<typeof memberRoles>;
 	constructor(
 		client: UsingClient,
 		data: GuildMemberData,
@@ -57,8 +54,8 @@ export class BaseGuildMember extends DiscordBase {
 		/** the choosen guild id */
 		readonly guildId: string,
 	) {
-		super(client, data as GuildMemberData & { id: string });
-		this.id = id;
+		const { roles, ...dataN } = data;
+		super(client, { ...dataN, id });
 		this._roles = data.roles;
 		this.patch(data);
 	}
@@ -134,6 +131,10 @@ export class BaseGuildMember extends DiscordBase {
 		}
 	}
 
+	get roles() {
+		return memberRoles(this, this._roles);
+	}
+
 	static methods({ client, guildId }: MethodContext<{ guildId: string }>) {
 		return {
 			resolve: (resolve: GuildMemberResolvable): Promise<GuildMemberStructure | undefined> =>
@@ -163,34 +164,27 @@ export class BaseGuildMember extends DiscordBase {
 	}
 }
 
-function memberRoles(member: BaseGuildMember) {
-	const keys = Object.freeze(member._roles.concat(member.guildId)) as readonly string[];
+function memberRoles(member: BaseGuildMember, roles: string[]) {
+	const keys = Object.freeze(roles.concat(member.guildId)) as readonly string[];
 	const rolesApi = {
 		keys,
 		list: (force = false): Promise<GuildRoleStructure[]> =>
-			member.client.roles.list(member.guildId, force).then(roles => {
-				const allowed = member.roles.keys;
-				return roles.filter(role => allowed.includes(role.id));
-			}),
+			member.client.roles.list(member.guildId, force).then(roles => roles.filter(role => keys.includes(role.id))),
 		add: (id: string) => member.client.members.addRole(member.guildId, member.id, id),
 		remove: (id: string) => member.client.members.removeRole(member.guildId, member.id, id),
 		permissions: (force = false) =>
-			member.roles.list(force).then(roles => {
+			rolesApi.list(force).then(roles => {
 				let bits = 0n;
 				for (let i = 0; i < roles.length; i++) bits |= BigInt(roles[i]!.permissions.bits);
 				return new PermissionsBitField(bits);
 			}),
 		sorted: (force = false): Promise<GuildRoleStructure[]> =>
-			member.roles.list(force).then(roles => roles.sort((a, b) => GuildRole.comparePositions(b, a))),
+			rolesApi.list(force).then(roles => roles.sort((a, b) => GuildRole.comparePositions(b, a))),
 		highest: (force = false): Promise<GuildRoleStructure | undefined> =>
-			member.roles.sorted(force).then(roles => roles.at(0)),
+			rolesApi.sorted(force).then(roles => roles.at(0)),
 	};
 	return rolesApi;
 }
-
-defineLazyProperties(BaseGuildMember, {
-	roles: memberRoles,
-});
 
 export interface GuildMember extends ObjectToLower<Omit<APIGuildMember, 'user' | 'roles'>> {}
 /**

@@ -8,6 +8,7 @@ import {
 	isDirectMemoryBulkGet,
 	isDirectMemoryGet,
 	isDirectMemoryValues,
+	usesDefaultKeys,
 } from './read';
 
 export class GuildBasedResource<T = any, S = any> {
@@ -49,7 +50,7 @@ export class GuildBasedResource<T = any, S = any> {
 	get(id: string, guild: string): ReturnCache<(T & { guild_id: string }) | undefined> {
 		const adapter = this.adapter;
 		const ns = this.namespace;
-		if (isDirectMemoryGet(adapter) && ns.indexOf('.') === -1) {
+		if (isDirectMemoryGet(adapter) && usesDefaultKeys(this, 'hashGuildId', GuildBasedResource.prototype.hashGuildId)) {
 			const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : `${guild}.${id}`;
 			return adapter.readEntry(ns, bucketKey);
 		}
@@ -60,7 +61,10 @@ export class GuildBasedResource<T = any, S = any> {
 		const adapter = this.adapter;
 		const ns = this.namespace;
 		const len = ids.length;
-		if (isDirectMemoryBulkGet(adapter) && ns.indexOf('.') === -1) {
+		if (
+			isDirectMemoryBulkGet(adapter) &&
+			usesDefaultKeys(this, 'hashGuildId', GuildBasedResource.prototype.hashGuildId)
+		) {
 			const result: (T & { guild_id: string })[] = [];
 			for (let i = 0; i < len; i++) {
 				const id = ids[i]!;
@@ -102,7 +106,10 @@ export class GuildBasedResource<T = any, S = any> {
 	values(guild: '*' | (string & {})): ReturnCache<(T & { guild_id: string })[]> {
 		if (guild === '*') return this.adapter.scan(this.hashGuildId(guild, '*')) as any[];
 		const adapter = this.adapter;
-		if (isDirectMemoryValues(adapter)) {
+		if (
+			isDirectMemoryValues(adapter) &&
+			usesDefaultKeys(this, 'hashGuildId', GuildBasedResource.prototype.hashGuildId)
+		) {
 			return adapter.values(this.hashId(guild)) as (T & { guild_id: string })[];
 		}
 		const rel = adapter.getToRelationship(this.hashId(guild));

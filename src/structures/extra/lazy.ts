@@ -3,13 +3,15 @@ const LAZY_KEYS = Symbol('seyfert.lazyKeys');
 type LazyFactories<T> = { [K in keyof T as T[K] extends (...args: any[]) => any ? never : K]?: (self: T) => T[K] };
 
 function ownValue(target: object, key: PropertyKey, value: unknown) {
-	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+	Object.defineProperty(target, key, { value, writable: true, enumerable: false, configurable: true });
 	return value;
 }
 
 /**
  * Builds each property on first access and stores it on the instance, so a structure only pays for the method
- * namespaces it uses. Assigning the property replaces it, like a plain field.
+ * namespaces it uses. The stored value is not enumerable, so `Object.keys` and `JSON.stringify` do not depend on
+ * whether it was read. Assigning the property replaces the value.
+ * Reads through a prototype or a non-extensible instance build a fresh value without storing it.
  * `__patchThis` skips these keys, so payload fields with the same name never shadow them.
  * @internal
  */
@@ -23,7 +25,9 @@ export function defineLazyProperties<T extends object>(
 		keys.add(key);
 		Object.defineProperty(prototype, key, {
 			get(this: T) {
-				return ownValue(this, key, factory(this));
+				const value = factory(this);
+				if (Object.hasOwn(this, 'constructor') || !Object.isExtensible(this)) return value;
+				return ownValue(this, key, value);
 			},
 			set(this: T, value: unknown) {
 				ownValue(this, key, value);

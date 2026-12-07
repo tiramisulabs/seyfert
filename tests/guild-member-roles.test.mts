@@ -34,25 +34,16 @@ const deferred = <T,>() => {
 };
 
 describe('GuildMember roles', () => {
-	test('roles namespace is lazy, memoized per instance, assignable, and computes combined permissions', async () => {
+	test('roles keys include the guild and permissions combine every listed role', async () => {
 		const everyoneRole = { id: guildId, position: 0, permissions: { bits: PermissionFlagsBits.ViewChannel } };
 		const targetRole = { id: targetRoleId, position: 10, permissions: { bits: PermissionFlagsBits.SendMessages } };
 		const list = vi.fn().mockResolvedValue([everyoneRole, targetRole]);
 		const client = { roles: { list } } as any;
 		const member = createMember(client, targetId, [targetRoleId]);
 
-		expect(Object.hasOwn(member, 'roles')).toBe(false);
-		expect(Array.isArray(member.roles)).toBe(false);
-		expect(member.roles).toBe(member.roles);
-		expect(Object.hasOwn(member, 'roles')).toBe(true);
 		expect(member.roles.keys).toEqual([targetRoleId, guildId]);
-
 		const perms = await member.roles.permissions();
 		expect(perms.bits).toBe(PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages);
-
-		const customRoles = { ...member.roles };
-		member.roles = customRoles;
-		expect(member.roles).toBe(customRoles);
 	});
 
 	test('highest resolves undefined when a partial role list omits the member role', async () => {

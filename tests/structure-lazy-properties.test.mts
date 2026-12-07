@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
-import { ChannelType, channelFrom, Guild, type StageChannel, type TextGuildChannel, type VoiceChannel } from '../lib';
+import { ChannelType, channelFrom, Guild, type StageChannel, type TextGuildChannel, type VoiceChannel } from '../src';
 import { toCamelCase, toSnakeCase } from '../src/common/it/utils';
 
 const guildId = '100000000000000001';
@@ -61,7 +61,6 @@ describe('lazy structure properties', () => {
 		const replacement = { list: () => Promise.resolve('replaced') } as unknown as typeof first.invites;
 		first.invites = replacement;
 		expect(first.invites).toBe(replacement);
-		expect(Object.keys(first)).toContain('invites');
 	});
 
 	test('guild channels keep overwrite methods instead of the payload overwrites', () => {
@@ -85,12 +84,28 @@ describe('lazy structure properties', () => {
 		expect(typeof voice.messages.write).toBe('function');
 		expect(typeof stage.stage.fetch).toBe('function');
 		expect(typeof stage.setTopic).toBe('function');
-		expect(Object.hasOwn(voice, 'setBitrate')).toBe(false);
+		expect(text.messages).toBe(text.messages);
+	});
 
-		const untouched = channelFrom(textChannelPayload() as never, {} as never) as TextGuildChannel;
-		expect(Object.hasOwn(untouched, 'messages')).toBe(false);
-		expect(untouched.messages).toBe(untouched.messages);
-		expect(Object.hasOwn(untouched, 'messages')).toBe(true);
+	test('reading a namespace does not change what the structure serializes to', () => {
+		const guild = new Guild({} as never, guildPayload() as never);
+		const before = JSON.stringify(guild, (key, value) => (key === 'client' ? undefined : value));
+
+		guild.roles.list;
+		guild.channels.list;
+
+		expect(JSON.stringify(guild, (key, value) => (key === 'client' ? undefined : value))).toBe(before);
+		expect(Object.keys(guild)).not.toContain('roles');
+	});
+
+	test('a namespace read through the prototype or a frozen instance leaves other instances working', async () => {
+		const list = vi.fn((id: string) => Promise.resolve(id));
+		const client = { invites: { guilds: { list } } } as never;
+		void (Guild.prototype as Guild).invites;
+		const frozen = Object.freeze(new Guild(client, guildPayload() as never));
+
+		await expect(frozen.invites.list()).resolves.toBe(guildId);
+		await expect(new Guild(client, guildPayload() as never).invites.list()).resolves.toBe(guildId);
 	});
 });
 

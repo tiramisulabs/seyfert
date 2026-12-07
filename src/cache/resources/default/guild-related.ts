@@ -9,6 +9,7 @@ import {
 	isDirectMemoryGet,
 	isDirectMemoryValues,
 	prefixNamespaceIds,
+	usesDefaultKeys,
 } from './read';
 
 export class GuildRelatedResource<T = any, S = any> {
@@ -49,7 +50,7 @@ export class GuildRelatedResource<T = any, S = any> {
 	get(id: string): ReturnCache<(T & { guild_id: string }) | undefined> {
 		const adapter = this.adapter;
 		const ns = this.namespace;
-		if (isDirectMemoryGet(adapter) && ns.indexOf('.') === -1) {
+		if (isDirectMemoryGet(adapter) && usesDefaultKeys(this, 'hashId', GuildRelatedResource.prototype.hashId)) {
 			const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id;
 			return adapter.readEntry(ns, bucketKey);
 		}
@@ -60,7 +61,7 @@ export class GuildRelatedResource<T = any, S = any> {
 		const adapter = this.adapter;
 		const ns = this.namespace;
 		const len = ids.length;
-		if (isDirectMemoryBulkGet(adapter) && ns.indexOf('.') === -1) {
+		if (isDirectMemoryBulkGet(adapter) && usesDefaultKeys(this, 'hashId', GuildRelatedResource.prototype.hashId)) {
 			const result: (T & { guild_id: string })[] = [];
 			for (let i = 0; i < len; i++) {
 				const id = ids[i]!;

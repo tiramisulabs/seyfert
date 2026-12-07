@@ -20,6 +20,8 @@ import {
 	MemoryAdapter,
 	PresenceUpdateStatus,
 } from '../src/index';
+import { Bans } from '../src/cache/resources/bans';
+import { Users } from '../src/cache/resources/users';
 import type { Adapter, APIUser, DisabledCache, PresenceUpdateReceiveStatus } from '../src/index';
 import { BaseClient } from '../src/client/base';
 import { PRESENCE_UPDATE } from '../src/events/hooks/presence';
@@ -806,6 +808,34 @@ describe('limited memory cache adapter ownership', () => {
 		rejectDecode = true;
 		adapter.remove('message.message-1');
 		assert.equal(adapter.contains('message.channel-1', 'message-1'), false);
+	});
+
+	test('reads honor a resource that overrides how it keys entries', async () => {
+		class PrefixedUsers extends Users {
+			override hashId(id: string) {
+				return `${this.namespace}.custom-${id}`;
+			}
+		}
+		class PrefixedBans extends Bans {
+			override hashGuildId(guild: string, id: string) {
+				return `${this.namespace}.${guild}.custom-${id}`;
+			}
+		}
+		const client: any = {};
+		const cache = new Cache(0, new MemoryAdapter(), {}, client);
+		client.cache = cache;
+		cache.users = new PrefixedUsers(cache, client);
+		cache.bans = new PrefixedBans(cache, client);
+		const user = apiUser({ id: 'user-1', username: 'socram' });
+
+		await cache.users.set(CacheFrom.Rest, user.id, user);
+		await cache.bans.set(CacheFrom.Rest, user.id, 'guild-1', { user, reason: 'spam' });
+
+		assert.equal((await cache.users.get(user.id))?.username, 'socram');
+		assert.deepEqual(await cache.users.bulkRaw([user.id]), [user]);
+		assert.equal((await cache.bans.get(user.id, 'guild-1'))?.reason, 'spam');
+		assert.equal((await cache.bans.bulk([user.id], 'guild-1')).length, 1);
+		assert.equal((await cache.bans.values('guild-1')).length, 1);
 	});
 
 	test('message cache stores authors so transformed messages can be read back', async () => {

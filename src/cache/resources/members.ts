@@ -3,7 +3,7 @@ import { type GuildMemberStructure, Transformers } from '../../client/transforme
 import type { UsingClient } from '../../commands';
 import type { APIGuildMember, APIUser } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
-import { isDirectMemoryBulkGet } from './default/read';
+import { isDirectMemoryBulkGet, usesDefaultKeys } from './default/read';
 import { Users } from './users';
 
 const defaultUsersBulkRaw = Users.prototype.bulkRaw;
@@ -44,7 +44,7 @@ function hydrateMembers(
 	if (
 		isDirectMemoryBulkGet(userAdapter) &&
 		usersResource.bulkRaw === defaultUsersBulkRaw &&
-		userNs.indexOf('.') === -1
+		usesDefaultKeys(usersResource, 'hashId', Users.prototype.hashId)
 	) {
 		const client = resource.client;
 		const result: GuildMemberStructure[] = [];

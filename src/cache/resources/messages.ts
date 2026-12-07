@@ -3,7 +3,8 @@ import { type MessageStructure, Transformers } from '../../client/transformers';
 import type { UsingClient } from '../../commands';
 import type { APIMessage, APIUser } from '../../types';
 import { GuildRelatedResource } from './default/guild-related';
-import { isDirectMemoryBulkGet, isDirectMemoryGet } from './default/read';
+import { isDirectMemoryBulkGet, isDirectMemoryGet, usesDefaultKeys } from './default/read';
+import { Users } from './users';
 
 function joinMessagesAndUsers(
 	client: UsingClient,
@@ -32,7 +33,7 @@ function hydrateMessages(resource: Messages, messages: APIMessageResource[]): Re
 
 	const adapter = resource.adapter;
 	const userNs = usersResource.namespace;
-	if (isDirectMemoryBulkGet(adapter) && userNs.indexOf('.') === -1) {
+	if (isDirectMemoryBulkGet(adapter) && usesDefaultKeys(usersResource, 'hashId', Users.prototype.hashId)) {
 		const client = resource.client;
 		const result: MessageStructure[] = [];
 		for (let i = 0; i < len; i++) {
@@ -96,7 +97,7 @@ export class Messages extends GuildRelatedResource<any, MessageData> {
 		const adapter = this.cache.adapter;
 		const userNs = usersResource.namespace;
 		const rawUser = (
-			isDirectMemoryGet(adapter) && userNs.indexOf('.') === -1
+			isDirectMemoryGet(adapter) && usesDefaultKeys(usersResource, 'hashId', Users.prototype.hashId)
 				? adapter.readEntry(userNs, raw.user_id)
 				: adapter.get(usersResource.hashId(raw.user_id))
 		) as APIUser | undefined | Promise<APIUser | undefined>;

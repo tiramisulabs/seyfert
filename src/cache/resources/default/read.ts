@@ -27,6 +27,18 @@ export function isDirectMemoryValues(adapter: Adapter): adapter is MemoryAdapter
 	);
 }
 
+/**
+ * True when the resource keeps the stock `${namespace}.${id}` keys, so its MemoryAdapter bucket key is the id itself.
+ * A subclass that overrides the key method, or a dotted namespace, takes the generic path.
+ */
+export function usesDefaultKeys<R extends { namespace: string }, K extends keyof R>(
+	resource: R,
+	method: K,
+	stock: R[K],
+) {
+	return resource[method] === stock && resource.namespace.indexOf('.') === -1;
+}
+
 export function nullToUndefined<T>(data: T | null | undefined): T | undefined {
 	return data ?? undefined;
 }
