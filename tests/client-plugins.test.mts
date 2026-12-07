@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { createPlugin, GatewayIntentBits } from '../src';
 import { Client, type ClientOptions } from '../src/client/client';
 import { type AnySeyfertPlugin, runContextScopes, type SeyfertPlugin } from '../src/client/plugins';
 import { resolveClientPlugins } from '../src/client/plugins/runtime';
@@ -19,7 +20,42 @@ function createClient<const TPlugins extends readonly AnySeyfertPlugin[] = reado
 	} as ClientOptions);
 }
 
+class RecordingClient extends Client {
+	executeOptions?: { token?: string; intents?: number };
+
+	protected async execute(options: { token?: string; intents?: number } = {}) {
+		this.executeOptions = options;
+	}
+
+	async loadEvents() {}
+}
+
+function createRecordingClient<const TPlugins extends readonly AnySeyfertPlugin[] = readonly []>(
+	options: ClientOptions<TPlugins> = {},
+) {
+	const client = new RecordingClient({
+		getRC: async () => ({ ...runtimeConfig(), intents: 0 }),
+		...options,
+	} as ClientOptions);
+	(client as unknown as { gateway: unknown }).gateway = {};
+	return client;
+}
+
 describe('client plugins', () => {
+	test('passes normalized start option intents to execute', async () => {
+		const plugin = createPlugin({
+			name: 'execute-intents',
+			register(api) {
+				api.gateway.addIntents('GuildMembers');
+			},
+		});
+		const client = createRecordingClient({ plugins: [plugin] });
+
+		await client.start({ connection: { intents: ['Guilds'] } });
+
+		expect(client.executeOptions?.intents).toBe(GatewayIntentBits.Guilds | GatewayIntentBits.GuildMembers);
+	});
+
 	test('preserves base context and global middlewares before plugin and user options', () => {
 		const plugin: SeyfertPlugin = {
 			name: 'plugin',
@@ -168,11 +204,16 @@ describe('client plugins', () => {
 			expect(calls).toEqual(['plugin']);
 		} finally {
 			releaseSetup();
-			const settled = await Promise.allSettled(starts);
-			expect(settled.every(result => result.status === 'rejected')).toBe(true);
+			await Promise.allSettled(starts);
 		}
+		for (const start of starts) await expect(start).rejects.toThrow(/plugin.*setup|setup.*plugin/);
 
-		await expect(client.start({ token: 'header.payload.signature' }, false)).resolves.toBeUndefined();
+		await expect(
+			Promise.all([
+				client.start({ token: 'header.payload.signature' }, false),
+				client.start({ token: 'header.payload.signature' }, false),
+			]),
+		).resolves.toEqual([undefined, undefined]);
 		expect(calls).toEqual(['plugin', 'plugin']);
 	});
 });

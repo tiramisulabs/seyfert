@@ -225,4 +225,12 @@ describe('gateway send chokepoints', () => {
 		await expect(failingManager.send({ op: GatewayOpcodes.Heartbeat, d: null }, 0)).rejects.toBe(transportError);
 		expect(failingManager.promises).toHaveLength(0);
 	});
+
+	test('WorkerManager.start respects an explicit zero intents option', async () => {
+		const { manager } = createWorkerManager({ intents: 0 });
+
+		await manager.start();
+
+		expect(manager.options.intents).toBe(0);
+	});
 });

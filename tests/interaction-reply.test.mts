@@ -88,20 +88,24 @@ describe('interaction reply state', () => {
 			);
 
 			const initialReply = interaction.write({ content: 'initial' });
+			const activeReply = useConstructorReply ? __reply : restReply;
 
-			expect(useConstructorReply ? __reply : restReply).toHaveBeenCalledTimes(1);
+			expect(activeReply).toHaveBeenCalledTimes(1);
 			if (useConstructorReply) expect(restReply).not.toHaveBeenCalled();
 			expect(interaction.replied).toBeUndefined();
 
 			const edit = interaction.editOrReply({ content: 'edited' }, true);
 			await Promise.resolve();
 			expect(editMessage).not.toHaveBeenCalled();
+			expect(activeReply).toHaveBeenCalledTimes(1);
 
 			pendingReply.resolve(undefined);
 
 			await expect(initialReply).resolves.toBeUndefined();
 			await expect(edit).resolves.toBe(editedMessage);
 			expect(interaction.replied).toBe(true);
+			expect(activeReply).toHaveBeenCalledTimes(1);
+			if (useConstructorReply) expect(restReply).not.toHaveBeenCalled();
 			expect(editMessage).toHaveBeenCalledTimes(1);
 			expect(editMessage).toHaveBeenCalledWith(
 				interaction.token,

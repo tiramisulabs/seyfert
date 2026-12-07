@@ -228,6 +228,17 @@ const greeting = ctx.t.greeting("world").get();
 void reply;
 void greeting;
 `,
+			// Only reads ctx.t, so the locale type is resolved before anything touches ctx.client.
+			'circular/locale.ts': `import type { CommandContext } from "seyfert";
+import { campaignAutocomplete } from "./client-utils";
+
+void campaignAutocomplete;
+declare const ctx: CommandContext;
+const reply = ctx.t.commands.ping.content.get();
+const greeting = ctx.t.greeting("world").get();
+void reply;
+void greeting;
+`,
 			'invalid/start.ts': `import type { BaseClient } from "seyfert/lib/client/base";
 
 declare module "seyfert" {
@@ -322,6 +333,7 @@ ctx.client.messages.write("123", { content: "ok" });
 			'mw-base/command.ts',
 			'mw-base/completions.ts',
 			'mw-guild/command.ts',
+			'circular/locale.ts',
 		];
 
 		sharedSnapshot = await api.createSnapshot({
@@ -340,7 +352,7 @@ ctx.client.messages.write("123", { content: "ok" });
 		await api?.[Symbol.asyncDispose]();
 	});
 
-	test('keeps ctx.client and ctx.t typed while resolving circular consumer module augmentation', async () => {
+	test('keeps ctx.client typed while resolving circular consumer module augmentation', async () => {
 		const program = programs[0];
 		const checker = program.getProject().checker;
 		const sourceFile = await program.getSourceFile(file('circular/command.ts'));
@@ -351,6 +363,16 @@ ctx.client.messages.write("123", { content: "ok" });
 		expect(clientTypes[0]?.text).toBe('UsingClient');
 		expect(clientTypes[0]?.isAny).toBe(false);
 
+		expect(await program.getSemanticDiagnostics()).toHaveLength(0);
+	});
+
+	test('keeps ctx.t typed while resolving circular consumer module augmentation', async () => {
+		const program = programs[10];
+		const checker = program.getProject().checker;
+		const sourceFile = await program.getSourceFile(file('circular/locale.ts'));
+		if (!sourceFile) throw new Error('Fixture locale source was not loaded');
+
+		// ctx.t must resolve to the registered locale proxy, not collapse to `{}` (untyped).
 		const localeTypes = await getPropertyTypesBeforeDiagnostics(sourceFile, checker, 't');
 		expect(localeTypes.length).toBeGreaterThanOrEqual(1);
 		for (const localeType of localeTypes) {

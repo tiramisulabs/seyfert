@@ -6,12 +6,10 @@ import { BaseResource } from '../src/cache/resources/default/base';
 import { Cache } from '../src';
 
 describe('public entrypoint cycles', () => {
-	test('keeps disabled tracking usable when async context support is unavailable', async () => {
-		const { stdout, stderr } = await promisify(execFile)(
-			process.execPath,
-			[
-				'--eval',
-				`
+	test('keeps disabled tracking usable without async context and tracks member counts through the emitted entrypoint', async () => {
+		const run = (script: string) => promisify(execFile)(process.execPath, ['--eval', script], { timeout: 5_000 });
+		const results = await Promise.all([
+			run(`
 			const Module = require('node:module');
 			const load = Module._load;
 			Module._load = function (id, ...args) {
@@ -24,12 +22,26 @@ describe('public entrypoint cycles', () => {
 				if ((await client.cache.guilds.raw('guild-1')).member_count !== 10) throw new Error('Cache write lost');
 				console.log('completed');
 			}).catch(error => { console.error(error); process.exitCode = 1; });
-		`,
-			],
-			{ timeout: 5_000 },
-		);
-		expect(stdout.trim()).toBe('completed');
-		expect(stderr).toBe('');
+		`),
+			run(`
+			const { Client } = require('./lib/index.js');
+			const client = new Client();
+			client.setServices({ cache: { trackMemberCount: true } });
+			(async () => {
+				await client.cache.onPacket({ t: 'GUILD_CREATE', d: { id: 'guild-1', member_count: 10 } });
+				await Promise.all([
+					client.cache.onPacket({ t: 'GUILD_MEMBER_ADD', d: { guild_id: 'guild-1', user: { id: 'user-1' } } }),
+					client.cache.onPacket({ t: 'GUILD_MEMBER_REMOVE', d: { guild_id: 'guild-1', user: { id: 'user-1' } } }),
+				]);
+				if ((await client.cache.guilds.raw('guild-1')).member_count !== 10) throw new Error('Count update lost');
+				console.log('completed');
+			})().catch(error => { console.error(error); process.exitCode = 1; });
+		`),
+		]);
+		for (const { stdout, stderr } of results) {
+			expect(stdout.trim()).toBe('completed');
+			expect(stderr).toBe('');
+		}
 	});
 
 	test('keeps GuildRole available after command contexts are loaded directly', async () => {

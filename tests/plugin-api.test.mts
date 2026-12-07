@@ -324,6 +324,23 @@ describe('plugin api v3', () => {
 		await expect(badClient.start()).rejects.toThrow(/incompatible with handler kind "command"/);
 	});
 
+	test('omits vetoed plugin components and modals', async () => {
+		const plugin = createPlugin({
+			name: 'component-veto',
+			register(api) {
+				api.components.add(PluginButton);
+				api.modals.add(PluginModal);
+				api.handlers.transform(() => false, { kinds: ['component', 'modal'] });
+			},
+		});
+		const client = createBaseClient([plugin]);
+		client.loadComponents = async () => {};
+
+		await client.start();
+
+		expect(client.components.commands).toEqual([]);
+	});
+
 	test('allows global and guild-scoped variants with the same name and rejects command conflicts', async () => {
 		const plugin = createPlugin({
 			name: 'command-scope-identity',
@@ -631,6 +648,56 @@ describe('plugin api v3', () => {
 		expect(client.components.commands).toEqual([]);
 	});
 
+	test('omits vetoed file-loaded events without affecting later events', async () => {
+		const transformed: string[] = [];
+		const laterTransformer: string[] = [];
+		const vetoedEvent = { data: { name: 'messageCreate' }, run() {} };
+		const keptEvent = { data: { name: 'messageUpdate' }, run() {} };
+		const plugin = createPlugin({
+			name: 'event-veto',
+			register(api) {
+				api.handlers.transform(
+					event => {
+						const name = 'data' in event ? (event as typeof vetoedEvent).data.name : 'unknown';
+						transformed.push(name);
+						if (name === 'messageCreate') return false;
+						return undefined;
+					},
+					{ kinds: ['event'] },
+				);
+				api.handlers.transform(
+					event => {
+						if ('data' in event) laterTransformer.push((event as typeof keptEvent).data.name);
+					},
+					{ kinds: ['event'] },
+				);
+			},
+		});
+		const client = createGatewayClient([plugin]);
+		vi.spyOn(client.events as unknown as { getFiles: () => Promise<string[]> }, 'getFiles').mockResolvedValue([
+			'/events/events.js',
+		]);
+		vi.spyOn(
+			client.events as unknown as {
+				loadFilesK: () => Promise<{ name: string; path: string; file: { default: unknown[] } }[]>;
+			},
+			'loadFilesK',
+		).mockResolvedValue([
+			{
+				name: 'events.js',
+				path: '/events/events.js',
+				file: { default: [vetoedEvent, keptEvent] },
+			},
+		]);
+
+		await client.events.load('/events');
+
+		expect(transformed).toEqual(['messageCreate', 'messageUpdate']);
+		expect(laterTransformer).toEqual(['messageUpdate']);
+		expect(client.events.values.MESSAGE_CREATE).toBeUndefined();
+		expect(client.events.values.MESSAGE_UPDATE?.run).toBe(keptEvent.run);
+	});
+
 	test('reloads transformed event exports across veto, replacement, and renamed slots', async () => {
 		{
 			const transformed: string[] = [];
@@ -868,52 +935,64 @@ describe('plugin api v3', () => {
 		}
 	});
 
-	test('rejects the runner promise without logging for sync, async, and late post-next middleware failures', async () => {
-		const asyncError = new Error('async denied');
-		const lateError = new Error('auth failed late');
-		const lateAuth = Promise.withResolvers<void>();
-		const asyncReject = createMiddleware<void>(() => Promise.reject(asyncError));
-		const syncThrow = createMiddleware<void>(() => {
-			throw new Error('sync failed');
-		});
-		const asyncNext = createMiddleware<void>(async ({ next }) => {
-			await Promise.resolve();
-			next();
-		});
-		const auth = createMiddleware<void>(({ next }) => {
-			next();
-			return lateAuth.promise;
-		});
-		const audit = createMiddleware<void>(() => undefined);
-		const wrapper = createPlugin({
-			name: 'rejection-wrapper',
-			register(api) {
-				api.middlewares.wrap(async (invocation, run) => {
-					await run(invocation);
-				});
-			},
-		});
-		const logger = { error: vi.fn(), warn: vi.fn() };
-		const context = {
-			client: Object.assign(createBaseClient([wrapper]), {
-				middlewares: { asyncReject, syncThrow, asyncNext, auth, audit },
-				logger,
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
+	test.each([
+		['without', false],
+		['with', true],
+	] as const)(
+		'rejects the runner promise without logging for sync, async, and late post-next middleware failures %s a plugin wrapper',
+		async (_label, wrapped) => {
+			const asyncError = new Error('async denied');
+			const lateError = new Error('auth failed late');
+			const lateAuth = Promise.withResolvers<void>();
+			const asyncReject = createMiddleware<void>(() => Promise.reject(asyncError));
+			const syncThrow = createMiddleware<void>(() => {
+				throw new Error('sync failed');
+			});
+			const asyncNext = createMiddleware<void>(async ({ next }) => {
+				await Promise.resolve();
+				next();
+			});
+			const auth = createMiddleware<void>(({ next }) => {
+				next();
+				return lateAuth.promise;
+			});
+			const callbackNext = createMiddleware<void>(({ next }) => {
+				setTimeout(next, 0);
+			});
+			const audit = createMiddleware<void>(() => undefined);
+			const wrapper = createPlugin({
+				name: 'rejection-wrapper',
+				register(api) {
+					api.middlewares.wrap(async (invocation, run) => {
+						await run(invocation);
+					});
+				},
+			});
+			const logger = { error: vi.fn(), warn: vi.fn() };
+			const context = {
+				client: Object.assign(createBaseClient(wrapped ? [wrapper] : []), {
+					middlewares: { asyncReject, syncThrow, asyncNext, callbackNext, auth, audit },
+					logger,
+				}),
+				command: { name: 'secure' },
+				globalMetadata: {},
+				metadata: {},
+			} as never;
 
-		await expect(BaseCommand.__runMiddlewares(context, ['asyncReject' as never], false)).rejects.toBe(asyncError);
-		await expect(BaseCommand.__runMiddlewares(context, ['syncThrow' as never], false)).rejects.toThrow('sync failed');
-		await expect(
-			BaseCommand.__runMiddlewares(context, ['asyncNext' as never, 'syncThrow' as never], false),
-		).rejects.toThrow('sync failed');
-		const lateResult = BaseCommand.__runMiddlewares(context, ['auth' as never, 'audit' as never], false);
-		lateAuth.reject(lateError);
-		await expect(lateResult).rejects.toBe(lateError);
-		expect(logger.error).not.toHaveBeenCalled();
-	});
+			await expect(BaseCommand.__runMiddlewares(context, ['asyncReject' as never], false)).rejects.toBe(asyncError);
+			await expect(BaseCommand.__runMiddlewares(context, ['syncThrow' as never], false)).rejects.toThrow('sync failed');
+			await expect(
+				BaseCommand.__runMiddlewares(context, ['asyncNext' as never, 'syncThrow' as never], false),
+			).rejects.toThrow('sync failed');
+			await expect(
+				BaseCommand.__runMiddlewares(context, ['callbackNext' as never, 'syncThrow' as never], false),
+			).rejects.toThrow('sync failed');
+			const lateResult = BaseCommand.__runMiddlewares(context, ['auth' as never, 'audit' as never], false);
+			lateAuth.reject(lateError);
+			await expect(lateResult).rejects.toBe(lateError);
+			expect(logger.error).not.toHaveBeenCalled();
+		},
+	);
 
 	test('wraps bot and plugin middleware calls in order across contribution reloads', async () => {
 		const calls: string[] = [];
@@ -1428,7 +1507,9 @@ describe('plugin api v3', () => {
 	});
 
 	test('keeps payload hooks and guild order through forwarding overrides in client and worker ingress', async () => {
-		for (const kind of ['client', 'worker', 'resharded worker'] as const) {
+		for (const [kind, tracking] of (['client', 'worker', 'resharded worker'] as const).flatMap(kind =>
+			[false, true].map(tracking => [kind, tracking] as const),
+		)) {
 			let payloadCalls = 0;
 			const entered = Promise.withResolvers<void>();
 			const gate = Promise.withResolvers<void>();
@@ -1477,7 +1558,7 @@ describe('plugin api v3', () => {
 			}
 			const client = kind === 'client' ? new ForwardingClient(options) : new ForwardingWorker(options);
 			client.events = new ForwardingEvents(client);
-			client.setServices({ cache: { trackMemberCount: true } });
+			client.setServices({ cache: { trackMemberCount: tracking } });
 			let dispatch: (packet: GatewayDispatchPayload) => unknown;
 			if (client instanceof WorkerClient) {
 				setWorkerData(client);
@@ -1715,6 +1796,7 @@ describe('plugin api v3', () => {
 			expect.objectContaining({
 				phase: 'gateway.onDispatch',
 				code: 'gateway-dispatch-veto',
+				data: { shardId: 7, op: GatewayOpcodes.Dispatch, event: 'PLUGIN_TEST_EVENT' },
 			}),
 		]);
 	});

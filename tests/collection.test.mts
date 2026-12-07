@@ -80,14 +80,28 @@ describe('LimitedCollection', () => {
 			assert.doesNotThrow(() => disabled.set('ignored', 1, Number.NaN));
 			assert.equal(disabled.size, 0);
 
+			const negativeLimit = new LimitedCollection<string, number>({ limit: -1 });
+			negativeLimit.set('one', 1);
+			assert.equal(negativeLimit.size, 0);
+
+			const infiniteLimit = new LimitedCollection<string, number>({ limit: Number.POSITIVE_INFINITY });
+			infiniteLimit.set('one', 1);
+			assert.equal(infiniteLimit.size, 1);
+
 			const nonExpiring = new LimitedCollection<string, number>({ expire: Number.POSITIVE_INFINITY });
 			assert.throws(() => nonExpiring.set('invalid', 1, Number.NaN), TypeError);
 			assert.throws(() => nonExpiring.set('invalid', 1, 2_147_483_648), RangeError);
 			nonExpiring.set('default', 1);
 			nonExpiring.set('zero', 2, 0);
 			nonExpiring.set('negative', 3, -1);
-			nonExpiring.set('positive-inf', 4, Number.POSITIVE_INFINITY);
-			assert.equal(nonExpiring.size, 4);
+			nonExpiring.set('negative-inf', 4, Number.NEGATIVE_INFINITY);
+			nonExpiring.set('positive-inf', 5, Number.POSITIVE_INFINITY);
+			assert.equal(nonExpiring.size, 5);
+			for (const key of ['default', 'zero', 'negative', 'negative-inf', 'positive-inf']) {
+				assert.equal(nonExpiring.raw(key)?.expire, -1);
+				assert.equal(nonExpiring.raw(key)?.expireOn, -1);
+			}
+			assert.equal(nonExpiring.closer, undefined);
 			assert.equal(vi.getTimerCount(), 0);
 		});
 	});
@@ -266,5 +280,42 @@ describe('LimitedCollection', () => {
 			vi.advanceTimersByTime(121);
 			assert.equal(collection.has('replaced'), false);
 		});
+	});
+
+	test('iterates plain values and exposes raw metadata separately', () => {
+		const collection = new LimitedCollection<string, number>();
+
+		collection.set('one', 1);
+		collection.set('two', 2);
+
+		assert.deepEqual([...collection.values()], [1, 2]);
+		assert.deepEqual(
+			[...collection.entries()],
+			[
+				['one', 1],
+				['two', 2],
+			],
+		);
+		assert.deepEqual(
+			[...collection],
+			[
+				['one', 1],
+				['two', 2],
+			],
+		);
+		assert.deepEqual(
+			[...collection.rawValues()],
+			[
+				{ value: 1, expire: -1, expireOn: -1 },
+				{ value: 2, expire: -1, expireOn: -1 },
+			],
+		);
+		assert.deepEqual(
+			[...collection.rawEntries()],
+			[
+				['one', { value: 1, expire: -1, expireOn: -1 }],
+				['two', { value: 2, expire: -1, expireOn: -1 }],
+			],
+		);
 	});
 });

@@ -2,9 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { Client, Logger } from '../src';
+import { Client, Logger, WorkerClient } from '../src';
 import type { SeyfertPlugin } from '../src/client/plugins';
 import { LogLevels } from '../src/common';
+import type { WorkerData } from '../src/websocket';
 
 function runtimeConfig() {
 	return {
@@ -103,5 +104,39 @@ describe('client logger options', () => {
 		expect(client.logger.active).toBe(false);
 		expect(client.logger.level).toBe(LogLevels.Warn);
 		expect(client.logger.name).toBe('user');
+	});
+
+	test('worker start keeps captured logger instance and applies worker logger defaults', async () => {
+		const client = new WorkerClient({
+			getRC: runtimeConfig,
+			logger: {
+				active: false,
+				logLevel: LogLevels.Warn,
+			},
+			postMessage: () => undefined,
+		});
+		client.setWorkerData({
+			compress: false,
+			debug: false,
+			info: {} as WorkerData['info'],
+			intents: 0,
+			mode: 'custom',
+			path: '',
+			resharding: false,
+			shards: [],
+			token: 'header.payload.signature',
+			totalShards: 1,
+			totalWorkers: 1,
+			workerId: 7,
+			workerProxy: false,
+		});
+		const commandLogger = (client.commands as unknown as HandlerWithLogger).logger;
+
+		await client.start();
+
+		expect(client.logger).toBe(commandLogger);
+		expect(client.logger.active).toBe(false);
+		expect(client.logger.level).toBe(LogLevels.Warn);
+		expect(client.logger.name).toBe('[Worker #7]');
 	});
 });

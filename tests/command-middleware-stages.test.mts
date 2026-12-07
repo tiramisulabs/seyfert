@@ -410,4 +410,19 @@ describe('middleware stages', () => {
 		await bot.slash({ name: 'required', options: { target: 'value' } });
 		expect(trace).toEqual(['block']);
 	});
+
+	test('warns once about an unregistered middleware', async () => {
+		await using bot = await createMockBot({
+			commands: [RequiredOptionCommand],
+			middlewares: middlewares as never,
+			globalMiddlewares: ['missing', 'guildConfig'] as never,
+		});
+		const warn = vi.spyOn(bot.client.logger, 'warn').mockImplementation(() => undefined);
+
+		await bot.slash({ name: 'required', options: { target: 'value' } });
+
+		expect(warn).toHaveBeenCalledOnce();
+		expect(warn.mock.calls[0][0]).toContain('"missing"');
+		expect(trace).toEqual(['guildConfig', 'onBeforeOptions', 'option:value', 'run']);
+	});
 });
