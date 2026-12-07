@@ -1,8 +1,15 @@
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import { type AllChannels, channelFrom } from '../../structures';
 import type { APIChannel } from '../../types';
 import type { ReturnCache } from '../index';
 import { GuildRelatedResource } from './default/guild-related';
+
+function mapChannels(client: UsingClient, channels: APIChannel[]): AllChannels[] {
+	const len = channels.length;
+	const out = new Array<AllChannels>(len);
+	for (let i = 0; i < len; i++) out[i] = channelFrom(channels[i]!, client);
+	return out;
+}
 
 export class Channels extends GuildRelatedResource<any, APIChannel> {
 	namespace = 'channel';
@@ -20,9 +27,11 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override get(id: string): ReturnCache<AllChannels | undefined> {
-		return fakePromise(super.get(id)).then(rawChannel =>
-			rawChannel ? channelFrom(rawChannel, this.client) : undefined,
-		);
+		const raw = super.get(id);
+		if (raw instanceof Promise) {
+			return raw.then(rawChannel => (rawChannel ? channelFrom(rawChannel, this.client) : undefined)) as never;
+		}
+		return (raw ? channelFrom(raw, this.client) : undefined) as ReturnCache<AllChannels | undefined>;
 	}
 
 	raw(id: string): ReturnCache<Omit<APIChannel, 'permission_overwrites'> | undefined> {
@@ -30,9 +39,11 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override bulk(ids: string[]): ReturnCache<ReturnType<typeof channelFrom>[]> {
-		return fakePromise(super.bulk(ids)).then(channels =>
-			channels.map(rawChannel => channelFrom(rawChannel, this.client)),
-		);
+		const raw = super.bulk(ids);
+		if (raw instanceof Promise) {
+			return raw.then(channels => mapChannels(this.client, channels)) as never;
+		}
+		return mapChannels(this.client, raw) as ReturnCache<ReturnType<typeof channelFrom>[]>;
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<Omit<APIChannel, 'permission_overwrites'>[]> {
@@ -40,9 +51,11 @@ export class Channels extends GuildRelatedResource<any, APIChannel> {
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<ReturnType<typeof channelFrom>[]> {
-		return fakePromise(super.values(guild)).then(channels =>
-			channels.map(rawChannel => channelFrom(rawChannel, this.client)),
-		);
+		const raw = super.values(guild);
+		if (raw instanceof Promise) {
+			return raw.then(channels => mapChannels(this.client, channels)) as never;
+		}
+		return mapChannels(this.client, raw) as ReturnCache<ReturnType<typeof channelFrom>[]>;
 	}
 
 	valuesRaw(guild: string): ReturnCache<Omit<APIChannel, 'permission_overwrites'>[]> {

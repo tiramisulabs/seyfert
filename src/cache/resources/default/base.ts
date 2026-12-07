@@ -2,6 +2,14 @@ import type { UsingClient } from '../../../commands';
 import { fakePromise } from '../../../common/it/fake-promise';
 import type { GatewayIntentBits } from '../../../types';
 import type { Cache, CacheFrom, ReturnCache } from '../../index';
+import {
+	filterTruthy,
+	hasNamespacePrefix,
+	isDirectMemoryBulkGet,
+	isDirectMemoryGet,
+	nullToUndefined,
+	readDirectMemory,
+} from './read';
 
 export class BaseResource<T = any, S = any> {
 	namespace = 'base';
@@ -34,11 +42,43 @@ export class BaseResource<T = any, S = any> {
 	}
 
 	get(id: string): ReturnCache<T | undefined> {
-		return fakePromise(this.adapter.get(this.hashId(id))).then(data => data ?? undefined) as ReturnCache<T | undefined>;
+		const adapter = this.adapter;
+		const ns = this.namespace;
+		if (isDirectMemoryGet(adapter) && ns.indexOf('.') === -1) {
+			const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id;
+			const data = readDirectMemory(adapter, ns, bucketKey);
+			return (data ?? undefined) as ReturnCache<T | undefined>;
+		}
+		const data = adapter.get(this.hashId(id));
+		if (data instanceof Promise) return data.then(nullToUndefined) as never;
+		return (data ?? undefined) as ReturnCache<T | undefined>;
 	}
 
 	bulk(ids: string[]): ReturnCache<T[]> {
-		return fakePromise(this.adapter.bulkGet(ids.map(id => this.hashId(id)))).then(x => x.filter(y => y));
+		const adapter = this.adapter;
+		const ns = this.namespace;
+		const len = ids.length;
+		if (isDirectMemoryBulkGet(adapter) && ns.indexOf('.') === -1) {
+			const bucket = adapter.buckets.get(ns);
+			if (!bucket) return [] as ReturnCache<T[]>;
+			const options = adapter.options;
+			const result: T[] = [];
+			for (let i = 0; i < len; i++) {
+				const id = ids[i]!;
+				const bucketKey = hasNamespacePrefix(ns, id) ? id.slice(ns.length + 1) : id;
+				const data = bucket.get(bucketKey);
+				if (data !== undefined || bucket.has(bucketKey)) {
+					const decoded = options.decode(data!);
+					if (decoded) result.push(decoded as T);
+				}
+			}
+			return result as ReturnCache<T[]>;
+		}
+		const hashed = new Array<string>(len);
+		for (let i = 0; i < len; i++) hashed[i] = this.hashId(ids[i]!);
+		const raw = adapter.bulkGet(hashed);
+		if (raw instanceof Promise) return raw.then(filterTruthy) as never;
+		return filterTruthy(raw) as ReturnCache<T[]>;
 	}
 
 	set(from: CacheFrom, id: string, data: S) {
@@ -80,6 +120,7 @@ export class BaseResource<T = any, S = any> {
 	}
 
 	hashId(id: string) {
-		return id.startsWith(`${this.namespace}.`) ? id : `${this.namespace}.${id}`;
+		const ns = this.namespace;
+		return hasNamespacePrefix(ns, id) ? id : `${ns}.${id}`;
 	}
 }

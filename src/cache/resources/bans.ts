@@ -1,8 +1,18 @@
 import type { ReturnCache } from '../..';
 import { type GuildBanStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APIBan, GatewayGuildBanModifyDispatchData } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
+
+function mapBans(client: UsingClient, bans: any[], guild: string): GuildBanStructure[] {
+	const result: GuildBanStructure[] = [];
+	for (let i = 0; i < bans.length; i++) {
+		const rawBan = bans[i];
+		if (rawBan) result.push(Transformers.GuildBan(client, rawBan, guild === '*' ? (rawBan.guild_id ?? guild) : guild));
+	}
+	return result;
+}
+
 export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchData | APIBan> {
 	namespace = 'ban';
 
@@ -12,9 +22,13 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 	}
 
 	override get(id: string, guild: string): ReturnCache<GuildBanStructure | undefined> {
-		return fakePromise(super.get(id, guild)).then(rawBan =>
-			rawBan ? Transformers.GuildBan(this.client, rawBan, guild) : undefined,
-		);
+		const raw = super.get(id, guild);
+		if (raw instanceof Promise) {
+			return raw.then(rawBan => (rawBan ? Transformers.GuildBan(this.client, rawBan, guild) : undefined)) as never;
+		}
+		return (raw ? Transformers.GuildBan(this.client, raw, guild) : undefined) as ReturnCache<
+			GuildBanStructure | undefined
+		>;
 	}
 
 	raw(id: string, guild: string): ReturnCache<Omit<GatewayGuildBanModifyDispatchData | APIBan, 'user'> | undefined> {
@@ -22,13 +36,11 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 	}
 
 	override bulk(ids: string[], guild: string): ReturnCache<GuildBanStructure[]> {
-		return fakePromise(super.bulk(ids, guild)).then(bans =>
-			bans
-				.map(rawBan => {
-					return rawBan ? Transformers.GuildBan(this.client, rawBan, guild) : undefined;
-				})
-				.filter(x => x !== undefined),
-		);
+		const raw = super.bulk(ids, guild);
+		if (raw instanceof Promise) {
+			return raw.then(bans => mapBans(this.client, bans, guild)) as never;
+		}
+		return mapBans(this.client, raw, guild) as ReturnCache<GuildBanStructure[]>;
 	}
 
 	bulkRaw(ids: string[], guild: string): ReturnCache<Omit<GatewayGuildBanModifyDispatchData | APIBan, 'user'>[]> {
@@ -36,13 +48,11 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<GuildBanStructure[]> {
-		return fakePromise(super.values(guild)).then(bans =>
-			bans
-				.map(rawBan => {
-					return rawBan ? Transformers.GuildBan(this.client, rawBan, guild) : undefined;
-				})
-				.filter(x => x !== undefined),
-		);
+		const raw = super.values(guild);
+		if (raw instanceof Promise) {
+			return raw.then(bans => mapBans(this.client, bans, guild)) as never;
+		}
+		return mapBans(this.client, raw, guild) as ReturnCache<GuildBanStructure[]>;
 	}
 
 	valuesRaw(guild: string): ReturnCache<Omit<GatewayGuildBanModifyDispatchData | APIBan, 'user'>[]> {

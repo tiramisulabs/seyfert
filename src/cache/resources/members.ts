@@ -1,8 +1,77 @@
 import type { CacheFrom, ReturnCache } from '../..';
 import { type GuildMemberStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APIGuildMember, APIUser } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
+import { isDirectMemoryBulkGet } from './default/read';
+import { Users } from './users';
+
+const defaultUsersBulkRaw = Users.prototype.bulkRaw;
+
+function joinMembersAndUsers(
+	client: UsingClient,
+	members: any[],
+	users: APIUser[] | undefined,
+	guildOverride?: string,
+): GuildMemberStructure[] {
+	if (!users?.length) return [];
+	const userMap = new Map<string, APIUser>();
+	for (let i = 0; i < users.length; i++) {
+		const user = users[i]!;
+		userMap.set(user.id, user);
+	}
+	const result: GuildMemberStructure[] = [];
+	for (let i = 0; i < members.length; i++) {
+		const rawMember = members[i]!;
+		const user = userMap.get(rawMember.id);
+		if (user) result.push(Transformers.GuildMember(client, rawMember, user, guildOverride ?? rawMember.guild_id));
+	}
+	return result;
+}
+
+function hydrateMembers(
+	resource: Members,
+	members: any[],
+	guildOverride?: string,
+): ReturnCache<GuildMemberStructure[]> {
+	const len = members.length;
+	if (!len) return [] as ReturnCache<GuildMemberStructure[]>;
+	const usersResource = resource.client.cache.users;
+	if (!usersResource) return [] as ReturnCache<GuildMemberStructure[]>;
+
+	const userAdapter = usersResource.adapter;
+	const userNs = usersResource.namespace;
+	if (
+		isDirectMemoryBulkGet(userAdapter) &&
+		usersResource.bulkRaw === defaultUsersBulkRaw &&
+		userNs.indexOf('.') === -1
+	) {
+		const userBucket = userAdapter.buckets.get(userNs);
+		if (!userBucket) return [] as ReturnCache<GuildMemberStructure[]>;
+		const options = userAdapter.options;
+		const client = resource.client;
+		const result: GuildMemberStructure[] = [];
+		for (let i = 0; i < len; i++) {
+			const rawMember = members[i]!;
+			const id = rawMember.id;
+			const rawUser = userBucket.get(id);
+			if (rawUser !== undefined || userBucket.has(id)) {
+				const user = options.decode(rawUser!) as APIUser | null | undefined;
+				if (user) result.push(Transformers.GuildMember(client, rawMember, user, guildOverride ?? rawMember.guild_id));
+			}
+		}
+		return result as ReturnCache<GuildMemberStructure[]>;
+	}
+
+	const memberIds = new Array<string>(len);
+	for (let i = 0; i < len; i++) memberIds[i] = members[i]!.id;
+	const rawUsers = usersResource.bulkRaw(memberIds);
+	if (rawUsers instanceof Promise) {
+		return rawUsers.then(users => joinMembersAndUsers(resource.client, members, users, guildOverride)) as never;
+	}
+	return joinMembersAndUsers(resource.client, members, rawUsers, guildOverride) as ReturnCache<GuildMemberStructure[]>;
+}
+
 export class Members extends GuildBasedResource<any, APIGuildMember> {
 	namespace = 'member';
 
@@ -12,44 +81,58 @@ export class Members extends GuildBasedResource<any, APIGuildMember> {
 	}
 
 	override get(id: string, guild: string): ReturnCache<GuildMemberStructure | undefined> {
-		return fakePromise(super.get(id, guild)).then(rawMember =>
-			fakePromise(this.client.cache.users?.raw(id)).then(user =>
-				rawMember && user ? Transformers.GuildMember(this.client, rawMember, user, guild) : undefined,
-			),
-		);
+		const rawMember = super.get(id, guild);
+		if (rawMember instanceof Promise) {
+			return rawMember.then(member => {
+				if (!member) return undefined;
+				const rawUser = this.client.cache.users?.raw(id);
+				if (rawUser instanceof Promise) {
+					return rawUser.then(user => (user ? Transformers.GuildMember(this.client, member, user, guild) : undefined));
+				}
+				return rawUser ? Transformers.GuildMember(this.client, member, rawUser, guild) : undefined;
+			}) as never;
+		}
+		if (!rawMember) return undefined as ReturnCache<GuildMemberStructure | undefined>;
+		const rawUser = this.client.cache.users?.raw(id);
+		if (rawUser instanceof Promise) {
+			return rawUser.then(user =>
+				user ? Transformers.GuildMember(this.client, rawMember, user, guild) : undefined,
+			) as never;
+		}
+		return (rawUser ? Transformers.GuildMember(this.client, rawMember, rawUser, guild) : undefined) as ReturnCache<
+			GuildMemberStructure | undefined
+		>;
 	}
 
 	raw(id: string, guild: string): ReturnCache<APIGuildMember | undefined> {
-		return fakePromise(super.get(id, guild) as Omit<APIGuildMember, 'user'>).then(rawMember => {
-			return fakePromise(this.client.cache.users?.raw(id)).then(user =>
-				rawMember && user
-					? {
-							...rawMember,
-							user,
-						}
-					: undefined,
-			);
-		});
+		const rawMember = super.get(id, guild) as
+			| Omit<APIGuildMember, 'user'>
+			| undefined
+			| Promise<Omit<APIGuildMember, 'user'> | undefined>;
+		if (rawMember instanceof Promise) {
+			return rawMember.then(member => {
+				if (!member) return undefined;
+				const rawUser = this.client.cache.users?.raw(id);
+				if (rawUser instanceof Promise) {
+					return rawUser.then(user => (user ? { ...member, user } : undefined));
+				}
+				return rawUser ? { ...member, user: rawUser } : undefined;
+			}) as never;
+		}
+		if (!rawMember) return undefined as ReturnCache<APIGuildMember | undefined>;
+		const rawUser = this.client.cache.users?.raw(id);
+		if (rawUser instanceof Promise) {
+			return rawUser.then(user => (user ? { ...rawMember, user } : undefined)) as never;
+		}
+		return (rawUser ? { ...rawMember, user: rawUser } : undefined) as ReturnCache<APIGuildMember | undefined>;
 	}
 
 	override bulk(ids: string[], guild: string): ReturnCache<GuildMemberStructure[]> {
-		return fakePromise(super.bulk(ids, guild)).then(members =>
-			fakePromise(this.client.cache.users?.bulkRaw(ids)).then(users => {
-				if (!users) return [];
-				let usersRecord: null | Partial<Record<string, APIUser>> = {};
-				for (const user of users) {
-					usersRecord[user.id] = user;
-				}
-				const result = members
-					.map(rawMember => {
-						const user = usersRecord![rawMember.id];
-						return user ? Transformers.GuildMember(this.client, rawMember, user, guild) : undefined;
-					})
-					.filter(x => x !== undefined);
-				usersRecord = null;
-				return result;
-			}),
-		);
+		const rawMembers = super.bulk(ids, guild);
+		if (rawMembers instanceof Promise) {
+			return rawMembers.then(members => hydrateMembers(this, members, guild)) as never;
+		}
+		return hydrateMembers(this, rawMembers, guild);
 	}
 
 	bulkRaw(ids: string[], guild: string): ReturnCache<Omit<APIGuildMember, 'user'>[]> {
@@ -57,23 +140,11 @@ export class Members extends GuildBasedResource<any, APIGuildMember> {
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<GuildMemberStructure[]> {
-		return fakePromise(super.values(guild)).then(members =>
-			fakePromise(this.client.cache.users?.bulkRaw(members.map(member => member.id))).then(users => {
-				if (!users) return [];
-				let usersRecord: null | Partial<Record<string, APIUser>> = {};
-				for (const user of users) {
-					usersRecord[user.id] = user;
-				}
-				const result = members
-					.map(rawMember => {
-						const user = usersRecord![rawMember.id];
-						return user ? Transformers.GuildMember(this.client, rawMember, user, rawMember.guild_id) : undefined;
-					})
-					.filter(x => x !== undefined);
-				usersRecord = null;
-				return result;
-			}),
-		);
+		const rawMembers = super.values(guild);
+		if (rawMembers instanceof Promise) {
+			return rawMembers.then(members => hydrateMembers(this, members)) as never;
+		}
+		return hydrateMembers(this, rawMembers);
 	}
 
 	valuesRaw(guild: string): ReturnCache<Omit<APIGuildMember, 'user'>[]> {
