@@ -1999,6 +1999,366 @@ describe('event dispatch with a failing cache adapter', () => {
 	});
 });
 
+const orderingAdapterKinds = ['MemoryAdapter', 'async MemoryAdapter'] as const;
+
+// Every call yields to the event loop like a networked adapter, yet still applies in invocation order.
+function createOrderingAdapter(kind: (typeof orderingAdapterKinds)[number]): Adapter {
+	const memory = new MemoryAdapter();
+	if (kind === 'MemoryAdapter') return memory;
+	return new Proxy(memory, {
+		get(target, key) {
+			if (key === 'isAsync') return true;
+			const value = Reflect.get(target, key);
+			if (typeof value !== 'function') return value;
+			return async (...args: unknown[]) => {
+				await new Promise(resolve => setTimeout(resolve, 0));
+				return value.apply(target, args);
+			};
+		},
+	});
+}
+
+/** The inter-call ordering every adapter must honor, because gateway dispatch issues cache calls without awaiting. */
+async function expectAdapterAppliesCallsInOrder(adapter: Adapter) {
+	const relationship = ['channel.guild-1', 'channel-1'] as const;
+	await adapter.set('channel.channel-1', { id: 'channel-1', name: 'seed' }, relationship);
+
+	const oldRead = adapter.get('channel.channel-1');
+	const patched = adapter.patch('channel.channel-1', { name: 'patched', topic: 'patched' }, relationship);
+	const replaced = adapter.set('channel.channel-1', { id: 'channel-1', name: 'replaced' }, relationship);
+	expect(await oldRead).toEqual({ id: 'channel-1', name: 'seed' });
+	await Promise.all([patched, replaced]);
+	expect(await adapter.get('channel.channel-1')).toEqual({ id: 'channel-1', name: 'replaced' });
+
+	// More entries than one chunk of a batching adapter, so the contested key lands in a later chunk.
+	const ids = Array.from({ length: 150 }, (_, index) => `role-${index}`);
+	await adapter.bulkSet(ids.map(id => [`role.${id}`, { id, name: 'seed' }, ['role.guild-1', id]] as const));
+	const removed = adapter.bulkRemove(ids.map(id => `role.${id}`));
+	const restored = adapter.set('role.role-149', { id: 'role-149', name: 'restored' }, ['role.guild-1', 'role-149']);
+	await Promise.all([removed, restored]);
+	expect(await adapter.get('role.role-149')).toEqual({ id: 'role-149', name: 'restored' });
+	expect(await adapter.get('role.role-0')).toBeFalsy();
+	expect(await adapter.keys('role.guild-1')).toEqual(['role.role-149']);
+}
+
+describe('adapter call ordering contract', () => {
+	test.each(orderingAdapterKinds)('%s applies separate calls in invocation order', async kind => {
+		await expectAdapterAppliesCallsInOrder(createOrderingAdapter(kind));
+	});
+});
+
+describe('event dispatch cache write order', () => {
+	function createOrderingClient(kind: (typeof orderingAdapterKinds)[number], trackMemberCount = false) {
+		const client = new Client();
+		client.setServices({ cache: { adapter: createOrderingAdapter(kind), trackMemberCount } });
+		return client;
+	}
+
+	function textChannel(name: string) {
+		return { id: 'channel-1', type: ChannelType.GuildText, guild_id: 'guild-1', name, position: 0 };
+	}
+
+	function role(name: string) {
+		return {
+			id: 'role-1',
+			name,
+			color: 0,
+			hoist: false,
+			position: 1,
+			permissions: '0',
+			managed: false,
+			mentionable: false,
+		};
+	}
+
+	test.each(
+		orderingAdapterKinds.flatMap(kind =>
+			[false, true].flatMap(trackMemberCount =>
+				[true, false].map(listener => [kind, trackMemberCount, listener] as const),
+			),
+		),
+	)(
+		'a guild snapshot does not overwrite a later channel update (%s, trackMemberCount: %s, guildCreate listener: %s)',
+		async (kind, trackMemberCount, listener) => {
+			const client = createOrderingClient(kind, trackMemberCount);
+			if (listener) client.events.set([createEvent({ data: { name: 'guildCreate' }, run() {} }) as never]);
+			const guild = {
+				id: 'guild-1',
+				name: 'guild',
+				joined_at: new Date().toISOString(),
+				channels: [textChannel('from snapshot')],
+			};
+
+			// Both packets arrive in one socket read, so they dispatch in the same tick.
+			await Promise.all([
+				client.events.execute({ t: 'GUILD_CREATE', d: guild } as never, client as never, 0),
+				client.events.execute({ t: 'CHANNEL_UPDATE', d: textChannel('updated') } as never, client as never, 0),
+			]);
+
+			expect((await client.cache.channels?.raw('channel-1'))?.name).toBe('updated');
+		},
+	);
+
+	test.each(orderingAdapterKinds)(
+		'a channelUpdate listener does not let its update recreate a channel deleted right after (%s)',
+		async kind => {
+			const client = createOrderingClient(kind);
+			await client.cache.channels!.set(CacheFrom.Test, 'channel-1', 'guild-1', textChannel('old') as never);
+			client.events.set([createEvent({ data: { name: 'channelUpdate' }, run() {} }) as never]);
+
+			const updating = client.events.execute(
+				{ t: 'CHANNEL_UPDATE', d: textChannel('updated') } as never,
+				client as never,
+				0,
+			);
+			await new Promise(resolve => setImmediate(resolve));
+			await client.events.execute({ t: 'CHANNEL_DELETE', d: textChannel('updated') } as never, client as never, 0);
+			await updating;
+
+			expect(await client.cache.channels?.raw('channel-1')).toBeFalsy();
+		},
+	);
+
+	test.each(orderingAdapterKinds)(
+		'update hooks still receive the cached value from before the packet (%s)',
+		async kind => {
+			const client = createOrderingClient(kind);
+			const cache = client.cache;
+			const oldUser = apiUser({ username: 'old user' });
+			const newUser = { ...oldUser, username: 'new user' };
+			const oldMember = apiMember({ user: oldUser, nick: 'old nick' });
+			const oldAuthor = apiUser({ username: 'old author' });
+			const oldMessage = apiMessage({ guildId: 'guild-1', author: oldAuthor, content: 'old content' });
+			await cache.channels!.set(CacheFrom.Test, 'channel-1', 'guild-1', textChannel('old') as never);
+			await cache.roles!.set(CacheFrom.Test, 'role-1', 'guild-1', role('old role') as never);
+			await cache.members!.set(CacheFrom.Test, oldUser.id, 'guild-1', oldMember);
+			await cache.messages!.set(CacheFrom.Test, oldMessage.id, oldMessage.channel_id, oldMessage);
+
+			const seen: Record<string, unknown> = {};
+			client.events.set([
+				createEvent({
+					data: { name: 'channelUpdate' },
+					run: ([, old]) => void (seen.channel = old && 'name' in old ? old.name : old),
+				}),
+				createEvent({ data: { name: 'guildRoleUpdate' }, run: ([, old]) => void (seen.role = old?.name) }),
+				createEvent({
+					data: { name: 'guildMemberUpdate' },
+					run: ([, old]) => void (seen.member = [old?.nick, old?.user.username]),
+				}),
+				createEvent({
+					data: { name: 'messageUpdate' },
+					run: ([, old]) => void (seen.message = [old?.content, old?.author.username]),
+				}),
+			] as never);
+
+			await Promise.all([
+				client.events.execute({ t: 'CHANNEL_UPDATE', d: textChannel('new') } as never, client as never, 0),
+				client.events.execute(
+					{ t: 'GUILD_ROLE_UPDATE', d: { guild_id: 'guild-1', role: role('new role') } } as never,
+					client as never,
+					0,
+				),
+				client.events.execute(
+					{
+						t: 'GUILD_MEMBER_UPDATE',
+						d: { ...oldMember, user: newUser, nick: 'new nick', guild_id: 'guild-1' },
+					} as never,
+					client as never,
+					0,
+				),
+				client.events.execute(
+					{
+						t: 'MESSAGE_UPDATE',
+						d: { ...oldMessage, author: { ...oldAuthor, username: 'new author' }, content: 'new content' },
+					} as never,
+					client as never,
+					0,
+				),
+			]);
+
+			expect(seen).toEqual({
+				channel: 'old',
+				role: 'old role',
+				member: ['old nick', 'old user'],
+				message: ['old content', 'old author'],
+			});
+			expect((await cache.channels?.raw('channel-1'))?.name).toBe('new');
+			expect((await cache.roles?.raw('role-1'))?.name).toBe('new role');
+			expect((await cache.members?.raw(oldUser.id, 'guild-1'))?.nick).toBe('new nick');
+			expect((await cache.users?.raw(oldUser.id))?.username).toBe('new user');
+			expect((await cache.messages?.raw(oldMessage.id))?.content).toBe('new content');
+			expect((await cache.users?.raw(oldAuthor.id))?.username).toBe('new author');
+		},
+	);
+
+	test('reports a write that fails while its hook still reads, after the hook failure and without silencing listeners', async () => {
+		const failure = new Error('adapter down');
+		const memory = new MemoryAdapter();
+		await memory.set('channel.channel-1', textChannel('old'), ['channel.guild-1', 'channel-1']);
+		const adapter = new Proxy(memory, {
+			get(target, key) {
+				if (key === 'isAsync') return true;
+				// The write rejects at once, while the hook's read is still waiting on the event loop.
+				if (key === 'bulkSet') return () => Promise.reject(failure);
+				const value = Reflect.get(target, key);
+				if (typeof value !== 'function') return value;
+				return async (...args: unknown[]) => {
+					await new Promise(resolve => setTimeout(resolve, 5));
+					return value.apply(target, args);
+				};
+			},
+		});
+		const client = new Client();
+		client.setServices({ cache: { adapter } });
+		const seen: unknown[] = [];
+		client.events.set([
+			createEvent({
+				data: { name: 'channelUpdate' },
+				run: ([, old]) => void seen.push(old && 'name' in old ? old.name : old),
+			}),
+			createEvent({ data: { name: 'guildRoleUpdate' }, run: () => void seen.push('role') }),
+		] as never);
+		const onFail = vi.fn();
+		client.events.onFail = onFail;
+
+		await client.events.execute({ t: 'CHANNEL_UPDATE', d: textChannel('new') } as never, client as never, 0);
+		// A role without permissions makes the hook throw, so its listener is skipped while the write still runs.
+		await client.events.execute(
+			{ t: 'GUILD_ROLE_UPDATE', d: { guild_id: 'guild-1', role: { id: 'role-1', name: 'broken' } } } as never,
+			client as never,
+			0,
+		);
+
+		expect(seen).toEqual(['old']);
+		expect(onFail.mock.calls).toEqual([
+			['CHANNEL_UPDATE', failure],
+			['GUILD_ROLE_UPDATE', expect.any(TypeError)],
+			['GUILD_ROLE_UPDATE', failure],
+		]);
+	});
+
+	test.each(orderingAdapterKinds)(
+		'a voice state update carrying a member does not overwrite a later voice state removal (%s)',
+		async kind => {
+			const client = createOrderingClient(kind);
+			const member = apiMember();
+			const voiceState = (channelId: string | null) => ({
+				guild_id: 'guild-1',
+				channel_id: channelId,
+				user_id: member.user.id,
+				session_id: 'session-1',
+				deaf: false,
+				mute: false,
+				self_deaf: false,
+				self_mute: false,
+				self_video: false,
+				suppress: false,
+				request_to_speak_timestamp: null,
+			});
+
+			await Promise.all([
+				client.cache.onPacket({ t: 'VOICE_STATE_UPDATE', d: { ...voiceState('voice-1'), member } } as never),
+				client.cache.onPacket({ t: 'VOICE_STATE_UPDATE', d: voiceState(null) } as never),
+			]);
+
+			expect(await client.cache.voiceStates?.raw(member.user.id, 'guild-1')).toBeFalsy();
+			expect(await client.cache.members?.raw(member.user.id, 'guild-1')).toBeDefined();
+		},
+	);
+
+	test.each(orderingAdapterKinds.flatMap(kind => [true, false].map(listener => [kind, listener] as const)))(
+		'a collector still receives the value cached before its packet (%s, channelUpdate listener: %s)',
+		async (kind, listener) => {
+			const client = createOrderingClient(kind);
+			await client.cache.channels!.set(CacheFrom.Test, 'channel-1', 'guild-1', textChannel('old') as never);
+			if (listener) client.events.set([createEvent({ data: { name: 'channelUpdate' }, run() {} }) as never]);
+			const seen: unknown[] = [];
+			client.collectors.create({
+				event: 'channelUpdate',
+				filter: ([, old]: [unknown, { name?: string } | undefined]) => {
+					seen.push(old?.name);
+					return true;
+				},
+				run() {},
+			} as never);
+
+			await client.events.execute({ t: 'CHANNEL_UPDATE', d: textChannel('new') } as never, client as never, 0);
+
+			expect(seen).toEqual(['old']);
+		},
+	);
+
+	test.each(orderingAdapterKinds)(
+		'a channel update does not overwrite the overwrites of a later guild snapshot (%s)',
+		async kind => {
+			const client = createOrderingClient(kind);
+			const overwrite = (id: string) => ({ id, type: 0, allow: '0', deny: '0' });
+			const withOverwrite = (id: string) => ({ ...textChannel('channel'), permission_overwrites: [overwrite(id)] });
+
+			await Promise.all([
+				client.cache.onPacket({ t: 'CHANNEL_UPDATE', d: withOverwrite('stale-role') } as never),
+				client.cache.onPacket({
+					t: 'GUILD_CREATE',
+					d: { id: 'guild-1', name: 'guild', channels: [withOverwrite('current-role')] },
+				} as never),
+			]);
+
+			expect((await client.cache.overwrites?.raw('channel-1'))?.map(entry => entry.id)).toEqual(['current-role']);
+		},
+	);
+
+	test.each(
+		[false, true].flatMap(trackMemberCount => orderingAdapterKinds.map(kind => [kind, trackMemberCount] as const)),
+	)('a member removal does not remove a later presence (%s, trackMemberCount: %s)', async (kind, trackMemberCount) => {
+		const client = createOrderingClient(kind, trackMemberCount);
+		const member = apiMember();
+		const presence = { ...presenceData('guild-1', PresenceUpdateStatus.Online), user: { id: member.user.id } };
+		await client.cache.presences!.set(CacheFrom.Test, member.user.id, 'guild-1', presence as never);
+
+		await Promise.all([
+			client.cache.onPacket({ t: 'GUILD_MEMBER_REMOVE', d: { guild_id: 'guild-1', user: member.user } } as never),
+			client.cache.onPacket({ t: 'PRESENCE_UPDATE', d: presence } as never),
+		]);
+
+		expect(await client.cache.presences?.contains(member.user.id, 'guild-1')).toBe(true);
+	});
+
+	test('still reports a failed write when reporting the hook failure throws', async () => {
+		const failure = new Error('adapter down');
+		const adapter = new Proxy(new MemoryAdapter(), {
+			get(target, key) {
+				if (key === 'isAsync') return true;
+				if (key === 'bulkSet') return () => Promise.reject(failure);
+				const value = Reflect.get(target, key);
+				if (typeof value !== 'function') return value;
+				return async (...args: unknown[]) => {
+					await new Promise(resolve => setTimeout(resolve, 5));
+					return value.apply(target, args);
+				};
+			},
+		});
+		const client = new Client();
+		client.setServices({ cache: { adapter } });
+		client.events.set([createEvent({ data: { name: 'guildRoleUpdate' }, run() {} })] as never);
+		const onFail = vi.fn((_event: unknown, error: unknown) => {
+			if (error instanceof TypeError) throw error;
+		});
+		client.events.onFail = onFail;
+
+		// A role without permissions makes the hook throw.
+		await expect(
+			client.events.execute(
+				{ t: 'GUILD_ROLE_UPDATE', d: { guild_id: 'guild-1', role: { id: 'role-1', name: 'broken' } } } as never,
+				client as never,
+				0,
+			),
+		).rejects.toBeInstanceOf(TypeError);
+
+		expect(onFail.mock.calls[0]).toEqual(['GUILD_ROLE_UPDATE', expect.any(TypeError)]);
+		expect(onFail.mock.calls).toContainEqual(['GUILD_ROLE_UPDATE', failure]);
+	});
+});
+
 describe('MemoryAdapter flat buckets and hybrid relationships', () => {
 	test('promotes relationships from array to Set at 128 entries and handles removals across the threshold', () => {
 		const adapter = new MemoryAdapter();

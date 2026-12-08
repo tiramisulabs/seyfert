@@ -57,7 +57,19 @@ export const MESSAGE_UPDATE = async (
 	self: UsingClient,
 	data: GatewayMessageUpdateDispatchData,
 ): Promise<[message: OmitInsert<MessageStructure, 'tts', { tts: false }>, old: undefined | MessageStructure]> => {
-	return [Transformers.Message(self, data) as any, await self.cache.messages?.get(data.id)];
+	// The author is read together with the message, before this packet's cache write replaces the cached author.
+	const authorId = data.author?.id;
+	const [rawMessage, author] = await Promise.all([
+		self.cache.messages?.raw(data.id),
+		self.cache.users && authorId ? self.cache.users.raw(authorId) : undefined,
+	]);
+	let old: MessageStructure | undefined;
+	if (self.cache.users && rawMessage?.user_id) {
+		// A message keeps its author, so the fallback read only covers a payload without one.
+		const user = rawMessage.user_id === authorId ? author : await self.cache.users.raw(rawMessage.user_id);
+		if (user) old = Transformers.Message(self, { ...rawMessage, author: user });
+	}
+	return [Transformers.Message(self, data) as any, old];
 };
 
 export const MESSAGE_POLL_VOTE_REMOVE = (_: UsingClient, data: GatewayMessagePollVoteRemoveDispatch['d']) => {

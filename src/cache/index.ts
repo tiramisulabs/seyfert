@@ -573,14 +573,20 @@ export class Cache {
 			case 'CHANNEL_UPDATE':
 				{
 					if ('guild_id' in event.d) {
-						await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id!, event.d);
-						if (event.d.permission_overwrites?.length)
-							await this.overwrites?.set(
-								CacheFrom.Gateway,
-								event.d.id,
-								event.d.guild_id!,
-								event.d.permission_overwrites,
-							);
+						const channel = event.d;
+						// Both writes are issued in this tick, so neither can land after a later packet's write.
+						await settleMemberWrites([
+							(async () => this.channels?.set(CacheFrom.Gateway, channel.id, channel.guild_id!, channel))(),
+							(async () => {
+								if (channel.permission_overwrites?.length)
+									await this.overwrites?.set(
+										CacheFrom.Gateway,
+										channel.id,
+										channel.guild_id!,
+										channel.permission_overwrites,
+									);
+							})(),
+						]);
 					} else if (event.d.type === ChannelType.DM) {
 						await this.channels?.set(CacheFrom.Gateway, event.d.recipients![0]?.id, '@me', event.d);
 					}
@@ -661,17 +667,10 @@ export class Cache {
 				if (event.d.user) await this.members?.set(CacheFrom.Gateway, event.d.user.id, event.d.guild_id, event.d);
 				break;
 			case 'GUILD_MEMBER_REMOVE':
-				if (!this.trackMemberCount) {
-					await this.members?.remove(event.d.user.id, event.d.guild_id);
-					await this.presences?.remove(event.d.user.id, event.d.guild_id);
-					break;
-				}
 				await settleMemberWrites([
-					this.adjustMemberCount(event.d.guild_id, -1),
-					(async () => {
-						await this.members?.remove(event.d.user.id, event.d.guild_id);
-						await this.presences?.remove(event.d.user.id, event.d.guild_id);
-					})(),
+					this.trackMemberCount ? this.adjustMemberCount(event.d.guild_id, -1) : undefined,
+					(async () => this.members?.remove(event.d.user.id, event.d.guild_id))(),
+					(async () => this.presences?.remove(event.d.user.id, event.d.guild_id))(),
 				]);
 				break;
 			case 'INTERACTION_CREATE':
@@ -710,9 +709,21 @@ export class Cache {
 			case 'THREAD_CREATE':
 			case 'THREAD_UPDATE':
 				{
-					if (event.d.guild_id) await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id, event.d);
-					if (event.d.permission_overwrites?.length)
-						await this.overwrites?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id!, event.d.permission_overwrites);
+					// Both writes are issued in this tick, so neither can land after a later packet's write.
+					await settleMemberWrites([
+						(async () => {
+							if (event.d.guild_id) await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id, event.d);
+						})(),
+						(async () => {
+							if (event.d.permission_overwrites?.length)
+								await this.overwrites?.set(
+									CacheFrom.Gateway,
+									event.d.id,
+									event.d.guild_id!,
+									event.d.permission_overwrites,
+								);
+						})(),
+					]);
 				}
 				break;
 
@@ -728,17 +739,18 @@ export class Cache {
 				{
 					const data: BulkWriteKey[] = [];
 					this.appendUserAndMember(data, event.d.member?.user, event.d.member, event.d.guild_id);
-					if (data.length) await this.bulkPatch(data);
-
-					if (!event.d.guild_id) {
-						return;
-					}
-
-					if (event.d.channel_id != null) {
-						await this.voiceStates?.set(CacheFrom.Gateway, event.d.user_id, event.d.guild_id, event.d);
-					} else {
-						await this.voiceStates?.remove(event.d.user_id, event.d.guild_id);
-					}
+					// Issue the voice state write in this tick too, so it cannot land after a later packet's write.
+					await settleMemberWrites([
+						data.length ? this.bulkPatch(data) : undefined,
+						(async () => {
+							if (!event.d.guild_id) return;
+							if (event.d.channel_id != null) {
+								await this.voiceStates?.set(CacheFrom.Gateway, event.d.user_id, event.d.guild_id, event.d);
+							} else {
+								await this.voiceStates?.remove(event.d.user_id, event.d.guild_id);
+							}
+						})(),
+					]);
 				}
 				break;
 			case 'VOICE_CHANNEL_STATUS_UPDATE':
