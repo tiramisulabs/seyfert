@@ -153,12 +153,20 @@ export class CustomEventHandler extends BaseHandler implements CustomEventRunner
 		);
 	}
 
+	// Each failing collector is reported like a failing listener, so it never skips the others or the rest of the dispatch.
 	protected runCollectors(name: string, args: unknown) {
 		return (
 			this.client as BaseClient & {
-				collectors?: { run(name: never, args: unknown, client: never): Awaitable<unknown> };
+				collectors?: {
+					run(
+						name: never,
+						args: unknown,
+						client: never,
+						onError: (error: unknown) => Awaitable<unknown>,
+					): Awaitable<unknown>;
+				};
 			}
-		).collectors?.run(name as never, args, this.client as never);
+		).collectors?.run(name as never, args, this.client as never, error => this.reportEventFailure(name, error));
 	}
 
 	// Plugin listeners are additive and ordered as one sequence across exact and onAny listeners.
@@ -366,17 +374,23 @@ export class EventHandler extends CustomEventHandler {
 
 		const tasks = [
 			this.runEvent(raw.t as never, client, raw.d, shardId),
-			client.cache.withoutGuildWriteOrder(() =>
-				this.client.collectors.run(raw.t as never, raw.d as never, this.client),
-			),
+			client.cache.withoutGuildWriteOrder(() => this.runGatewayCollectors(raw.t, raw.d)),
 		];
 		if (client.cache.trackMemberCount) {
-			// A failing collector must not release a dispatch while its cache phase still runs.
+			// A rejected task (e.g. a throwing onFail) must not release a dispatch while its cache phase still runs.
 			const outcomes = await Promise.allSettled(tasks);
 			for (const outcome of outcomes) {
 				if (outcome.status === 'rejected') throw outcome.reason;
 			}
 		} else await Promise.all(tasks);
+	}
+
+	/**
+	 * Runs the collectors of a gateway event, reporting each failing collector through the event error path.
+	 * @internal
+	 */
+	runGatewayCollectors(name: GatewayEvents, data: unknown) {
+		return this.runCollectors(name, data);
 	}
 
 	runEvent(
