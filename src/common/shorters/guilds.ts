@@ -440,13 +440,15 @@ export class GuildShorter extends BaseShorter {
 		 * Creates a new channel in the guild.
 		 * @param guildId The ID of the guild.
 		 * @param body The data for creating the channel.
+		 * @param reason The reason for creating the channel.
 		 * @returns A Promise that resolves to the created channel.
 		 */
 		create: async <T extends GuildChannelTypes = GuildChannelTypes>(
 			guildId: string,
 			body: RESTPostAPIGuildChannelJSONBody & { type: T },
+			reason?: string,
 		): Promise<SeyfertChannelMap[T]> => {
-			const res = await this.client.proxy.guilds(guildId).channels.post({ body });
+			const res = await this.client.proxy.guilds(guildId).channels.post({ body, reason });
 			await this.client.cache.channels?.setIfNI(CacheFrom.Rest, BaseChannel.__intent__(guildId), res.id, guildId, res);
 			return channelFrom(res, this.client) as SeyfertChannelMap[T];
 		},
@@ -516,12 +518,17 @@ export class GuildShorter extends BaseShorter {
 		 * Creates a new auto-moderation rule in the guild.
 		 * @param guildId The ID of the guild.
 		 * @param body The data for creating the auto-moderation rule.
+		 * @param reason The reason for creating the auto-moderation rule.
 		 * @returns A Promise that resolves to the created auto-moderation rule.
 		 */
-		create: (guildId: string, body: RESTPostAPIAutoModerationRuleJSONBody): Promise<AutoModerationRuleStructure> =>
+		create: (
+			guildId: string,
+			body: RESTPostAPIAutoModerationRuleJSONBody,
+			reason?: string,
+		): Promise<AutoModerationRuleStructure> =>
 			this.client.proxy
 				.guilds(guildId)
-				['auto-moderation'].rules.post({ body })
+				['auto-moderation'].rules.post({ body, reason })
 				.then(rule => Transformers.AutoModerationRule(this.client, rule)),
 
 		/**

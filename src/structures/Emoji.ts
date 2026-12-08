@@ -84,8 +84,8 @@ export class GuildEmoji extends Emoji {
 		return {
 			edit: (emojiId: string, body: RESTPatchAPIGuildEmojiJSONBody, reason?: string): Promise<GuildEmojiStructure> =>
 				client.emojis.edit(guildId, emojiId, body, reason),
-			create: (body: Parameters<EmojiShorter['create']>[1]): Promise<GuildEmojiStructure> =>
-				client.emojis.create(guildId, body),
+			create: (body: Parameters<EmojiShorter['create']>[1], reason?: string): Promise<GuildEmojiStructure> =>
+				client.emojis.create(guildId, body, reason),
 			fetch: (emojiId: string, force = false): Promise<GuildEmojiStructure> =>
 				client.emojis.fetch(guildId, emojiId, force),
 			list: (force = false): Promise<GuildEmojiStructure[]> => client.emojis.list(guildId, force),

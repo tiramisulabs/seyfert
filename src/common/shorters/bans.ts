@@ -95,7 +95,8 @@ export class BanShorter extends BaseShorter {
 		if (!force && resource) {
 			if (!hasCacheQuery(query)) {
 				const cached = await resource.values(guildId);
-				if (cached.length) return cached;
+				// A ban whose user is not cached is left out, so Discord answers the incomplete list instead.
+				if (cached.length && cached.length === (await resource.count(guildId))) return cached;
 			} else if (cacheQuery ?? this.client.cache.queries.bans) {
 				// Discord respects only `before` when both cursors are sent.
 				const paged = query.before === undefined ? query : { ...query, after: undefined };

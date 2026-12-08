@@ -24,15 +24,17 @@ export class SoundboardShorter extends BaseShorter {
 		return this.client.proxy.guilds(guildId)['soundboard-sounds'](soundID).get();
 	}
 
-	create(guildId: string, body: RESTPostAPIGuildSoundboardSoundJSONBody) {
+	create(guildId: string, body: RESTPostAPIGuildSoundboardSoundJSONBody, reason?: string) {
 		return this.client.proxy.guilds(guildId)['soundboard-sounds'].post({
 			body,
+			reason,
 		});
 	}
 
-	edit(guildId: string, soundID: string, body: RESTPatchAPIGuildSoundboardSoundJSONBody) {
+	edit(guildId: string, soundID: string, body: RESTPatchAPIGuildSoundboardSoundJSONBody, reason?: string) {
 		return this.client.proxy.guilds(guildId)['soundboard-sounds'](soundID).patch({
 			body,
+			reason,
 		});
 	}
 

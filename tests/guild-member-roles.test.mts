@@ -1,6 +1,6 @@
 import { apiMember, apiUser, createMockBot, mockWorld, Routes } from '@slipher/testing';
 import { describe, expect, test, vi } from 'vitest';
-import { GuildMember, PermissionFlagsBits } from '../lib';
+import { GatewayIntentBits, GuildMember, PermissionFlagsBits } from '../lib';
 import { MemberShorter } from '../lib/common/shorters/members';
 
 const guildId = '100000000000000001';
@@ -123,6 +123,28 @@ describe('GuildMember roles', () => {
 		await expect(higherTargetMember.manageable()).resolves.toBe(false);
 	});
 
+	test('permissions ignore a partial role cache unless the Guilds intent keeps it complete', async () => {
+		const world = mockWorld();
+		const guild = world.registerGuild({ everyonePermissions: ['ViewChannel'] });
+		const role = world.registerRole(guild.id, { permissions: ['KickMembers'] });
+		const target = world.registerMember(guild.id, { roles: [role.id] });
+		await using bot = await createMockBot({ world });
+		// Without the Guilds intent the role cache only holds REST answers, here a single edited role.
+		await bot.client.cache.roles!.flush(guild.id);
+		await bot.client.roles.edit(guild.id, role.id, { name: 'moderators' });
+		const member = await bot.client.members.fetch(guild.id, target.user.id);
+
+		expect((await bot.client.members.permissions(guild.id, target.user.id)).has(['ViewChannel', 'KickMembers'])).toBe(
+			true,
+		);
+		expect((await member.fetchPermissions()).has(['ViewChannel', 'KickMembers'])).toBe(true);
+		expect(bot.restCalls(Routes.fetchRoles)).toHaveLength(2);
+
+		bot.client.cache.intents = GatewayIntentBits.Guilds;
+		expect((await member.fetchPermissions()).has(['ViewChannel', 'KickMembers'])).toBe(true);
+		expect(bot.restCalls(Routes.fetchRoles)).toHaveLength(2);
+	});
+
 	test('manageable starts self and guild fetches before waiting for either result', async () => {
 		const everyoneRole = { id: guildId, position: 0 };
 		const botRole = { id: botRoleId, position: 20 };
@@ -200,6 +222,33 @@ describe('GuildMember moderation helpers', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	test('cached bans carry the banned user and fall back to Discord once that user is not cached', async () => {
+		const world = mockWorld();
+		const guild = world.registerGuild({ everyonePermissions: ['BanMembers'] });
+		const user = world.registerUser({ username: 'banned' });
+		const other = world.registerUser();
+		world.registerBan(guild.id, { userId: user.id });
+		world.registerBan(guild.id, { userId: other.id });
+		await using bot = await createMockBot({ world });
+		const bannedIds = async () => (await bot.client.bans.list(guild.id)).map(ban => ban.user?.id).sort();
+		// Only the cached ban write can bring the banned user back into the users cache.
+		await bot.client.cache.users!.remove(user.id);
+		await bot.client.bans.list(guild.id);
+
+		expect((await bot.client.bans.fetch(guild.id, user.id)).user).toMatchObject({ id: user.id, username: 'banned' });
+		expect(await bannedIds()).toEqual([user.id, other.id].sort());
+		expect(bot.restCalls(Routes.fetchBans)).toHaveLength(1);
+		expect(bot.restCalls(Routes.fetchBan)).toHaveLength(0);
+
+		// One ban without its cached user makes the cached list incomplete, so Discord answers it.
+		await bot.client.cache.users!.remove(user.id);
+		expect(await bannedIds()).toEqual([user.id, other.id].sort());
+		expect(bot.restCalls(Routes.fetchBans)).toHaveLength(2);
+		await bot.client.cache.users!.remove(user.id);
+		expect((await bot.client.bans.fetch(guild.id, user.id)).user).toMatchObject({ id: user.id });
+		expect(bot.restCalls(Routes.fetchBan)).toHaveLength(1);
 	});
 
 	test('ban shorters convert options to Discord ban body and audit reason', async () => {

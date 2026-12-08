@@ -18,9 +18,17 @@ import type { MakeRequired, OmitInsert } from '../types/util';
 import { BaseShorter } from './base';
 
 export class WebhookShorter extends BaseShorter {
-	async create(channelId: string, body: RESTPostAPIChannelWebhookJSONBody): Promise<WebhookStructure> {
+	/**
+	 * Creates a webhook in a channel.
+	 * @param channelId The ID of the channel.
+	 * @param body The data for creating the webhook.
+	 * @param reason The reason for creating the webhook.
+	 * @returns A Promise that resolves to the created webhook.
+	 */
+	async create(channelId: string, body: RESTPostAPIChannelWebhookJSONBody, reason?: string): Promise<WebhookStructure> {
 		const webhook = await this.client.proxy.channels(channelId).webhooks.post({
 			body,
+			reason,
 		});
 		return Transformers.Webhook(this.client, webhook);
 	}
