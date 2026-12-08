@@ -15,6 +15,7 @@ import {
 	BaseResource,
 	type BotConfig,
 	type Cache,
+	type CachedEvents,
 	type ChannelLink,
 	ChannelType,
 	type CommandOptionChannel,
@@ -318,6 +319,8 @@ declare function assertSame<T extends true>(): void;
 assertSame<SameType<Parameters<NonNullable<Cache['roles']>['filter']>[0], APIRole>>();
 assertSame<SameType<Parameters<NonNullable<Cache['messages']>['filter']>[0], MessageData>>();
 assertSame<SameType<Parameters<NonNullable<Cache['bans']>['filter']>[0], GatewayGuildBanModifyDispatchData | APIBan>>();
+// Thread list syncs and thread member updates write to the cache.
+expectType<CachedEvents[]>(['THREAD_LIST_SYNC', 'THREAD_MEMBERS_UPDATE']);
 
 // Custom resources can still override filter to skip entries.
 export class BotlessUsers extends BaseResource<APIUser, APIUser> {

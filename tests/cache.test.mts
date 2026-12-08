@@ -1120,6 +1120,166 @@ describe.each(adapterKinds)('gateway actor hydration with %s', kind => {
 		});
 	});
 
+	function thread(id: string, name: string, archived = false) {
+		return {
+			id,
+			type: ChannelType.PublicThread,
+			guild_id: 'guild-1',
+			parent_id: 'parent-1',
+			name,
+			thread_metadata: { archived },
+		};
+	}
+
+	async function seedThreadGuild(cache: Cache) {
+		await cache.onPacket({
+			t: 'GUILD_CREATE',
+			d: {
+				id: 'guild-1',
+				name: 'guild',
+				channels: [{ id: 'parent-1', type: ChannelType.GuildText, name: 'parent', permission_overwrites: [] }],
+				threads: [thread('thread-stale', 'stale'), thread('thread-archived', 'archived', true)],
+				members: [],
+				roles: [],
+			},
+		} as never);
+	}
+
+	test('thread list sync upserts the synced threads with the current user thread member and prunes nothing', async () => {
+		const cache = createCache();
+		await seedThreadGuild(cache);
+		const joined = { id: 'thread-new', user_id: 'bot', join_timestamp: '2024-01-01T00:00:00.000Z', flags: 0 };
+
+		await cache.onPacket({
+			t: 'THREAD_LIST_SYNC',
+			d: {
+				guild_id: 'guild-1',
+				channel_ids: ['parent-1'],
+				threads: [thread('thread-new', 'new'), thread('thread-renamed', 'renamed')],
+				// A thread member without a thread id cannot be matched to a thread.
+				members: [joined, { user_id: 'bot', join_timestamp: joined.join_timestamp, flags: 0 }],
+			},
+		} as never);
+
+		expect(await cache.channels?.raw('thread-new')).toMatchObject({ name: 'new', guild_id: 'guild-1', member: joined });
+		expect(await cache.channels?.raw('thread-renamed')).toMatchObject({ name: 'renamed' });
+		expect(await cache.channels?.raw('thread-renamed')).not.toHaveProperty('member');
+		// Threads missing from the sync may still exist on Discord (archived or hidden), so they stay cached.
+		expect(await cache.channels?.raw('thread-stale')).toMatchObject({ name: 'stale' });
+		expect(await cache.channels?.raw('thread-archived')).toMatchObject({ name: 'archived' });
+		expect(await cache.members?.count('*')).toBe(0);
+		expect(await cache.users?.count()).toBe(0);
+	});
+
+	test('thread list sync respects the channels filter and a disabled channels cache', async () => {
+		const filtered = createCache();
+		filtered.channels!.filter = data => data.name !== 'skipped';
+		const disabled = createCache({ channels: true });
+		const packet = {
+			t: 'THREAD_LIST_SYNC',
+			d: {
+				guild_id: 'guild-1',
+				threads: [thread('thread-kept', 'kept'), thread('thread-skipped', 'skipped')],
+				members: [],
+			},
+		};
+
+		await filtered.onPacket(packet as never);
+		await disabled.onPacket(packet as never);
+
+		expect(await filtered.channels?.raw('thread-kept')).toMatchObject({ name: 'kept' });
+		expect(await filtered.channels?.raw('thread-skipped')).toBeFalsy();
+		expect(disabled.channels).toBeUndefined();
+		expect(await disabled.members?.count('*')).toBe(0);
+		expect(await disabled.users?.count()).toBe(0);
+	});
+
+	test('thread members updates merge the carried members and users without touching threads or presences', async () => {
+		const cache = createCache();
+		await seedThreadGuild(cache);
+		await cache.onPacket({ t: 'THREAD_UPDATE', d: { ...thread('thread-stale', 'stale'), member_count: 1 } } as never);
+		const member = apiMember({ nick: 'carried' });
+		await cache.members?.set(CacheFrom.Test, member.user.id, 'guild-1', {
+			...apiMember({ user: member.user }),
+			pending: true,
+		});
+		const added = (threadId: string, carried?: typeof member) => ({
+			id: threadId,
+			user_id: carried?.user.id ?? 'bare',
+			join_timestamp: '2024-01-01T00:00:00.000Z',
+			flags: 0,
+			member: carried,
+			presence: carried ? { user: { id: carried.user.id }, status: 'online', activities: [], client_status: {} } : null,
+		});
+		const other = apiMember();
+		const packets = [
+			{
+				t: 'THREAD_MEMBERS_UPDATE',
+				d: {
+					id: 'thread-stale',
+					guild_id: 'guild-1',
+					member_count: 3,
+					added_members: [added('thread-stale', member), added('thread-stale')],
+				},
+			},
+			{
+				t: 'THREAD_MEMBERS_UPDATE',
+				d: {
+					id: 'thread-unknown',
+					guild_id: 'guild-1',
+					member_count: 2,
+					added_members: [added('thread-unknown', other)],
+				},
+			},
+			{
+				t: 'THREAD_MEMBERS_UPDATE',
+				d: { id: 'thread-stale', guild_id: 'guild-1', member_count: 2, removed_member_ids: [other.user.id] },
+			},
+		];
+		const original = structuredClone(packets);
+
+		for (const packet of packets) await cache.onPacket(packet as never);
+
+		expect(await cache.members?.raw(member.user.id, 'guild-1')).toMatchObject({
+			nick: 'carried',
+			pending: true,
+			user: member.user,
+		});
+		expect(await cache.users?.raw(member.user.id)).toMatchObject(member.user);
+		// The carried member is cached even when the thread is not; removals say nothing about guild membership.
+		expect(await cache.members?.raw(other.user.id, 'guild-1')).toMatchObject({ user: other.user });
+		expect(await cache.users?.raw('bare')).toBeFalsy();
+		expect(await cache.users?.count()).toBe(2);
+		expect(await cache.channels?.raw('thread-unknown')).toBeFalsy();
+		expect((await cache.channels?.raw('thread-stale')) as { member_count?: number }).toMatchObject({ member_count: 1 });
+		expect(await cache.presences?.count('guild-1')).toBe(0);
+		expect(packets).toEqual(original);
+	});
+
+	test.each([
+		{ disabled: { users: true }, users: 0, members: 1 },
+		{ disabled: { members: true }, users: 1, members: 0 },
+		{ disabled: { onPacket: true }, users: 0, members: 0 },
+	])('thread members updates respect disabled resources: $disabled', async ({ disabled, users, members }) => {
+		const cache = createCache(disabled);
+		const member = apiMember();
+
+		await cache.onPacket({
+			t: 'THREAD_MEMBERS_UPDATE',
+			d: {
+				id: 'thread-1',
+				guild_id: 'guild-1',
+				member_count: 1,
+				added_members: [
+					{ id: 'thread-1', user_id: member.user.id, join_timestamp: '2024-01-01T00:00:00.000Z', flags: 0, member },
+				],
+			},
+		} as never);
+
+		expect((await cache.users?.count()) ?? 0).toBe(users);
+		expect((await cache.members?.count('guild-1')) ?? 0).toBe(members);
+	});
+
 	test('member joins and leaves keep the cached guild member count current when tracking is on', async () => {
 		const cache = createCache();
 		const member = apiMember();
@@ -1419,6 +1579,8 @@ describe.each(adapterKinds)('gateway actor hydration with %s', kind => {
 			return increment(from, id, delta);
 		});
 		const error = new Error('collector filter failed');
+		const onFail = vi.fn();
+		client.events.onFail = onFail;
 		client.collectors.create({
 			event: 'guildMemberAdd',
 			async filter() {
@@ -1432,7 +1594,6 @@ describe.each(adapterKinds)('gateway actor hydration with %s', kind => {
 			client as never,
 			0,
 		);
-		const failed = expect(joining).rejects.toBe(error);
 		let snapshot: Promise<void> | undefined;
 		try {
 			await started;
@@ -1441,11 +1602,63 @@ describe.each(adapterKinds)('gateway actor hydration with %s', kind => {
 			expect((await cache.guilds?.raw('guild-1'))?.member_count).toBe(10);
 		} finally {
 			release();
-			await Promise.all([failed, snapshot]);
+			await Promise.all([joining, snapshot]);
 			incrementSpy.mockRestore();
 		}
+		expect(onFail).toHaveBeenCalledExactlyOnceWith('GUILD_MEMBER_ADD', error);
 		expect((await cache.guilds?.raw('guild-1'))?.member_count).toBe(20);
 	});
+
+	test.each(['GUILD_MEMBER_UPDATE', 'GUILD_MEMBERS_CHUNK'] as const)(
+		'a %s applies after the join that arrived before it',
+		async name => {
+			const client = createSlowTrackingClient();
+			const cache = client.cache;
+			await cache.onPacket({ t: 'GUILD_CREATE', d: { id: 'guild-1', member_count: 10 } } as never);
+			let release!: () => void;
+			let entered!: () => void;
+			const gate = new Promise<void>(resolve => {
+				release = resolve;
+			});
+			const started = new Promise<void>(resolve => {
+				entered = resolve;
+			});
+			const increment = cache.guilds!.incrementMemberCount.bind(cache.guilds);
+			let calls = 0;
+			// Hold the first join so the next packets of this guild arrive while its cache phase is pending.
+			const incrementSpy = vi.spyOn(cache.guilds!, 'incrementMemberCount').mockImplementation(async (...args) => {
+				if (calls++ === 0) {
+					entered();
+					await gate;
+				}
+				return increment(...args);
+			});
+			const member = apiMember();
+			const updated = { ...member, guild_id: 'guild-1', nick: 'verified' };
+			const writes: Promise<void>[] = [];
+			try {
+				writes.push(cache.onPacket({ t: 'GUILD_MEMBER_ADD', d: { ...apiMember(), guild_id: 'guild-1' } } as never));
+				await started;
+				writes.push(
+					cache.onPacket({ t: 'GUILD_MEMBER_ADD', d: { ...member, guild_id: 'guild-1' } } as never),
+					cache.onPacket(
+						name === 'GUILD_MEMBER_UPDATE'
+							? ({ t: name, d: updated } as never)
+							: ({
+									t: name,
+									d: { guild_id: 'guild-1', members: [updated], chunk_index: 0, chunk_count: 1 },
+								} as never),
+					),
+				);
+			} finally {
+				release();
+				await Promise.all(writes);
+				incrementSpy.mockRestore();
+			}
+			expect(await cache.members?.raw(member.user.id, 'guild-1')).toMatchObject({ nick: 'verified' });
+			expect((await cache.guilds?.raw('guild-1'))?.member_count).toBe(12);
+		},
+	);
 
 	test('a member removal keeps its place ahead of a later guild snapshot while its event hook awaits', async () => {
 		const client = createSlowTrackingClient();
