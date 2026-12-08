@@ -1,10 +1,14 @@
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { MessageChannel, type Worker } from 'node:worker_threads';
 import { assert, describe, expect, test, vi } from 'vitest';
+import { ApiHandler } from '../lib/api';
 import { type Adapter, MemoryAdapter, WorkerAdapter } from '../lib/cache';
 import { BaseClient } from '../lib/client/base';
 import { WorkerClient, type WorkerClientOptions } from '../lib/client/workerclient';
 import { Logger, SeyfertError } from '../lib/common';
+import { PresenceUpdateStatus } from '../lib/types';
 import { serializeWorkerError } from '../lib/websocket/discord/worker-errors';
 import { WorkerManager } from '../lib/websocket/discord/workermanager';
 import { ConnectQueue } from '../lib/websocket/structures/timeout';
@@ -536,6 +540,266 @@ describe('WorkerManager', () => {
 			vi.useRealTimers();
 		}
 	});
+
+	test('a worker callback that throws rejects tellWorker over cloned and JSON IPC', async () => {
+		const encodings = [structuredClone, (value: unknown) => JSON.parse(JSON.stringify(value))];
+		for (const encode of encodings) {
+			let client!: WorkerClient;
+			const manager = new WorkerManager({
+				mode: 'custom',
+				token: 'token',
+				intents: 0,
+				info: gatewayInfo(),
+				heartbeaterInterval: 0,
+				adapter: {
+					spawn() {},
+					postMessage(_workerId, body) {
+						setImmediate(() => void client.handleManagerMessages(encode(body)));
+					},
+				},
+			});
+			manager.set(0, {});
+			client = new WorkerClient({
+				postMessage(body) {
+					setImmediate(() => void manager.handleWorkerMessage(encode(body)));
+				},
+			});
+			try {
+				client.setWorkerData(gatewayWorkerData());
+				const failure = (requester: WorkerManager | WorkerClient) =>
+					requester.tellWorker(
+						0,
+						async () => {
+							throw Object.assign(new Error('callback failed'), { name: 'CallbackError' });
+						},
+						{},
+					);
+				await expect(failure(manager)).rejects.toMatchObject({ name: 'CallbackError', message: 'callback failed' });
+				// Worker-to-worker requests go through the manager and keep the failure too.
+				await expect(failure(client)).rejects.toMatchObject({ name: 'CallbackError', message: 'callback failed' });
+				await expect(manager.tellWorker(0, (_client, vars) => vars.value, { value: 7 })).resolves.toBe(7);
+				expect(manager.promises.size).toBe(0);
+				expect(client.promises.size).toBe(0);
+			} finally {
+				client.setWorkerData(gatewayWorkerData());
+			}
+		}
+	});
+
+	test('tellWorker rejects at once when the target is unreachable or its result cannot be sent', async () => {
+		// Settles a request, or reports it still pending once the IPC round trips are over.
+		const outcome = async (request: Promise<unknown>) => {
+			const ioDone = (async () => {
+				for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve));
+				return 'pending';
+			})();
+			return Promise.race([
+				request.then(
+					() => 'resolved',
+					(error: unknown) => error,
+				),
+				ioDone,
+			]);
+		};
+		// Both encodings reject the same result: a clone cannot copy its method, and JSON calls the throwing toJSON.
+		const transports = [
+			{ encode: structuredClone, name: 'DataCloneError' },
+			{ encode: (value: unknown) => JSON.parse(JSON.stringify(value)), name: 'TypeError' },
+		];
+		for (const { encode, name } of transports) {
+			let client!: WorkerClient;
+			const managerFailures: unknown[] = [];
+			const manager = new WorkerManager({
+				mode: 'custom',
+				token: 'token',
+				intents: 0,
+				info: gatewayInfo(),
+				heartbeaterInterval: 0,
+				adapter: {
+					spawn() {},
+					postMessage(_workerId, body) {
+						const message = encode(body);
+						setImmediate(() => void client.handleManagerMessages(message).catch(error => managerFailures.push(error)));
+					},
+				},
+			});
+			manager.set(0, {});
+			// Like a thread or cluster transport, posting fails synchronously when the message cannot be encoded.
+			client = new WorkerClient({
+				postMessage(body) {
+					const message = encode(body);
+					setImmediate(() => void manager.handleWorkerMessage(message).catch(() => undefined));
+				},
+			});
+			const unsendable = () => ({
+				toJSON() {
+					throw new TypeError('result is not serializable');
+				},
+			});
+			try {
+				client.setWorkerData({ ...gatewayWorkerData(), totalWorkers: 2 });
+				// The manager cannot reach worker 7 and answers the requesting worker with the reason.
+				const missing = await outcome(client.tellWorker(7, () => 1, {}));
+				assert(SeyfertError.is(missing, 'WORKER_NOT_FOUND'), `expected WORKER_NOT_FOUND, got ${String(missing)}`);
+				// The target answers with the transport error instead of leaving the requester to time out.
+				expect(await outcome(manager.tellWorker(0, unsendable, {}))).toMatchObject({ name });
+				expect(await outcome(client.tellWorker(0, unsendable, {}))).toMatchObject({ name });
+				// tellWorkers fails as soon as one worker cannot be reached.
+				expect(await outcome(client.tellWorkers(() => 1, {}))).toMatchObject({ code: 'WORKER_NOT_FOUND' });
+				await expect(client.tellWorker(0, (_client, vars) => vars.value, { value: 7 })).resolves.toBe(7);
+				expect(managerFailures).toEqual([]);
+			} finally {
+				for (const pending of [...manager.promises.values(), ...client.promises.values()])
+					clearTimeout(pending.timeout);
+				client.setWorkerData(gatewayWorkerData());
+			}
+		}
+	});
+
+	describe('proxied REST requests', () => {
+		const fixture = resolve('tests/fixtures/workerproxy-rest.mjs');
+
+		function discordApi() {
+			const uploads: Record<string, number[]>[] = [];
+			vi.stubGlobal(
+				'fetch',
+				vi.fn<typeof fetch>(async (_url, init) => {
+					if (init?.method === 'GET') {
+						return new Response(JSON.stringify({ message: 'Unknown Message', code: 10008 }), {
+							status: 404,
+							statusText: 'Not Found',
+							headers: { 'content-type': 'application/json' },
+						});
+					}
+					const files: Record<string, number[]> = {};
+					for (const value of (init!.body as FormData).values()) {
+						if (value instanceof File) files[value.name] = [...new Uint8Array(await value.arrayBuffer())];
+					}
+					uploads.push(files);
+					return new Response(JSON.stringify({ id: 'message-1' }), { headers: { 'content-type': 'application/json' } });
+				}),
+			);
+			return {
+				uploads,
+				rest: new ApiHandler({ token: 'header.payload.signature', domain: 'https://discord.example' }),
+			};
+		}
+
+		async function expectProxiedRest(
+			result: Promise<unknown>,
+			exited: Promise<unknown>,
+			uploads: Record<string, number[]>[],
+		) {
+			// Stopping the worker afterwards settles `exited` too.
+			exited.catch(() => undefined);
+			let timer: NodeJS.Timeout | undefined;
+			const deadline = new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error('The worker did not report its REST results')), 5_000);
+			});
+			try {
+				await expect(Promise.race([result, exited, deadline])).resolves.toEqual({
+					type: 'FIXTURE_RESULT',
+					upload: { value: { id: 'message-1' } },
+					failure: { name: 'SeyfertError', code: 'API_Not Found_10008', status: 404 },
+					callerData: { arrayBufferLength: 3, bytes: [1, 2, 3], view: [10, 11] },
+				});
+			} finally {
+				clearTimeout(timer);
+			}
+			expect(uploads).toEqual([
+				{ 'buffer.bin': [7, 8, 9], 'uint8array.bin': [1, 2, 3], 'arraybuffer.bin': [4, 5, 6], 'view.bin': [10, 11] },
+			]);
+		}
+
+		test('uploads every binary file type and returns REST failures from a worker thread', async () => {
+			const { uploads, rest } = discordApi();
+			const result = Promise.withResolvers<unknown>();
+			let worker: Worker | undefined;
+			try {
+				const manager = new WorkerManager({
+					mode: 'threads',
+					path: fixture,
+					token: 'header.payload.signature',
+					intents: 0,
+					info: gatewayInfo(),
+					heartbeaterInterval: 0,
+					workerProxy: true,
+					handleWorkerMessage(message) {
+						if ((message as { type: string }).type === 'FIXTURE_RESULT') result.resolve(message);
+					},
+				});
+				manager.setRest(rest);
+				// How much memory each received file holds, to catch views that drag their whole buffer along.
+				const backingSizes: number[][] = [];
+				const request = rest.request.bind(rest);
+				vi.spyOn(rest, 'request').mockImplementation((method, url, options) => {
+					if (options?.files) {
+						backingSizes.push(
+							options.files.map(({ data }) =>
+								data instanceof ArrayBuffer ? data.byteLength : (data as Uint8Array).buffer.byteLength,
+							),
+						);
+					}
+					return request(method, url, options);
+				});
+				worker = manager.createWorker({ ...gatewayWorkerData(), path: fixture, mode: 'threads', workerProxy: true });
+				manager.set(0, worker);
+				const exited = new Promise<never>((_, reject) => {
+					worker!.once('error', reject);
+					worker!.once('exit', code => reject(new Error(`Worker exited with code ${code}`)));
+				});
+				await expectProxiedRest(result.promise, exited, uploads);
+				expect(backingSizes).toEqual([[3, 3, 3, 2]]);
+			} finally {
+				await worker?.terminate();
+				vi.unstubAllGlobals();
+			}
+		});
+
+		// Forked-child JSON IPC runs on Node only, like the cluster transport suite.
+		test.skipIf(Boolean(process.versions.bun))(
+			'uploads every binary file type and returns REST failures from a cluster worker',
+			async () => {
+				const { uploads, rest } = discordApi();
+				const child = fork(fixture, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+				try {
+					const manager = new WorkerManager({
+						mode: 'clusters',
+						path: fixture,
+						token: 'header.payload.signature',
+						intents: 0,
+						info: gatewayInfo(),
+						heartbeaterInterval: 0,
+						workerProxy: true,
+					});
+					manager.setRest(rest);
+					// The manager only needs the cluster worker's IPC surface.
+					manager.set(0, {
+						isConnected: () => child.connected,
+						send: (message: unknown, callback: (error: Error | null) => void) => child.send(message as never, callback),
+					} as never);
+					const result = new Promise(resolveResult => {
+						child.on('message', message => {
+							if ((message as { type: string }).type === 'FIXTURE_RESULT') resolveResult(message);
+							else void manager.handleWorkerMessage(message as never);
+						});
+					});
+					const exited = once(child, 'exit').then(([code]) => {
+						throw new Error(`Child exited with code ${code}`);
+					});
+					await expectProxiedRest(result, exited, uploads);
+				} finally {
+					if (child.exitCode === null && child.signalCode === null) {
+						const exit = once(child, 'exit');
+						child.kill();
+						await exit;
+					}
+					vi.unstubAllGlobals();
+				}
+			},
+			15_000,
+		);
+	});
 });
 
 type FakeMessage = { type: string; [key: string]: any };
@@ -546,6 +810,8 @@ type FakeBehavior = {
 	unreachable?: boolean;
 	exitOnActivation?: boolean;
 	cannotStop?: boolean;
+	/** Stops answering heartbeats. */
+	hung?: boolean;
 };
 
 /** In-process workers that follow the worker side of the manager protocol over a custom adapter. */
@@ -555,6 +821,7 @@ function hotReloadHarness(
 		behavior?: (workerId: number, generation: number) => FakeBehavior;
 		/** Draining workers acknowledge only once this settles. */
 		holdDrain?: Promise<void>;
+		heartbeaterInterval?: number;
 	} = {},
 ) {
 	const workers = options.workers ?? 2;
@@ -633,6 +900,9 @@ function hotReloadHarness(
 			case 'EXECUTE_EVAL':
 				send(workerId, generation, { type: 'EVAL_RESPONSE', nonce: body.nonce, response: key });
 				break;
+			case 'HEARTBEAT':
+				if (!options.behavior?.(workerId, generation).hung) send(workerId, generation, { type: 'ACK_HEARTBEAT' });
+				break;
 		}
 	};
 
@@ -644,7 +914,7 @@ function hotReloadHarness(
 		totalShards: workers,
 		shardsPerWorker: 1,
 		workers,
-		heartbeaterInterval: 0,
+		heartbeaterInterval: options.heartbeaterInterval ?? 0,
 		adapter: {
 			spawn(workerData) {
 				const generation = workerData.generation ?? 0;
@@ -769,7 +1039,10 @@ describe('WorkerManager hot reload', () => {
 					onProgress: event => progress.push(event.stage),
 				});
 				if (useTimers) {
-					await harness.waitUntil(() => progress.includes('connecting'));
+					// Let the replacement connect its shard first, so only its missing READY trips the timeout.
+					await harness.waitUntil(
+						() => harness.replies.get('0:1')?.some(reply => reply.type === 'ALLOW_CONNECT') ?? false,
+					);
 					await vi.advanceTimersByTimeAsync(50);
 				}
 				const result = await reloading;
@@ -952,6 +1225,46 @@ describe('WorkerManager hot reload', () => {
 		}
 	});
 
+	test('a heartbeat respawn stops the unresponsive hot reload replacement before starting over', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let hung = false;
+		const harness = hotReloadHarness({
+			workers: 1,
+			heartbeaterInterval: 1_000,
+			behavior: (_workerId, generation) => ({ hung: hung && generation === 1 }),
+		});
+		try {
+			await harness.start();
+			await harness.manager.hotReload({ drainTimeout: 10 });
+			await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:1');
+			if (harness.manager.options.mode !== 'custom') throw new Error('Expected custom mode');
+			const adapter = harness.manager.options.adapter;
+			const spawn = adapter.spawn.bind(adapter);
+			const respawned = Promise.withResolvers<void>();
+			adapter.spawn = (workerData, env) => {
+				harness.log.push(`spawn ${workerData.workerId}:${workerData.generation ?? 0}`);
+				respawned.resolve();
+				return spawn(workerData, env);
+			};
+
+			hung = true;
+			// The first tick sends a heartbeat the replacement never answers; the next one replaces it.
+			await vi.advanceTimersByTimeAsync(2_000);
+			await respawned.promise;
+
+			expect(harness.log.filter(line => line.startsWith('terminate') || line.startsWith('spawn'))).toEqual([
+				'terminate 0:0',
+				'terminate 0:1',
+				'spawn 0:0',
+			]);
+			// The new worker starts as generation 0 again and answers instead of the stopped instance.
+			await expect(harness.manager.tellWorker(0, () => null, {})).resolves.toBe('0:0');
+		} finally {
+			vi.clearAllTimers();
+			vi.useRealTimers();
+		}
+	});
+
 	test('answers a requesting worker before it is told to drain', async () => {
 		const harness = hotReloadHarness();
 		await harness.start();
@@ -966,6 +1279,450 @@ describe('WorkerManager hot reload', () => {
 		expect(answer?.result.workers).toEqual([{ workerId: 0, ok: true, ms: expect.any(Number) }]);
 		expect(harness.replies.get('0:0')?.filter(body => body.type === 'HOT_RELOAD_RESULT')).toHaveLength(1);
 		expect(harness.replies.get('0:0')?.some(body => body.type === 'HOT_RELOAD_PROGRESS')).toBe(true);
+	});
+});
+
+type Shard = ReturnType<WorkerClient['createShard']>;
+
+/**
+ * A real WorkerManager and WorkerClient (worker 0) talking over a custom adapter with JSON IPC. Only the gateway
+ * socket is faked: a connecting shard receives READY and GUILDS_READY through its own payload handler.
+ */
+async function startReshardingBot(clientOptions: WorkerClientOptions = {}) {
+	vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+	const connected: number[] = [];
+	const spawned: Record<string, unknown>[] = [];
+	const terminated: [number, number][] = [];
+	const forwarded: [number, number, string][] = [];
+	const state = { hung: false };
+	// The class the library's own modules load, which a direct test import of the shard module may not share.
+	const probe = new WorkerClient();
+	probe.setWorkerData(gatewayWorkerData());
+	const shardPrototype: Shard = Object.getPrototypeOf(probe.createShard(0, { info: gatewayInfo(), compress: false }));
+	const connect = vi.spyOn(shardPrototype, 'connect').mockImplementation(async function (this: Shard) {
+		connected.push(this.id);
+		this.data.session_id = `session-${this.id}`;
+		this.isReady = true;
+		const totalShards = this.options.info.shards;
+		setImmediate(() => {
+			void this.options.handlePayload(this.id, readyPacket(this.id, totalShards) as never);
+			void this.options.handlePayload(this.id, { t: 'GUILDS_READY', op: 0, s: 2 } as never);
+		});
+	});
+	const disconnect = vi.spyOn(shardPrototype, 'disconnect').mockImplementation(() => undefined);
+	const logError = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+	const info = (shards: number) => ({
+		...gatewayInfo(),
+		shards,
+		session_start_limit: { ...gatewayInfo().session_start_limit, max_concurrency: 16 },
+	});
+	const encode = (value: unknown) => JSON.parse(JSON.stringify(value));
+	let client: WorkerClient | undefined;
+	const manager: WorkerManager = new WorkerManager({
+		mode: 'custom',
+		token: 'header.payload.signature',
+		intents: 0,
+		info: info(1),
+		heartbeaterInterval: 5_000,
+		properties: { browser: 'Discord iOS' },
+		getRC: async () =>
+			({ token: 'header.payload.signature', intents: 0, debug: false, locations: { base: '' } }) as never,
+		// Discord now recommends two shards for a bot started with one.
+		resharding: { interval: 1_000, percentage: 80, getInfo: async () => info(2) },
+		handlePayload(shardId, workerId, packet) {
+			forwarded.push([shardId, workerId, packet.t]);
+		},
+		adapter: {
+			spawn(workerData) {
+				spawned.push(encode(workerData));
+				// A respawn after a missed heartbeat only needs to be observed.
+				if (client) return;
+				client = new WorkerClient({
+					...clientOptions,
+					postMessage(body) {
+						setImmediate(() => void manager.handleWorkerMessage(encode(body)));
+					},
+				});
+				client.setWorkerData(encode(workerData));
+				setImmediate(() => void client!.postMessage({ type: 'WORKER_START', workerId: 0 }));
+			},
+			postMessage(_workerId, body) {
+				if ((body as FakeMessage).type === 'HEARTBEAT' && state.hung) return;
+				setImmediate(() => void client!.handleManagerMessages(encode(body)));
+			},
+			terminate(workerId, generation) {
+				terminated.push([workerId, generation]);
+			},
+		},
+	});
+	const waitFor = async (check: () => boolean) => {
+		const deadline = Date.now() + 2_000;
+		while (!check()) {
+			if (Date.now() > deadline) throw new Error('Timed out waiting for the workers');
+			await new Promise(resolve => setTimeout(resolve, 5));
+		}
+	};
+	const stop = () => {
+		vi.clearAllTimers();
+		vi.useRealTimers();
+		for (const pending of manager.promises.values()) clearTimeout(pending.timeout);
+		connect.mockRestore();
+		disconnect.mockRestore();
+		logError.mockRestore();
+		client?.setWorkerData(gatewayWorkerData());
+	};
+	try {
+		await manager.start();
+		await waitFor(() => Boolean(client?.me) && connected.length === 1);
+		// Identify pacing is covered by the ConnectQueue tests; here shard 0 identifies again for the new layout at once.
+		manager.connectQueue = new ConnectQueue(0, 16);
+		await vi.advanceTimersByTimeAsync(1_000);
+		await waitFor(() => client!.workerData.totalShards === 2 && manager.totalShards === 2);
+	} catch (error) {
+		stop();
+		throw error;
+	}
+	return { manager, client: client!, connected, spawned, terminated, forwarded, state, logError, waitFor, stop };
+}
+
+function readyPacket(shardId: number, totalShards: number) {
+	return {
+		t: 'READY',
+		op: 0,
+		s: 1,
+		d: {
+			v: 10,
+			user: { id: '1', username: 'bot', discriminator: '0', avatar: null, global_name: null, bot: true },
+			guilds: [],
+			session_id: `session-${shardId}`,
+			resume_gateway_url: 'wss://gateway.discord.gg',
+			shard: [shardId, totalShards],
+			application: { id: '1', flags: 0 },
+		},
+	};
+}
+
+describe('WorkerManager resharding', () => {
+	test('an existing worker connects every shard of its new range', async () => {
+		const bot = await startReshardingBot();
+		try {
+			// Startup connected shard 0; the reshard connects the whole new range on worker 0.
+			expect(bot.connected).toEqual([0, 0, 1]);
+			expect([...bot.client.shards.keys()]).toEqual([0, 1]);
+			expect(bot.client.workerData).toMatchObject({ shards: [0, 1], totalShards: 2, totalWorkers: 1 });
+			expect(bot.manager.calculateWorkerId(1)).toBe(0);
+			expect(bot.manager.totalWorkers).toBe(1);
+		} finally {
+			bot.stop();
+		}
+	});
+
+	test('resharded shards identify like normal shards and keep forwarding payloads', async () => {
+		const bot = await startReshardingBot({ sendPayloadToParent: true });
+		try {
+			for (const shard of bot.client.shards.values()) {
+				expect(shard.options.properties).toMatchObject({ browser: 'Discord iOS' });
+			}
+			bot.forwarded.length = 0;
+			await bot.client.shards
+				.get(0)!
+				.options.handlePayload(0, { t: 'GUILD_UPDATE', op: 0, s: 3, d: { id: '1', name: 'guild' } } as never);
+			await bot.waitFor(() => bot.forwarded.length === 1);
+			expect(bot.forwarded).toEqual([[0, 0, 'GUILD_UPDATE']]);
+		} finally {
+			bot.stop();
+		}
+	});
+
+	test('a worker that misses its heartbeat after a reshard is stopped and respawned on the new layout', async () => {
+		const bot = await startReshardingBot();
+		try {
+			const spawns = bot.spawned.length;
+			bot.state.hung = true;
+			// One heartbeat goes unanswered and the next tick replaces the worker.
+			await vi.advanceTimersByTimeAsync(12_000);
+			await bot.waitFor(() => bot.spawned.length > spawns);
+
+			expect(bot.terminated).toEqual([[0, 0]]);
+			expect(bot.spawned.slice(spawns)).toEqual([
+				expect.objectContaining({ workerId: 0, shards: [0, 1], totalShards: 2, totalWorkers: 1, resharding: false }),
+			]);
+			expect(bot.manager.has(0)).toBe(true);
+			expect(bot.logError).not.toHaveBeenCalled();
+		} finally {
+			bot.stop();
+		}
+	});
+
+	test('a worker that misses its heartbeat during a reshard is respawned into it', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		const logError = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+		const spawned: Record<string, unknown>[] = [];
+		const terminated: [number, number][] = [];
+		const posted: [number, string, Record<string, unknown>][] = [];
+		const answering = new Set<number>();
+		const info = (shards: number) => ({ ...gatewayInfo(), shards });
+		// Discord recommends four shards once; later checks find nothing to do.
+		const getInfo = vi.fn(async () => info(2)).mockResolvedValueOnce(info(4));
+		const manager: WorkerManager = new WorkerManager({
+			mode: 'custom',
+			token: 'header.payload.signature',
+			intents: 0,
+			info: info(2),
+			shardsPerWorker: 1,
+			heartbeaterInterval: 5_000,
+			getRC: async () =>
+				({ token: 'header.payload.signature', intents: 0, debug: false, locations: { base: '' } }) as never,
+			resharding: { interval: 1_000, percentage: 80, getInfo },
+			adapter: {
+				spawn(workerData) {
+					spawned.push(JSON.parse(JSON.stringify(workerData)));
+				},
+				postMessage(workerId, body) {
+					const { type, ...rest } = body as FakeMessage;
+					posted.push([workerId, type, rest]);
+					if (type === 'HEARTBEAT' && answering.has(workerId))
+						void manager.handleWorkerMessage({ type: 'ACK_HEARTBEAT', workerId } as never);
+				},
+				terminate(workerId, generation) {
+					terminated.push([workerId, generation]);
+				},
+			},
+		});
+		const send = (type: string, workerId: number) => manager.handleWorkerMessage({ type, workerId } as never);
+		const waitFor = async (check: () => boolean) => {
+			const deadline = Date.now() + 2_000;
+			while (!check()) {
+				if (Date.now() > deadline) throw new Error('Timed out waiting for the workers');
+				await new Promise(resolve => setTimeout(resolve, 5));
+			}
+		};
+		const respawnedSince = (count: number) => spawned.slice(count);
+		try {
+			await manager.start();
+			await send('WORKER_SHARDS_CONNECTED', 0);
+			expect(spawned.map(data => data.shards)).toEqual([[0], [1]]);
+
+			// The reshard reaches worker 0 first; worker 1 is still waiting in the reshard queue.
+			await vi.advanceTimersByTimeAsync(1_000);
+			await waitFor(() => posted.some(([id, type]) => id === 0 && type === 'WORKER_ALREADY_EXISTS_RESHARDING'));
+
+			// Both hang. Worker 0 already joined the reshard and comes back as a resharding worker; worker 1 comes
+			// back on the current layout and joins the reshard when its queue entry runs.
+			let count = spawned.length;
+			await vi.advanceTimersByTimeAsync(10_000);
+			await waitFor(() => spawned.length === count + 2);
+			expect(terminated).toEqual([
+				[1, 0],
+				[0, 0],
+			]);
+			expect(respawnedSince(count)).toEqual([
+				expect.objectContaining({ workerId: 1, shards: [1], totalShards: 2, totalWorkers: 2, resharding: false }),
+				expect.objectContaining({ workerId: 0, shards: [0], totalShards: 4, totalWorkers: 4, resharding: true }),
+			]);
+			answering.add(0).add(1);
+
+			await send('WORKER_READY_RESHARDING', 0);
+			await waitFor(() => posted.some(([id, type]) => id === 1 && type === 'WORKER_ALREADY_EXISTS_RESHARDING'));
+			count = spawned.length;
+			await send('WORKER_READY_RESHARDING', 1);
+			await waitFor(() => spawned.length === count + 1);
+			expect(respawnedSince(count)).toEqual([
+				expect.objectContaining({ workerId: 2, shards: [2], totalShards: 4, resharding: true }),
+			]);
+
+			// A worker the reshard created hangs before the new layout takes over.
+			count = spawned.length;
+			await vi.advanceTimersByTimeAsync(10_000);
+			await waitFor(() => spawned.length === count + 1);
+			expect(terminated.at(-1)).toEqual([2, 0]);
+			expect(respawnedSince(count)).toEqual([
+				expect.objectContaining({ workerId: 2, shards: [2], totalShards: 4, totalWorkers: 4, resharding: true }),
+			]);
+
+			// The reshard still completes with every worker of the new layout.
+			await send('WORKER_READY_RESHARDING', 2);
+			await waitFor(() => manager.has(3));
+			await send('WORKER_READY_RESHARDING', 3);
+			for (const id of [0, 1, 2, 3]) await send('DISCONNECTED_ALL_SHARDS_RESHARDING', id);
+			const connectAll = posted.filter(([, type]) => type === 'CONNECT_ALL_SHARDS_RESHARDING');
+			expect(connectAll.map(([id]) => id).sort()).toEqual([0, 1, 2, 3]);
+			expect(connectAll.map(([, , body]) => body)).toEqual(Array(4).fill({ totalShards: 4, totalWorkers: 4 }));
+			expect(manager.totalShards).toBe(4);
+			expect(manager.calculateWorkerId(3)).toBe(3);
+			expect(logError).not.toHaveBeenCalled();
+		} finally {
+			vi.clearAllTimers();
+			vi.useRealTimers();
+			logError.mockRestore();
+		}
+	});
+});
+
+describe('WorkerClient resharding', () => {
+	function reshardingClient(options: WorkerClientOptions = {}) {
+		const client = new WorkerClient({ ...options, postMessage() {} });
+		const execute = vi.spyOn(client.events, 'execute');
+		const runEvent = vi.spyOn(client.events, 'runEvent');
+		const spawnResharding = (shards: number[], totalShards: number) =>
+			client.handleManagerMessages({
+				type: 'SPAWN_SHARDS_RESHARDING',
+				shards,
+				compress: false,
+				info: { ...gatewayInfo(), shards: totalShards },
+				properties: {} as never,
+			});
+		const receive = (shardId: number, packet: object) =>
+			client.resharding.get(shardId)!.options.handlePayload(shardId, packet as never);
+		const restore = () => {
+			execute.mockRestore();
+			runEvent.mockRestore();
+			client.shards.clear();
+			client.resharding.clear();
+			client.setWorkerData(gatewayWorkerData());
+		};
+		return { client, execute, runEvent, spawnResharding, receive, restore };
+	}
+	// Discord routes a guild to shard (id >> 22) % shards.
+	const guildOnShard = (shard: number) => String(BigInt(shard) << 22n);
+	const guildCreate = (id: string, name: string) => ({
+		t: 'GUILD_CREATE',
+		op: 0,
+		s: 1,
+		d: { id, name, joined_at: '2026-01-01T00:00:00.000Z' },
+	});
+
+	test('a kept worker caches guilds moving in from another worker without running handlers', async () => {
+		const userHook = vi.fn();
+		const { client, execute, runEvent, spawnResharding, receive, restore } = reshardingClient({
+			handlePayload: userHook,
+		});
+		try {
+			// Three shards over workers [0, 1] and [2] become four over [0, 1] and [2, 3].
+			client.setWorkerData({ ...gatewayWorkerData(), shards: [0, 1], totalShards: 3, totalWorkers: 2 });
+			await client.handleManagerMessages({
+				type: 'SPAWN_SHARDS',
+				compress: false,
+				info: { ...gatewayInfo(), shards: 3 },
+				properties: {} as never,
+			});
+			const staying = guildOnShard(4); // old shard 1, new shard 0: this worker already has it
+			const moving = guildOnShard(5); // old shard 2 on worker 1, new shard 1 on this worker
+			await client.cache.onPacket(guildCreate(staying, 'from the old shard') as never);
+			await spawnResharding([0, 1], 4);
+
+			await receive(0, guildCreate(staying, 'from the resharding shard'));
+			await receive(1, guildCreate(moving, 'moved'));
+
+			expect(await client.cache.guilds?.raw(moving)).toMatchObject({ name: 'moved' });
+			// The old shard keeps its guilds current; a second session must not apply the same events again.
+			expect(await client.cache.guilds?.raw(staying)).toMatchObject({ name: 'from the old shard' });
+			expect(userHook).not.toHaveBeenCalled();
+			expect(execute).not.toHaveBeenCalled();
+			expect(runEvent).not.toHaveBeenCalled();
+		} finally {
+			restore();
+		}
+	});
+
+	test('a worker created by the reshard learns the bot user and its guilds before taking over', async () => {
+		const { client, execute, runEvent, spawnResharding, receive, restore } = reshardingClient();
+		try {
+			client.setWorkerData({ ...gatewayWorkerData(), workerId: 1, shards: [2, 3], totalShards: 4, resharding: true });
+			await spawnResharding([2, 3], 4);
+			await receive(2, readyPacket(2, 4));
+			await receive(2, guildCreate(guildOnShard(2), 'moved'));
+
+			expect(client.me?.id).toBe('1');
+			expect(client.applicationId).toBe('1');
+			expect(await client.cache.guilds?.raw(guildOnShard(2))).toMatchObject({ name: 'moved' });
+			expect(execute).not.toHaveBeenCalled();
+			expect(runEvent).not.toHaveBeenCalled();
+		} finally {
+			restore();
+		}
+	});
+});
+
+describe('WorkerClient identify queue', () => {
+	test('a re-identifying shard waits for the manager to grant its Identify slot', async () => {
+		const posted: FakeMessage[] = [];
+		const client = new WorkerClient({ postMessage: body => void posted.push(body as FakeMessage) });
+		try {
+			client.setWorkerData(gatewayWorkerData());
+			const shard = client.createShard(0, { info: gatewayInfo(), compress: false });
+			client.shards.set(0, shard);
+			const reconnect = vi.spyOn(shard, 'connect').mockResolvedValue();
+			const identify = vi.fn();
+
+			// The Identify gate is an internal shard option, so it is absent from the emitted declarations.
+			(shard.options as unknown as { queueIdentify(connect: () => void): unknown }).queueIdentify(identify);
+			await new Promise(resolve => setImmediate(resolve));
+			expect(posted).toEqual([{ type: 'CONNECT_QUEUE', shardId: 0, workerId: 0 }]);
+			expect(identify).not.toHaveBeenCalled();
+
+			await client.handleManagerMessages({ type: 'ALLOW_CONNECT', shardId: 0, presence: undefined });
+			// The grant resumes the waiting reconnect instead of starting a second connection.
+			expect(identify).toHaveBeenCalledTimes(1);
+			expect(reconnect).not.toHaveBeenCalled();
+		} finally {
+			client.shards.clear();
+			client.setWorkerData(gatewayWorkerData());
+		}
+	});
+
+	test('a failing presence callback still grants the Identify slot, and the shard keeps its presence', async () => {
+		const logError = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+		const failure = new Error('presence failed');
+		const encode = (value: unknown) => JSON.parse(JSON.stringify(value));
+		let client!: WorkerClient;
+		const manager = new WorkerManager({
+			mode: 'custom',
+			token: 'token',
+			intents: 0,
+			info: gatewayInfo(),
+			heartbeaterInterval: 0,
+			presence() {
+				throw failure;
+			},
+			adapter: {
+				spawn() {},
+				postMessage: (_workerId, body) => client.handleManagerMessages(encode(body)),
+			},
+		});
+		manager.set(0, {});
+		manager.connectQueue = new ConnectQueue(0, 16);
+		const handled: Promise<unknown>[] = [];
+		client = new WorkerClient({
+			postMessage: body => void handled.push(manager.handleWorkerMessage(encode(body))),
+		});
+		const presence = { since: null, activities: [], status: PresenceUpdateStatus.Idle, afk: false };
+		try {
+			client.setWorkerData(gatewayWorkerData());
+			// A reconnect of a running shard, then one of a shard a reshard is still connecting.
+			for (const resharding of [false, true]) {
+				const shard = client.createShard(0, { info: gatewayInfo(), compress: false });
+				(resharding ? client.resharding : client.shards).set(0, shard);
+				shard.options.presence = presence;
+				const identify = vi.fn();
+				(shard.options as unknown as { queueIdentify(connect: () => void): unknown }).queueIdentify(identify);
+				await Promise.all(handled.splice(0));
+				// spawn() runs inside the connect queue, after the message handler returns.
+				await new Promise(resolve => setImmediate(resolve));
+
+				expect(identify, resharding ? 'resharding' : 'running').toHaveBeenCalledOnce();
+				expect(shard.options.presence).toBe(presence);
+				client.shards.clear();
+				client.resharding.clear();
+			}
+			expect(logError).toHaveBeenCalledTimes(2);
+			expect(logError).toHaveBeenCalledWith('[Worker #0] presence for shard #0 failed; connecting without it', failure);
+		} finally {
+			logError.mockRestore();
+			client.shards.clear();
+			client.resharding.clear();
+			client.setWorkerData(gatewayWorkerData());
+		}
 	});
 });
 
@@ -1412,6 +2169,57 @@ describe('WorkerClient hot reload', () => {
 		}
 	});
 
+	test('a failing ready collector is reported without aborting the resumed readiness replay', async () => {
+		const { client, posted, onPacket } = workerClient();
+		const sequence: string[] = [];
+		const runEvent = vi.spyOn(client.events, 'runEvent').mockImplementation(async name => {
+			if (name !== 'RAW') sequence.push(name);
+		});
+		const onFail = vi.fn();
+		client.events.onFail = onFail;
+		const error = new Error('ready collector failed');
+		client.collectors.create({
+			event: 'ready',
+			filter() {
+				throw error;
+			},
+			run() {},
+		});
+		const shard = {
+			isReady: true,
+			isOpen: true,
+			data: { session_id: 'standby', resume_seq: 1, resume_gateway_url: 'wss://resume.discord.gg' },
+			options: { handlePayload: vi.fn() },
+			end: vi.fn(),
+			close: vi.fn(),
+			commitTransferredSession: vi.fn(),
+			async connectTransferredSession() {
+				shard.options.handlePayload(0, { t: 'RESUMED' });
+			},
+		};
+		try {
+			client.setWorkerData(workerData(true));
+			client.setServices({ cache: { adapter: new WorkerAdapter(client.workerData) } });
+			client.shards.set(0, shard as never);
+			await onPacket({ t: 'READY', d: { user: { id: '1', username: 'bot' }, application: { id: '2', flags: 0 } } });
+			await client.handleManagerMessages({
+				type: 'HOT_RELOAD_RESUME',
+				nonce: 'resume',
+				session: { session_id: 'original', resume_seq: 7, resume_gateway_url: 'wss://resume.discord.gg' },
+			});
+			await client.handleManagerMessages({ type: 'HOT_RELOAD_ACTIVATE', nonce: 'activate', botReady: true });
+
+			expect(posted.at(-1)).toEqual({ type: 'HOT_RELOAD_ACK', nonce: 'activate', workerId: 0 });
+			expect(sequence).toEqual(['WORKER_SHARDS_CONNECTED', 'READY', 'BOT_READY']);
+			expect(onFail).toHaveBeenCalledExactlyOnceWith('READY', error);
+		} finally {
+			runEvent.mockRestore();
+			client.shards.clear();
+			client.setServices({ cache: { adapter: new MemoryAdapter() } });
+			client.setWorkerData(workerData(false));
+		}
+	});
+
 	test('standby cache updates honor gateway interceptor rewrites and vetoes', async () => {
 		const handled = vi.fn();
 		const userHook = vi.fn();
@@ -1609,6 +2417,148 @@ describe('WorkerClient hot reload', () => {
 			await expect(rejected).rejects.toSatisfy(error => SeyfertError.is(error, 'HOT_RELOAD_IN_PROGRESS'));
 		} finally {
 			client.setWorkerData(workerData(false));
+		}
+	});
+});
+
+describe('worker readiness', () => {
+	/** A worker with two shards whose readiness the test sets, as their sockets would. */
+	function readinessWorker(hotReload = false) {
+		const posted: FakeMessage[] = [];
+		const client = new WorkerClient({ postMessage: body => void posted.push(body as FakeMessage) });
+		client.setWorkerData({ ...gatewayWorkerData(), shards: [0, 1], totalShards: 2, hotReload });
+		const shards = [0, 1].map(id => {
+			const shard = client.createShard(id, { info: { ...gatewayInfo(), shards: 2 }, compress: false });
+			client.shards.set(id, shard);
+			return shard;
+		});
+		const runEvent = vi.spyOn(client.events, 'runEvent');
+		const dispatch = (shardId: number, t: string, d: object = {}) =>
+			(client as unknown as { onPacket(packet: object, shardId: number): Promise<unknown> }).onPacket(
+				{ op: 0, s: 1, t, d },
+				shardId,
+			);
+		const ready = (shardId: number) => {
+			shards[shardId]!.data.session_id = `session-${shardId}`;
+			return dispatch(shardId, 'READY', readyPacket(shardId, 2).d);
+		};
+		const sent = (type: string) => posted.filter(body => body.type === type).length;
+		const ran = (event: string) => runEvent.mock.calls.filter(([name]) => name === event).length;
+		const restore = () => {
+			runEvent.mockRestore();
+			client.shards.clear();
+			client.setWorkerData(gatewayWorkerData());
+		};
+		return { client, shards, dispatch, ready, sent, ran, restore };
+	}
+
+	test('a shard resuming while the last one loads its guilds still reports the worker ready once', async () => {
+		for (const hotReload of [false, true]) {
+			const { shards, dispatch, ready, sent, ran, restore } = readinessWorker(hotReload);
+			try {
+				await ready(0);
+				shards[0]!.isReady = true;
+				await dispatch(0, 'GUILDS_READY');
+				// Shard 0 reconnects (op 7) and is resuming when shard 1 finishes loading its guilds.
+				shards[0]!.isReady = false;
+				await ready(1);
+				shards[1]!.isReady = true;
+				await dispatch(1, 'GUILDS_READY');
+				expect(sent('WORKER_READY')).toBe(0);
+
+				shards[0]!.isReady = true;
+				await dispatch(0, 'RESUMED');
+				await dispatch(1, 'RESUMED');
+				expect(sent('WORKER_READY'), hotReload ? 'standby' : 'active').toBe(1);
+				// A standby replacement records the handler for activation instead of running it.
+				expect(ran('WORKER_READY')).toBe(hotReload ? 0 : 1);
+			} finally {
+				restore();
+			}
+		}
+	});
+
+	test('a worker reports its readiness once per process, even after its shards re-identify', async () => {
+		const { client, shards, dispatch, ready, sent, ran, restore } = readinessWorker();
+		try {
+			await ready(0);
+			await ready(1);
+			for (const shard of shards) shard.isReady = true;
+			await Promise.all([dispatch(0, 'GUILDS_READY'), dispatch(1, 'GUILDS_READY')]);
+			// Shard 0 re-identifies (op 9) and loads its guilds again.
+			await ready(0);
+			await dispatch(0, 'GUILDS_READY');
+
+			expect([sent('WORKER_SHARDS_CONNECTED'), ran('WORKER_SHARDS_CONNECTED')]).toEqual([1, 1]);
+			expect([sent('WORKER_READY'), ran('WORKER_READY')]).toEqual([1, 1]);
+			await client.handleManagerMessages({ type: 'BOT_READY' });
+			await client.handleManagerMessages({ type: 'BOT_READY' });
+			expect(ran('BOT_READY')).toBe(1);
+		} finally {
+			restore();
+		}
+	});
+
+	test('a hot reload replacement runs botReady once, whether replayed on activation or sent later', async () => {
+		const { client, shards, dispatch, ready, sent, ran, restore } = readinessWorker(true);
+		try {
+			await ready(0);
+			await ready(1);
+			for (const shard of shards) shard.isReady = true;
+			await dispatch(0, 'GUILDS_READY');
+			await dispatch(1, 'GUILDS_READY');
+			expect(sent('WORKER_READY')).toBe(1);
+
+			await client.handleManagerMessages({ type: 'HOT_RELOAD_ACTIVATE', nonce: 'activate', botReady: true });
+			await vi.waitFor(() => expect(ran('BOT_READY')).toBe(1));
+			await client.handleManagerMessages({ type: 'BOT_READY' });
+			expect([ran('WORKER_SHARDS_CONNECTED'), ran('WORKER_READY'), ran('BOT_READY')]).toEqual([1, 1, 1]);
+		} finally {
+			restore();
+		}
+	});
+
+	test('the manager sends BOT_READY to worker 0 once per worker 0 process', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let hungWorker: number | undefined;
+		const harness = hotReloadHarness({
+			workers: 2,
+			heartbeaterInterval: 1_000,
+			behavior: workerId => ({ hung: hungWorker === workerId }),
+		});
+		const botReadyTo = (key: string) => harness.replies.get(key)?.filter(body => body.type === 'BOT_READY').length ?? 0;
+		const settle = async () => {
+			for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve));
+		};
+		try {
+			await harness.start();
+			expect([botReadyTo('0:0'), botReadyTo('1:0')]).toEqual([1, 0]);
+
+			// Readiness repeated by the same processes, as a worker that re-identifies used to report it.
+			harness.send(1, 0, { type: 'WORKER_READY' });
+			harness.send(0, 0, { type: 'WORKER_READY' });
+			await settle();
+			expect([botReadyTo('0:0'), botReadyTo('1:0')]).toEqual([1, 0]);
+
+			if (harness.manager.options.mode !== 'custom') throw new Error('Expected custom mode');
+			const adapter = harness.manager.options.adapter;
+			const spawn = adapter.spawn.bind(adapter);
+			adapter.spawn = (workerData, env) => {
+				hungWorker = undefined;
+				return spawn(workerData, env);
+			};
+			// Worker 0 stops answering heartbeats and is replaced by a new process, which runs botReady too.
+			hungWorker = 0;
+			await vi.advanceTimersByTimeAsync(2_000);
+			await harness.waitUntil(() => harness.log.includes('terminate 0:0'));
+			await harness.waitUntil(
+				() => (harness.replies.get('0:0')?.filter(body => body.type === 'ALLOW_CONNECT').length ?? 0) === 2,
+			);
+			await settle();
+			expect([botReadyTo('0:0'), botReadyTo('1:0')]).toEqual([2, 0]);
+		} finally {
+			vi.clearAllTimers();
+			vi.useRealTimers();
 		}
 	});
 });

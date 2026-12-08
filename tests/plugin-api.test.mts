@@ -1565,7 +1565,11 @@ describe('plugin api v3', () => {
 				const shard = client.createShard(0, { info: gatewayInfo(), compress: false, properties: {} as never });
 				if (kind === 'resharded worker') {
 					client.resharding.set(0, shard);
-					await client.handleManagerMessages({ type: 'CONNECT_ALL_SHARDS_RESHARDING', totalShards: 1 });
+					await client.handleManagerMessages({
+						type: 'CONNECT_ALL_SHARDS_RESHARDING',
+						totalShards: 1,
+						totalWorkers: 1,
+					});
 				}
 				dispatch = packet => shard.options.handlePayload(0, packet);
 			} else {

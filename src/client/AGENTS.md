@@ -60,7 +60,8 @@ failure/cleanup path.
    `runEvent()` and the event-specific collector.
 5. Dispatch commands, components, or modals after event execution for
    interaction packets, or prefix commands for message packets.
-6. Transform ready state and emit bot-ready when all shards are ready.
+6. Transform ready state and emit bot-ready once per process, when all shards are
+   first ready; GUILDS_READY and RESUMED both re-evaluate it until then.
 
 Outgoing gateway payloads pass through plugin wrappers before the configured
 send handler. A plugin may replace or veto a payload/packet with `null`; preserve

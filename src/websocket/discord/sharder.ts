@@ -108,6 +108,7 @@ export class ShardManager extends Map<number, Shard> {
 			presence: this.options.presence?.(shardId),
 			connectionTimeout: this.options.connectionTimeout,
 			reconnectTimeout: this.options.reconnectTimeout,
+			queueIdentify: connect => this.connectQueue.push(connect, shardId),
 		});
 
 		this.set(shardId, shard);
@@ -125,7 +126,7 @@ export class ShardManager extends Map<number, Shard> {
 					break;
 				}
 				this.debugger?.info(`${shard.id} add to connect queue`);
-				this.connectQueue.push(shard.connect.bind(shard));
+				this.connectQueue.push(shard.connect.bind(shard), shard.id);
 			}
 		}
 		await this.startResharder();
@@ -345,6 +346,6 @@ export class ShardManager extends Map<number, Shard> {
 			});
 		const shard = this.create(shardId);
 		shard.data = shardData;
-		return this.connectQueue.push(shard.connect.bind(shard));
+		return this.connectQueue.push(shard.connect.bind(shard), shardId);
 	}
 }

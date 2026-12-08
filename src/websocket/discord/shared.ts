@@ -69,16 +69,20 @@ export interface ShardManagerOptions extends ShardDetails {
 
 export interface CustomManagerAdapter {
 	/**
-	 * Delivers a message to a worker. `generation` identifies the worker instance: `0` for workers spawned
-	 * normally, and the `workerData.generation` of a hot reload replacement. While a worker is hot reloaded,
-	 * two instances share its id, so an adapter that supports hot reload must route by both values.
+	 * Delivers a message to one worker instance. `generation` is `0` for a worker spawned normally and
+	 * `workerData.generation` for a hot reload replacement. While a worker is hot reloaded, two instances share its
+	 * id, so an adapter used with hot reload must route by both values.
+	 *
+	 * Reject only when the instance is gone; a lost ALLOW_CONNECT leaves that shard waiting for its Identify slot.
 	 */
 	postMessage(workerId: number, body: unknown, generation?: number): Awaitable<unknown>;
 	spawn(workerData: WorkerData, env: Record<string, any>): Awaitable<unknown>;
 	/**
-	 * Stops one worker instance. Required for `WorkerManager.hotReload` in custom mode, which uses it to
-	 * remove a failed replacement or a drained worker. Messages from a non-zero generation must be passed to
-	 * `manager.handleWorkerMessage(message, generation)`, and a crashed instance reported with
+	 * Stops one worker instance. Required for `WorkerManager.hotReload` in custom mode, which uses it to remove a
+	 * failed replacement or a drained worker. An adapter used with hot reload must pass every message to
+	 * `manager.handleWorkerMessage(message, generation)` with the generation of the instance that sent it, `0`
+	 * included: an omitted generation means the worker’s active instance, which is the replacement once it is
+	 * activated, so replies meant for a draining worker would reach its replacement. Report a crashed instance with
 	 * `manager.handleWorkerExit(workerId, generation, error)`.
 	 */
 	terminate?(workerId: number, generation: number): Awaitable<unknown>;
@@ -94,7 +98,7 @@ interface WorkerManagerOptionsBase extends Omit<ShardManagerOptions, 'handlePayl
 	workerEnv?: Readonly<Record<string, string>>;
 
 	/**
-	 * @default 16
+	 * @default 8
 	 */
 	shardsPerWorker?: number;
 
@@ -185,6 +189,8 @@ export interface ShardOptions extends ShardDetails {
 	presence?: GatewayPresenceUpdateData;
 	reconnectTimeout?: number;
 	connectionTimeout?: number;
+	/** @internal Grants a reconnect that will identify a slot in the owning manager's Identify queue. */
+	queueIdentify?(connect: () => void): unknown;
 }
 
 export enum ShardSocketCloseCodes {
