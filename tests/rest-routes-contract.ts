@@ -3,6 +3,7 @@ import type {
 	APIApplication,
 	APIUnfurledMediaItem,
 	ApiHandler,
+	ApiHandlerOptions,
 	AttachmentFlags,
 	AuditLogEvent,
 	CacheListOptions,
@@ -11,6 +12,7 @@ import type {
 	Client,
 	EmbedFlags,
 	GuildFeature,
+	GuildMember,
 	GuildOnboardingStructure,
 	GuildWelcomeScreenStructure,
 	RESTDeleteRemoveTargetUserResult,
@@ -39,10 +41,22 @@ import type {
 	RESTPutAPIGuildIncidentActionsResult,
 	RESTPutAPIGuildOnboardingResult,
 	Snowflake,
+	TextGuildChannel,
 	UnfurledMediaItemContentScanFlags,
 	UnfurledMediaItemFlags,
+	VoiceChannel,
 } from 'seyfert';
-import { BaseGuildMember, GuildBan } from 'seyfert';
+import {
+	AutoModerationRule,
+	AutoModerationRuleEventType,
+	AutoModerationRuleTriggerType,
+	BaseChannel,
+	BaseGuildMember,
+	ChannelType,
+	GuildBan,
+	GuildEmoji,
+	WebhookChannelMethods,
+} from 'seyfert';
 
 declare const api: ApiHandler;
 declare const client: Client;
@@ -211,3 +225,56 @@ const cacheQueries: CacheQueries = { members: false, memberSearch: false };
 client.setServices({ cache: { queries: cacheQueries } });
 client.setServices({ cache: { queries: false } });
 client.setServices({ cache: { queries: resource => resource !== 'guilds' } });
+
+const restOptions = { token: 'token', timeout: 30_000, bucketSweepInterval: 0 } satisfies ApiHandlerOptions;
+expectType<ApiHandlerOptions>(restOptions);
+// @ts-expect-error REST timeouts are a number of milliseconds, not a duration string.
+expectType<ApiHandlerOptions>({ token: 'token', timeout: '30s' });
+// @ts-expect-error bucketSweepInterval is a number of milliseconds, not an on/off toggle.
+expectType<ApiHandlerOptions>({ token: 'token', bucketSweepInterval: true });
+void api.proxy
+	.channels('channel-id')
+	.messages.post({ body: { content: 'deadline' }, timeout: 3_000, signal: AbortSignal.timeout(1) });
+// @ts-expect-error A per-call timeout is a number of milliseconds.
+void api.proxy.channels('channel-id').messages.post({ body: { content: 'deadline' }, timeout: '3s' });
+// @ts-expect-error A per-call signal must be an AbortSignal, not its controller.
+void api.proxy.channels('channel-id').messages.get({ signal: new AbortController() });
+void api.request('GET', '/users/@me', { timeout: 0, signal: new AbortController().signal });
+
+// Shorters for audit-logged routes, and the structure methods over them, take a trailing audit log reason.
+declare const member: GuildMember;
+declare const voiceChannel: VoiceChannel;
+const autoModerationRuleBody = {
+	name: 'rule',
+	event_type: AutoModerationRuleEventType.MessageSend,
+	trigger_type: AutoModerationRuleTriggerType.Keyword,
+	actions: [],
+};
+const emojiImage = { data: 'https://cdn.example/emoji.png', type: 'url' } as const;
+client.members.addRole('guild-id', 'member-id', 'role-id', 'reason');
+client.members.removeRole('guild-id', 'member-id', 'role-id', 'reason');
+member.roles.add('role-id', 'reason');
+member.roles.remove('role-id', 'reason');
+BaseGuildMember.methods({ client, guildId: 'guild-id' }).addRole('member-id', 'role-id', 'reason');
+BaseGuildMember.methods({ client, guildId: 'guild-id' }).removeRole('member-id', 'role-id', 'reason');
+client.emojis.create('guild-id', { name: 'emoji', image: emojiImage }, 'reason');
+GuildEmoji.methods({ client, guildId: 'guild-id' }).create({ name: 'emoji', image: emojiImage }, 'reason');
+expectType<Promise<TextGuildChannel>>(
+	client.guilds.channels.create('guild-id', { name: 'channel', type: ChannelType.GuildText }, 'reason'),
+);
+expectType<Promise<TextGuildChannel>>(
+	BaseChannel.allMethods({ client, guildId: 'guild-id' }).create(
+		{ name: 'channel', type: ChannelType.GuildText },
+		'reason',
+	),
+);
+client.guilds.moderation.create('guild-id', autoModerationRuleBody, 'reason');
+AutoModerationRule.methods({ client, guildId: 'guild-id' }).create(autoModerationRuleBody, 'reason');
+client.channels.setVoiceStatus('channel-id', null, 'reason');
+voiceChannel.setVoiceStatus(null, 'reason');
+client.soundboards.create('guild-id', { name: 'sound', sound: 'data:audio/ogg;base64,' }, 'reason');
+client.soundboards.edit('guild-id', 'sound-id', { name: 'sound' }, 'reason');
+client.webhooks.create('channel-id', { name: 'hook' }, 'reason');
+WebhookChannelMethods.channel({ client, channelId: 'channel-id' }).create({ name: 'hook' }, 'reason');
+// @ts-expect-error The audit log reason is a trailing string, not an options object.
+member.roles.add('role-id', { reason: 'reason' });

@@ -2,6 +2,7 @@ import { randomUUID, type UUID } from 'node:crypto';
 import {
 	type Awaitable,
 	BASE_HOST,
+	createValidationMetadata,
 	delay,
 	Logger,
 	lazyLoadPackage,
@@ -63,6 +64,9 @@ type InternalApiRequestOptions = ApiRequestOptions & { _50xRetries?: number };
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_BUCKET_RESET_DELAY_MS = MAX_TIMER_DELAY_MS - 1;
 const MAX_SMART_BUCKET_RESET_AFTER_MS = Math.floor(MAX_TIMER_DELAY_MS / 1.5);
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_BUCKET_SWEEP_INTERVAL_MS = 60_000;
+const INTERACTION_CALLBACK_ROUTE = '/interactions/:id/:token/callback';
 
 function parseRateLimitCount(raw: string | null, minimum: number): null | number | undefined {
 	if (raw === null) return;
@@ -83,6 +87,7 @@ export class ApiHandler<TClient = unknown> {
 	ratelimits = new Map<string, Bucket>();
 	readyQueue: (() => void)[] = [];
 	private bucketAliases = new Map<string, string>();
+	private nextBucketSweepAt = 0;
 	private globalBlocks = new Map<string, (() => void)[]>();
 	private globalTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	cdn = CDNRouter.createProxy();
@@ -102,6 +107,9 @@ export class ApiHandler<TClient = unknown> {
 			...options,
 			userAgent: DefaultUserAgent,
 		};
+		if (options.timeout !== undefined) validateTimerDelay('timeout', options.timeout);
+		if (options.bucketSweepInterval !== undefined)
+			validateTimerDelay('bucketSweepInterval', options.bucketSweepInterval);
 		if (options.debug) this.debug = true;
 
 		const worker_threads = lazyLoadPackage<typeof import('node:worker_threads')>('node:worker_threads');
@@ -113,12 +121,19 @@ export class ApiHandler<TClient = unknown> {
 		if (options.workerProxy) this.workerPromises = new Map();
 
 		if (worker_threads?.parentPort) {
-			this.sendMessage = async body => {
+			this.sendMessage = body => {
+				// Structured clone would copy a view's whole backing buffer, and transferring the caller's buffers
+				// would detach them. A private copy of exactly the file's bytes can be transferred instead.
+				const transfer: ArrayBuffer[] = [];
+				const files = body.requestOptions.files?.map(file => {
+					if (!isBufferLike(file.data) || file.data instanceof ArrayBuffer) return file;
+					const data = toArrayBuffer(file.data);
+					transfer.push(data);
+					return { ...file, data };
+				});
 				worker_threads.parentPort!.postMessage(
-					body,
-					body.requestOptions.files
-						?.filter(x => !['string', 'boolean', 'number'].includes(typeof x.data))
-						.map(x => (x.data instanceof Buffer ? toArrayBuffer(x.data) : (x.data as ArrayBuffer))) ?? [],
+					{ ...body, requestOptions: { ...body.requestOptions, files } },
+					transfer,
 				);
 			};
 		} else if (process.send) {
@@ -127,10 +142,18 @@ export class ApiHandler<TClient = unknown> {
 					...body,
 					requestOptions: {
 						...body.requestOptions,
-						files: body.requestOptions.files?.map(file => {
-							if (file.data instanceof ArrayBuffer) file.data = toBuffer(file.data);
-							return file;
-						}),
+						// JSON IPC only revives Buffers; other binary data would arrive as plain objects.
+						files: body.requestOptions.files?.map(file =>
+							isBufferLike(file.data) && !Buffer.isBuffer(file.data)
+								? {
+										...file,
+										data:
+											file.data instanceof ArrayBuffer
+												? toBuffer(file.data)
+												: Buffer.from(file.data.buffer, file.data.byteOffset, file.data.byteLength),
+									}
+								: file,
+						),
 					},
 				};
 				process.send!(data);
@@ -188,10 +211,17 @@ export class ApiHandler<TClient = unknown> {
 		});
 	}
 
-	protected postMessage<T = unknown>(body: WorkerSendApiRequest) {
+	protected postMessage<T = unknown>(body: WorkerSendApiRequest, signal?: AbortSignal) {
 		this.sendMessage(body);
 		return new Promise<T>((res, rej) => {
+			// The manager keeps executing an aborted request; the caller is only released locally.
+			const onAbort = () => {
+				clearTimeout(timeout);
+				this.workerPromises!.delete(body.nonce);
+				rej(signal!.reason);
+			};
 			const timeout = setTimeout(() => {
+				signal?.removeEventListener('abort', onAbort);
 				this.workerPromises!.delete(body.nonce);
 				rej(
 					new SeyfertError('WORKER_TIMEOUT', {
@@ -202,17 +232,20 @@ export class ApiHandler<TClient = unknown> {
 						},
 					}),
 				);
-			}, WORKER_TIMEOUT_MS);
+			}, workerRequestWait(body.requestOptions.timeout));
 			this.workerPromises!.set(body.nonce, {
 				resolve: value => {
 					clearTimeout(timeout);
+					signal?.removeEventListener('abort', onAbort);
 					res(value);
 				},
 				reject: reason => {
 					clearTimeout(timeout);
+					signal?.removeEventListener('abort', onAbort);
 					rej(reason);
 				},
 			});
+			signal?.addEventListener('abort', onAbort, { once: true });
 		});
 	}
 
@@ -330,28 +363,44 @@ export class ApiHandler<TClient = unknown> {
 
 	async request<T = unknown>(method: HttpMethods, url: `/${string}`, request: ApiRequestOptions = {}): Promise<T> {
 		const requestOptions = { ...request } as InternalApiRequestOptions;
-		const { auth = true } = requestOptions;
+		const { auth = true, signal } = requestOptions;
 		let attempts = requestOptions._50xRetries ?? 0;
 		delete requestOptions._50xRetries;
 		const originTrace: { stack?: string } = {};
 		Error.captureStackTrace(originTrace, this.request);
+		if (requestOptions.timeout !== undefined) validateTimerDelay('timeout', requestOptions.timeout);
+		if (signal?.aborted) return Promise.reject(signal.reason);
 
 		if (this.options.workerProxy) {
 			const nonce = this.randomUUID();
-			return this.postMessage<T>({
-				method,
-				url,
-				type: 'WORKER_API_REQUEST',
-				workerId: this.workerData!.workerId,
-				nonce,
-				requestOptions: { auth, ...requestOptions },
-			});
+			// An AbortSignal cannot cross IPC (Bun throws DataCloneError); a numeric timeout is forwarded as is.
+			delete requestOptions.signal;
+			return this.postMessage<T>(
+				{
+					method,
+					url,
+					type: 'WORKER_API_REQUEST',
+					workerId: this.workerData!.workerId,
+					nonce,
+					requestOptions: { auth, ...requestOptions },
+				},
+				signal,
+			);
 		}
 		const route = requestOptions.route || this.routefy(url, method);
-		const provisionalRoute = requestOptions.route || `${method}:${route}`;
+		// Each interaction accepts one initial response and callbacks are outside the global limit, so they are sent
+		// without a bucket. An explicit `route` override keeps a bucket.
+		const burst = !requestOptions.route && route === INTERACTION_CALLBACK_ROUTE;
+		// routefy masks ids and tokens, but Discord scopes buckets by the top-level resource of the URL.
+		const provisionalRoute = requestOptions.route || `${method}:${route}:${majorParameter(url)}`;
+		if (!burst) this.sweepBuckets();
 		let bucketRoute = this.bucketAliases.get(provisionalRoute) ?? provisionalRoute;
+		const timeout =
+			requestOptions.timeout ?? validateTimerDelay('timeout', this.options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS);
 
 		const callback = async (next: () => void, resolve: (data: any) => void, reject: (err: unknown) => void) => {
+			// A sweep may have dropped the key this entry was queued under after learnBucket moved it; follow the alias.
+			if (!burst) bucketRoute = this.bucketAliases.get(provisionalRoute) ?? bucketRoute;
 			const headers = {
 				'User-Agent': this.options.userAgent,
 			} satisfies RequestHeaders;
@@ -372,43 +421,73 @@ export class ApiHandler<TClient = unknown> {
 			}
 
 			let response: Response;
+			let attempt: RequestAttempt | undefined;
 
 			try {
 				const requestUrl = `${this.options.domain}/${this.options.baseUrl}${finalUrl}`;
 				await this.notifyRequest(method, finalUrl, { ...request, auth });
 				this.debugger?.debug(`Sending, Method: ${method} | Url: [${finalUrl}](${route}) | Auth: ${auth}`);
+				attempt = createRequestAttempt(
+					timeout,
+					signal,
+					() =>
+						new SeyfertError('API_REQUEST_TIMEOUT', {
+							metadata: {
+								method,
+								// The masked route only: the final URL can carry a webhook or interaction token.
+								route,
+								timeout,
+								detail: `REST request timed out after ${timeout}ms: ${method} ${route}`,
+							},
+						}),
+				);
 				response = await fetch(requestUrl, {
 					method,
 					headers,
 					body: data,
+					signal: attempt?.signal,
 				});
 				this.debugger?.debug(`Received response: ${response.statusText}(${response.status})`);
 			} catch (err) {
-				this.debugger?.debug('Fetch error', err);
-				await this.notifyFailRequest(method, finalUrl, err, undefined, { ...request, auth });
+				// Runtimes differ in what fetch rejects with after an abort; report the abort reason itself.
+				const error = attempt?.signal.aborted ? attempt.signal.reason : err;
+				attempt?.dispose();
+				this.debugger?.debug('Fetch error', error);
+				await this.notifyFailRequest(method, finalUrl, error, undefined, { ...request, auth });
 				next();
-				reject(err);
+				reject(error);
 				return;
 			}
 
 			const now = Date.now();
 			const headerNow = Date.parse(response.headers.get('date') ?? '');
 
-			bucketRoute = this.learnBucket(provisionalRoute, bucketRoute, url, response, requestOptions.route !== undefined);
-			this.setRatelimitsBucket(bucketRoute, response);
-			this.setResetBucket(bucketRoute, response, now, headerNow, route);
-			this.ratelimits.get(bucketRoute)!.process();
+			if (!burst) {
+				bucketRoute = this.learnBucket(
+					provisionalRoute,
+					bucketRoute,
+					url,
+					response,
+					requestOptions.route !== undefined,
+				);
+				this.setRatelimitsBucket(bucketRoute, response);
+				this.setResetBucket(bucketRoute, response, now, headerNow, route);
+				this.ratelimits.get(bucketRoute)!.process();
+			}
 
 			const observerResponse = response.clone();
 			let result: unknown;
 			try {
 				result = await decodeResponse(response);
-			} catch (error) {
+			} catch (err) {
+				const error = attempt?.signal.aborted ? attempt.signal.reason : err;
+				attempt?.dispose();
 				await this.notifyFailRequest(method, finalUrl, error, response.status, { ...request, auth });
 				next();
 				reject(error);
 				return;
 			}
+			attempt?.dispose();
 
 			if (response.status >= 300) {
 				const errorResult = normalizeErrorResult(result);
@@ -448,12 +527,32 @@ export class ApiHandler<TClient = unknown> {
 		};
 
 		return new Promise((resolve, reject) => {
+			const entry: Bucket['queue'][number] = { next: callback, resolve, reject };
+			if (signal) {
+				const onAbort = () => {
+					// A queued entry is skipped by its bucket; an in-flight attempt is aborted by its own listener.
+					entry.cancelled = true;
+					reject(signal.reason);
+				};
+				const release = () => signal.removeEventListener('abort', onAbort);
+				entry.resolve = value => {
+					release();
+					resolve(value);
+				};
+				entry.reject = error => {
+					release();
+					reject(error);
+				};
+				signal.addEventListener('abort', onAbort, { once: true });
+			}
 			const dispatch = () => {
+				if (entry.cancelled) return;
+				if (burst) return void callback(() => {}, entry.resolve, entry.reject);
 				bucketRoute = this.bucketAliases.get(provisionalRoute) ?? bucketRoute;
 				if (!this.ratelimits.has(bucketRoute)) {
 					this.ratelimits.set(bucketRoute, new Bucket(1));
 				}
-				this.ratelimits.get(bucketRoute)!.push({ next: callback, resolve, reject }, request.unshift);
+				this.ratelimits.get(bucketRoute)!.push(entry, request.unshift);
 			};
 			const globalQueue = this.globalBlocks.get(this.globalRateLimitKey({ ...requestOptions, auth }));
 			if (globalQueue && !url.startsWith('/interactions/')) {
@@ -477,7 +576,8 @@ export class ApiHandler<TClient = unknown> {
 		const learnedRoute = `${hash}:${majorParameter(url)}`;
 		this.bucketAliases.set(provisionalRoute, learnedRoute);
 
-		const currentBucket = this.ratelimits.get(currentRoute)!;
+		// The provisional key may already be swept when a moved entry runs; start it on a fresh bucket then.
+		const currentBucket = this.ratelimits.get(currentRoute) ?? new Bucket(1);
 		const learnedBucket = this.ratelimits.get(learnedRoute);
 		if (!learnedBucket) {
 			this.ratelimits.set(learnedRoute, currentBucket);
@@ -603,16 +703,21 @@ export class ApiHandler<TClient = unknown> {
 
 		const wait = Math.floor(Math.random() * 1900 + 100);
 		this.debugger?.warn(`Handling a 50X status, retrying in ${wait}ms`);
-		callback();
+		// Like handle429, hold the bucket through the backoff and queue the retry at its head before releasing it, so
+		// requests queued behind it cannot overtake it. A retry parked behind an active global 429 gate is the
+		// exception: requests already in the bucket may run before the gate releases it.
 		await delay(wait);
-		return this.request(method, url, requestOptions as ApiRequestOptions)
+		const retry = this.request(method, url, requestOptions as ApiRequestOptions);
+		callback();
+		return retry
 			.then(value => {
 				resolve?.(value);
 				return value;
 			})
 			.catch(error => {
-				reject?.(error);
-				throw error;
+				// The bucket drops this promise, so a settled caller must not also see a rethrow.
+				if (!reject) throw error;
+				reject(error);
 			});
 	}
 
@@ -628,7 +733,8 @@ export class ApiHandler<TClient = unknown> {
 		now: number,
 		notifyUrl: `/${string}`,
 	) {
-		const bucket = this.ratelimits.get(route)!;
+		// Burst interaction callbacks have no bucket.
+		const bucket = this.ratelimits.get(route);
 		let retryAfter: number | undefined;
 
 		let data: Record<string, unknown> | undefined;
@@ -677,7 +783,7 @@ export class ApiHandler<TClient = unknown> {
 		if (this.debugger) {
 			const content = `${JSON.stringify(request)} `;
 			this.debugger.info(
-				`${response.headers.get('x-ratelimit-global') ? 'Global' : 'Unexpected'} 429: ${result.slice(0, 256)}\n${content} ${now} ${route} ${response.status}: ${bucket.remaining}/${bucket.limit} left | Reset ${retryAfter} (${bucket.reset - now}ms left) | Scope ${response.headers.get('x-ratelimit-scope')}`,
+				`${response.headers.get('x-ratelimit-global') ? 'Global' : 'Unexpected'} 429: ${result.slice(0, 256)}\n${content} ${now} ${route} ${response.status}: ${bucket?.remaining}/${bucket?.limit} left | Reset ${retryAfter} (${bucket ? bucket.reset - now : 0}ms left) | Scope ${response.headers.get('x-ratelimit-scope')}`,
 			);
 		}
 		if (retryAfter) await delay(retryAfter);
@@ -690,9 +796,29 @@ export class ApiHandler<TClient = unknown> {
 	}
 
 	clearResetInterval(route: string) {
-		clearInterval(this.ratelimits.get(route)!.processingResetAfter as NodeJS.Timeout);
-		this.ratelimits.get(route)!.processingResetAfter = undefined;
-		this.ratelimits.get(route)!.resetAfter = 0;
+		const bucket = this.ratelimits.get(route);
+		if (!bucket) return;
+		clearTimeout(bucket.processingResetAfter as NodeJS.Timeout);
+		bucket.processingResetAfter = undefined;
+		bucket.resetAfter = 0;
+	}
+
+	/**
+	 * Forgets buckets that are idle and past their reset, and aliases left without a target. It runs lazily from
+	 * request() at most once per `bucketSweepInterval`; a queued, in-flight or parked bucket is never dropped.
+	 */
+	private sweepBuckets(now = Date.now()) {
+		const interval = this.options.bucketSweepInterval ?? DEFAULT_BUCKET_SWEEP_INTERVAL_MS;
+		if (!interval || now < this.nextBucketSweepAt) return;
+		this.nextBucketSweepAt = now + interval;
+		for (const [key, bucket] of this.ratelimits) {
+			if (bucket.queue.length || bucket.processing || bucket.processingResetAfter) continue;
+			if (Math.max(bucket.reset, bucket.last ?? 0) + interval > now) continue;
+			this.ratelimits.delete(key);
+		}
+		for (const [alias, target] of this.bucketAliases) {
+			if (!this.ratelimits.has(target)) this.bucketAliases.delete(alias);
+		}
 	}
 
 	setResetBucket(route: string, resp: Response, now: number, headerNow: number, normalizedRoute = route) {
@@ -810,7 +936,7 @@ export class ApiHandler<TClient = unknown> {
 
 	routefy(url: string, method: HttpMethods): `/${string}` {
 		if (url.startsWith('/interactions/') && url.endsWith('/callback')) {
-			return '/interactions/:id/:token/callback';
+			return INTERACTION_CALLBACK_ROUTE;
 		}
 
 		let route = url
@@ -830,8 +956,6 @@ export class ApiHandler<TClient = unknown> {
 				method += '_NEW';
 			}
 			route = method + route;
-		} else if (method === 'GET' && /\/guilds\/[0-9]+\/channels$/.test(route)) {
-			route = '/guilds/:id/channels';
 		}
 		if (method === 'PUT' || method === 'DELETE') {
 			const index = route.indexOf('/reactions');
@@ -843,7 +967,10 @@ export class ApiHandler<TClient = unknown> {
 	}
 }
 
-export type RequestOptions = Pick<ApiRequestOptions, 'reason' | 'auth' | 'appendToFormData' | 'token'>;
+export type RequestOptions = Pick<
+	ApiRequestOptions,
+	'reason' | 'auth' | 'appendToFormData' | 'token' | 'timeout' | 'signal'
+>;
 
 export type RestArguments<
 	B extends ApiRequestBody | undefined,
@@ -870,6 +997,53 @@ export type RestArgumentsNoBody<Q extends never | Record<string, any> = never> =
 export type RestArgumentsRequiredQuery<Q extends Record<string, any>> = Omit<RestArgumentsNoBody<Q>, 'query'> & {
 	query: Q;
 };
+
+/**
+ * How long a worker waits for the manager to answer a proxied request. A per-call deadline is added to the usual
+ * liveness window, so a long attempt the manager is still allowed to run is not cut short on the worker.
+ */
+function workerRequestWait(timeout: number | undefined) {
+	return Math.min(MAX_TIMER_DELAY_MS, WORKER_TIMEOUT_MS + (timeout || 0));
+}
+
+function validateTimerDelay(option: string, value: number) {
+	if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_TIMER_DELAY_MS) return value;
+	throw new SeyfertError('BAD_OPTION', {
+		metadata: createValidationMetadata(`milliseconds between 0 and ${MAX_TIMER_DELAY_MS}`, value, {
+			option,
+			detail: `${option} must be a number of milliseconds between 0 and ${MAX_TIMER_DELAY_MS}.`,
+		}),
+	});
+}
+
+interface RequestAttempt {
+	signal: AbortSignal;
+	dispose(): void;
+}
+
+/**
+ * Builds the signal for one fetch attempt from the per-attempt deadline and the caller's signal. It is composed by
+ * hand because AbortSignal.any is missing on older supported runtimes and the deadline needs its own reason.
+ */
+function createRequestAttempt(
+	timeout: number,
+	signal: AbortSignal | undefined,
+	createTimeoutError: () => unknown,
+): RequestAttempt | undefined {
+	if (!timeout && !signal) return;
+	const controller = new AbortController();
+	const timer = timeout ? setTimeout(() => controller.abort(createTimeoutError()), timeout) : undefined;
+	const forwardAbort = () => controller.abort(signal!.reason);
+	if (signal?.aborted) forwardAbort();
+	else signal?.addEventListener('abort', forwardAbort, { once: true });
+	return {
+		signal: controller.signal,
+		dispose() {
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', forwardAbort);
+		},
+	};
+}
 
 function freezeRestPayload<T extends object>(payload: T): Readonly<T> {
 	return Object.freeze(payload);
