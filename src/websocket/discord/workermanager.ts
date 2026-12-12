@@ -345,7 +345,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		this.observe(async () => {
 			// A hung instance would keep its gateway sessions and keep talking as the active worker.
 			if (previous) {
-				await Promise.resolve(this.terminateInstance(workerId, previousGeneration, previous)).catch(error =>
+				await this.terminateInstance(workerId, previousGeneration, previous).catch(error =>
 					this.reportError(`[Worker #${workerId}] failed to stop the unresponsive worker`, error),
 				);
 			}
@@ -1060,7 +1060,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					});
 				}
 			} else if (replacement) {
-				await Promise.resolve(this.terminateInstance(workerId, generation, replacement)).catch(error =>
+				await this.terminateInstance(workerId, generation, replacement).catch(error =>
 					this.reportError(`[Worker #${workerId}] failed to stop the hot reload replacement`, error),
 				);
 			}
@@ -1242,7 +1242,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		} catch (error) {
 			this.reportError(`[Worker #${workerId}] replaced worker did not finish draining`, error);
 		}
-		await Promise.resolve(this.terminateInstance(workerId, previousGeneration, previous)).catch(error =>
+		await this.terminateInstance(workerId, previousGeneration, previous).catch(error =>
 			this.reportError(`[Worker #${workerId}] failed to stop the replaced worker`, error),
 		);
 		this.standbyWorkers.delete(instanceKey(workerId, previousGeneration));
@@ -1297,7 +1297,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		}
 	}
 
-	private terminateInstance(workerId: number, generation: number, worker: ManagedWorker): Awaitable<unknown> {
+	private async terminateInstance(workerId: number, generation: number, worker: ManagedWorker): Promise<unknown> {
 		switch (this.options.mode) {
 			case 'threads':
 				return (worker as WorkerThreadsWorker).terminate();

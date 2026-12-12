@@ -426,7 +426,7 @@ export class ApiHandler<TClient = unknown> {
 			try {
 				const requestUrl = `${this.options.domain}/${this.options.baseUrl}${finalUrl}`;
 				await this.notifyRequest(method, finalUrl, { ...request, auth });
-				this.debugger?.debug(`Sending, Method: ${method} | Url: [${finalUrl}](${route}) | Auth: ${auth}`);
+				this.debugger?.debug(`Sending, Method: ${method} | Route: ${route} | Auth: ${auth}`);
 				attempt = createRequestAttempt(
 					timeout,
 					signal,
@@ -722,7 +722,7 @@ export class ApiHandler<TClient = unknown> {
 	}
 
 	async handle429(
-		route: string,
+		bucketKey: string,
 		method: HttpMethods,
 		url: `/${string}`,
 		request: ApiRequestOptions,
@@ -733,8 +733,9 @@ export class ApiHandler<TClient = unknown> {
 		now: number,
 		notifyUrl: `/${string}`,
 	) {
-		// Burst interaction callbacks have no bucket.
-		const bucket = this.ratelimits.get(route);
+		// Both learned and provisional bucket keys can contain the webhook token.
+		const bucket = this.ratelimits.get(bucketKey);
+		const route = this.routefy(url, method);
 		let retryAfter: number | undefined;
 
 		let data: Record<string, unknown> | undefined;
@@ -781,9 +782,8 @@ export class ApiHandler<TClient = unknown> {
 		await this.notifyRatelimit(response, request, method, notifyUrl);
 
 		if (this.debugger) {
-			const content = `${JSON.stringify(request)} `;
 			this.debugger.info(
-				`${response.headers.get('x-ratelimit-global') ? 'Global' : 'Unexpected'} 429: ${result.slice(0, 256)}\n${content} ${now} ${route} ${response.status}: ${bucket?.remaining}/${bucket?.limit} left | Reset ${retryAfter} (${bucket ? bucket.reset - now : 0}ms left) | Scope ${response.headers.get('x-ratelimit-scope')}`,
+				`${response.headers.get('x-ratelimit-global') ? 'Global' : 'Unexpected'} 429: ${result.slice(0, 256)}\n${now} ${method} ${route} ${response.status}: ${bucket?.remaining}/${bucket?.limit} left | Reset ${retryAfter} (${bucket ? bucket.reset - now : 0}ms left) | Scope ${response.headers.get('x-ratelimit-scope')}`,
 			);
 		}
 		if (retryAfter) await delay(retryAfter);
@@ -945,7 +945,7 @@ export class ApiHandler<TClient = unknown> {
 			)
 			.replace(/\/reactions\/[^/]+/g, '/reactions/:id')
 			.replace(/\/reactions\/:id\/[^/]+/g, '/reactions/:id/:userID')
-			.replace(/^\/webhooks\/(\d+)\/[A-Za-z0-9-_]{64,}/, '/webhooks/$1/:token');
+			.replace(/^\/webhooks\/(\d+)\/[^/?]+/, '/webhooks/$1/:token');
 
 		if (method === 'DELETE' && route.endsWith('/messages/:id')) {
 			const messageID = url.slice(url.lastIndexOf('/') + 1);

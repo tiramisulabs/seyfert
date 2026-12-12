@@ -343,6 +343,13 @@ export class Cache {
 	getDirectMemoryAdapter(patch: boolean): MemoryAdapter<any> | undefined {
 		const adapter = this.adapter;
 		if (!(adapter instanceof MemoryAdapter)) return undefined;
+		// Direct writes construct keys inline. A custom ban or user key must go through the resource's hash method.
+		if (
+			this.bans &&
+			(this.bans.hashGuildId !== Bans.prototype.hashGuildId || this.bans.hashId !== Bans.prototype.hashId)
+		)
+			return undefined;
+		if (this.users && this.users.hashId !== Users.prototype.hashId) return undefined;
 		if (patch) {
 			if (this.bulkPatch !== defaultCacheBulkPatch) return undefined;
 			if (adapter.bulkPatch !== defaultMemoryBulkPatch) return undefined;

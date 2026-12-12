@@ -436,6 +436,27 @@ describe('Discord REST rate limits', () => {
 		}
 	});
 
+	test.each([false, true])(
+		'a malformed 429 keeps the webhook token out of diagnostics (bucket hash: %s)',
+		async hash => {
+			const api = createApi();
+			const log = vi.fn();
+			api.debugger = { debug: log, warn: log, info: log } as never;
+			const token = 'w'.repeat(80);
+			const headers = new Headers();
+			if (hash) headers.set('x-ratelimit-bucket', 'shared');
+			vi.stubGlobal('fetch', async () => new Response('rate limited', { status: 429, headers }));
+
+			await expect(api.request('POST', `/webhooks/100000000000000001/${token}`, { auth: false })).rejects.toMatchObject(
+				{
+					code: 'INVALID_RETRY_AFTER',
+					metadata: { route: '/webhooks/100000000000000001/:token' },
+				},
+			);
+			expect(JSON.stringify(log.mock.calls)).not.toContain(token);
+		},
+	);
+
 	test('keeps queued requests throttled when bucket counts are malformed', async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(1_700_000_000_000);
@@ -745,6 +766,7 @@ describe('REST bucket keying and retention', () => {
 	});
 
 	test('a cancelled entry behind an in-flight request does not wedge its bucket', () => {
+		vi.useFakeTimers();
 		const bucket = new Bucket(10);
 		const sent: string[] = [];
 		let releaseA: (() => void) | undefined;

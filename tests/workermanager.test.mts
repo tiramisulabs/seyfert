@@ -1225,6 +1225,41 @@ describe('WorkerManager hot reload', () => {
 		}
 	});
 
+	test.each(['throw', 'reject'])('a termination failure still allows heartbeat replacement (%s)', async mode => {
+		vi.useFakeTimers();
+		const failure = new Error('worker already exited');
+		const log = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+		const spawn = vi.fn();
+		const manager = new WorkerManager({
+			mode: 'custom',
+			token: 'token',
+			intents: 0,
+			info: gatewayInfo(),
+			shardsPerWorker: 1,
+			heartbeaterInterval: 1_000,
+			adapter: {
+				spawn,
+				postMessage() {},
+				terminate() {
+					if (mode === 'throw') throw failure;
+					return Promise.reject(failure);
+				},
+			},
+		});
+		try {
+			manager.prepareWorkers([[0]]);
+			await manager.workerQueue.shift()!();
+			await vi.advanceTimersByTimeAsync(2_000);
+			expect(log).toHaveBeenCalledWith(expect.any(String), failure);
+			expect(spawn).toHaveBeenCalledTimes(2);
+			expect(manager.has(0)).toBe(true);
+		} finally {
+			manager.heartbeater.unregister(0);
+			log.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	test('a heartbeat respawn stops the unresponsive hot reload replacement before starting over', async () => {
 		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 		let hung = false;

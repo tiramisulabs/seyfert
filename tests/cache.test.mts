@@ -2213,6 +2213,21 @@ describe('event dispatch with a failing cache adapter', () => {
 });
 
 describe('MemoryAdapter flat buckets and hybrid relationships', () => {
+	test.each(['ban', 'user'])('ban writes respect custom %s keys on MemoryAdapter', async resource => {
+		const { cache } = new Client();
+		const bans = cache.bans!;
+		const users = cache.users!;
+		if (resource === 'ban') bans.hashGuildId = (guild, id) => `ban.${guild}.custom-${id}`;
+		else users.hashId = id => `user.custom-${id}`;
+		const user = apiUser();
+		await bans.set(CacheFrom.Rest, user.id, 'guild', { user, reason: 'spam' });
+
+		expect(await bans.get(user.id, 'guild')).toMatchObject({ reason: 'spam', user: { id: user.id } });
+		expect(await bans.values('guild')).toHaveLength(1);
+		await bans.remove(user.id, 'guild');
+		expect(await bans.count('guild')).toBe(0);
+	});
+
 	test('promotes relationships from array to Set at 128 entries and handles removals across the threshold', () => {
 		const adapter = new MemoryAdapter();
 		const guildId = 'guild-large';
