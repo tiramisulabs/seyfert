@@ -12,10 +12,13 @@ export class Members extends GuildBasedResource<any, APIGuildMember> {
 	}
 
 	override get(id: string, guild: string): ReturnCache<GuildMemberStructure | undefined> {
-		return fakePromise(super.get(id, guild)).then(rawMember =>
-			fakePromise(this.client.cache.users?.raw(id)).then(user =>
-				rawMember && user ? Transformers.GuildMember(this.client, rawMember, user, guild) : undefined,
-			),
+		// Both reads are issued now, so an event hook observes the user as it was before its packet's cache write.
+		const member = super.get(id, guild);
+		const user = this.client.cache.users?.raw(id);
+		return fakePromise(
+			member instanceof Promise || user instanceof Promise ? Promise.all([member, user]) : ([member, user] as const),
+		).then(([rawMember, rawUser]) =>
+			rawMember && rawUser ? Transformers.GuildMember(this.client, rawMember, rawUser, guild) : undefined,
 		);
 	}
 
