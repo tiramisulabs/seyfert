@@ -30,6 +30,7 @@
 - Coverage group:
 - Decision / rationale:
 ```
+
 ## Ledger skeleton
 
 ```markdown

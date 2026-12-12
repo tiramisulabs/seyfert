@@ -40,9 +40,10 @@ Require a concrete failure mode for every correctness finding. Trace it from an 
 - **Surface economy**: exports, options, events, and configuration no consumer needs; public surface that exists because it was easy, not because it was asked for.
 - **Noise**: tests that can only fail when someone edits the literal they assert, runtime assertions restating a type declaration, tests added for code the change did not touch; defensive branches, retries, timeouts, or guards for failures the package's environment and purpose exclude. Both are negative findings — flag their presence, not their absence.
 
-## Self-review disposition
+## Report
 
 - Rank correctness findings by impact and reachability, then quality findings by maintenance weight. Keep micro polish visibly separate and do not inflate it into substance.
 - Give each finding evidence (`file:line`), the concrete failure or maintenance cost, affected contract, and the smallest coherent fix.
-- Keep performance and security out of scope unless the request, changed contract, or observed evidence makes either specialty relevant.
-- During authorized implementation, fix confirmed in-scope issues, rerun affected checks, and include only unresolved limitations in the final report.
+- If there are no findings, say so explicitly and name residual risks or checks that were unavailable.
+- State explicitly whether performance and security were in scope; correctness and quality review does not silently include either specialty.
+- Deliver the assessment and stop. Apply fixes only with explicit instruction.
