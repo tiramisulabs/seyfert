@@ -1,16 +1,26 @@
 import type { ReturnCache } from '../..';
 import { type StickerStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APISticker } from '../../types';
 import { GuildRelatedResource } from './default/guild-related';
+import { mapRead } from './default/read';
+
+function buildSticker(raw: APISticker | undefined, client: UsingClient) {
+	return raw ? Transformers.Sticker(client, raw) : undefined;
+}
+
+function mapStickers(stickers: APISticker[], client: UsingClient): StickerStructure[] {
+	const len = stickers.length;
+	const out = new Array<StickerStructure>(len);
+	for (let i = 0; i < len; i++) out[i] = Transformers.Sticker(client, stickers[i]!);
+	return out;
+}
 
 export class Stickers extends GuildRelatedResource<any, APISticker> {
 	namespace = 'sticker';
 
 	override get(id: string): ReturnCache<StickerStructure | undefined> {
-		return fakePromise(super.get(id)).then(rawSticker =>
-			rawSticker ? Transformers.Sticker(this.client, rawSticker) : undefined,
-		);
+		return mapRead(super.get(id), buildSticker, this.client);
 	}
 
 	raw(id: string): ReturnCache<APISticker | undefined> {
@@ -18,9 +28,7 @@ export class Stickers extends GuildRelatedResource<any, APISticker> {
 	}
 
 	override bulk(ids: string[]): ReturnCache<StickerStructure[]> {
-		return fakePromise(super.bulk(ids) as APISticker[]).then(emojis =>
-			emojis.map(rawSticker => Transformers.Sticker(this.client, rawSticker)),
-		);
+		return mapRead(super.bulk(ids) as APISticker[], mapStickers, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<APISticker[]> {
@@ -28,9 +36,7 @@ export class Stickers extends GuildRelatedResource<any, APISticker> {
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<StickerStructure[]> {
-		return fakePromise(super.values(guild) as APISticker[]).then(emojis =>
-			emojis.map(rawSticker => Transformers.Sticker(this.client, rawSticker)),
-		);
+		return mapRead(super.values(guild) as APISticker[], mapStickers, this.client);
 	}
 
 	valuesRaw(guild: string): ReturnCache<APISticker[]> {

@@ -1,8 +1,9 @@
 import type { BulkWriteKey, CacheFrom, ReturnCache } from '../..';
 import { type GuildBanStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
 import type { ActuallyBan, APIBan, GatewayGuildBanModifyDispatchData } from '../../types';
 import { GuildBasedResource } from './default/guild-based';
+import { mapRead } from './default/read';
+
 export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchData | APIBan> {
 	namespace = 'ban';
 
@@ -13,11 +14,12 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 
 	/** The banned user is read from the users cache; a ban whose user is not cached resolves to `undefined`. */
 	override get(id: string, guild: string): ReturnCache<GuildBanStructure | undefined> {
-		return fakePromise(super.get(id, guild)).then(rawBan =>
-			fakePromise(this.cache.users?.raw(id)).then(user =>
-				rawBan && user ? Transformers.GuildBan(this.client, { ...rawBan, user }, guild) : undefined,
-			),
-		);
+		return mapRead(super.get(id, guild), ban => {
+			if (!ban) return undefined;
+			return mapRead(this.cache.users?.raw(id), user =>
+				user ? Transformers.GuildBan(this.client, { ...ban, user }, guild) : undefined,
+			);
+		});
 	}
 
 	raw(id: string, guild: string): ReturnCache<Omit<GatewayGuildBanModifyDispatchData | APIBan, 'user'> | undefined> {
@@ -26,7 +28,7 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 
 	/** Bans whose user is not cached are left out. */
 	override bulk(ids: string[], guild: string): ReturnCache<GuildBanStructure[]> {
-		return fakePromise(super.bulk(ids, guild)).then(bans => this.withUsers(bans, guild));
+		return mapRead(super.bulk(ids, guild), bans => this.withUsers(bans, guild));
 	}
 
 	bulkRaw(ids: string[], guild: string): ReturnCache<Omit<GatewayGuildBanModifyDispatchData | APIBan, 'user'>[]> {
@@ -35,7 +37,7 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 
 	/** Bans whose user is not cached are left out. */
 	override values(guild: '*' | (string & {})): ReturnCache<GuildBanStructure[]> {
-		return fakePromise(super.values(guild)).then(bans => this.withUsers(bans, guild));
+		return mapRead(super.values(guild), bans => this.withUsers(bans, guild));
 	}
 
 	valuesRaw(guild: string): ReturnCache<Omit<GatewayGuildBanModifyDispatchData | APIBan, 'user'>[]> {
@@ -59,13 +61,17 @@ export class Bans extends GuildBasedResource<any, GatewayGuildBanModifyDispatchD
 
 	private withUsers(bans: (ActuallyBan | undefined)[], guild: string): ReturnCache<GuildBanStructure[]> {
 		const ids = bans.flatMap(ban => (ban ? [ban.id] : []));
-		return fakePromise(this.cache.users?.bulkRaw(ids)).then(users => {
+		return mapRead(this.cache.users?.bulkRaw(ids), users => {
 			if (!users) return [];
 			const usersById = new Map(users.map(user => [user.id, user]));
-			return bans.flatMap(ban => {
-				const user = ban && usersById.get(ban.id);
-				return user ? [Transformers.GuildBan(this.client, { ...ban, user }, guild)] : [];
-			});
+			const result: GuildBanStructure[] = [];
+			for (const ban of bans) {
+				if (!ban) continue;
+				const user = usersById.get(ban.id);
+				if (user)
+					result.push(Transformers.GuildBan(this.client, { ...ban, user }, guild === '*' ? ban.guild_id : guild));
+			}
+			return result;
 		});
 	}
 }

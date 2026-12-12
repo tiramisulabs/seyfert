@@ -1,9 +1,21 @@
 import type { StageInstanceStructure } from '../../client/transformers';
 import { Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APIStageInstance } from '../../types';
 import type { ReturnCache } from '../index';
 import { GuildRelatedResource } from './default/guild-related';
+import { mapRead } from './default/read';
+
+function buildStageInstance(raw: APIStageInstance | undefined, client: UsingClient) {
+	return raw ? Transformers.StageInstance(client, raw) : undefined;
+}
+
+function mapStageInstances(instances: APIStageInstance[], client: UsingClient): StageInstanceStructure[] {
+	const len = instances.length;
+	const out = new Array<StageInstanceStructure>(len);
+	for (let i = 0; i < len; i++) out[i] = Transformers.StageInstance(client, instances[i]!);
+	return out;
+}
 
 export class StageInstances extends GuildRelatedResource<any, APIStageInstance> {
 	namespace = 'stage_instance';
@@ -15,9 +27,7 @@ export class StageInstances extends GuildRelatedResource<any, APIStageInstance> 
 	}
 
 	override get(id: string): ReturnCache<StageInstanceStructure | undefined> {
-		return fakePromise(super.get(id)).then(raw =>
-			raw ? Transformers.StageInstance(this.client, raw as APIStageInstance) : undefined,
-		);
+		return mapRead(super.get(id) as APIStageInstance | undefined, buildStageInstance, this.client);
 	}
 
 	raw(id: string): ReturnCache<APIStageInstance | undefined> {
@@ -25,9 +35,7 @@ export class StageInstances extends GuildRelatedResource<any, APIStageInstance> 
 	}
 
 	override bulk(ids: string[]): ReturnCache<StageInstanceStructure[]> {
-		return fakePromise(super.bulk(ids) as APIStageInstance[]).then(instances =>
-			instances.map(instance => Transformers.StageInstance(this.client, instance)),
-		);
+		return mapRead(super.bulk(ids) as APIStageInstance[], mapStageInstances, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<APIStageInstance[]> {
@@ -35,9 +43,7 @@ export class StageInstances extends GuildRelatedResource<any, APIStageInstance> 
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<StageInstanceStructure[]> {
-		return fakePromise(super.values(guild) as APIStageInstance[]).then(instances =>
-			instances.map(instance => Transformers.StageInstance(this.client, instance)),
-		);
+		return mapRead(super.values(guild) as APIStageInstance[], mapStageInstances, this.client);
 	}
 
 	valuesRaw(guild: string): ReturnCache<APIStageInstance[]> {

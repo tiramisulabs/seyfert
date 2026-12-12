@@ -67,6 +67,7 @@ import {
 	VideoQualityMode,
 } from '../types';
 import { DiscordBase } from './extra/DiscordBase';
+import { defineLazyProperties } from './extra/lazy';
 import { PermissionsBitField } from './extra/Permissions';
 import type { GuildMember } from './GuildMember';
 import type { GuildRole } from './GuildRole';
@@ -219,38 +220,13 @@ interface IChannelTypes {
 export interface BaseGuildChannel extends ObjectToLower<Omit<APIGuildChannel<ChannelType>, 'permission_overwrites'>> {}
 export class BaseGuildChannel extends BaseChannel<ChannelType> {
 	declare guildId: string;
+	declare invites: ReturnType<typeof channelInvites>;
+	/** Methods for this channel's overwrites; the payload's `permission_overwrites` live in `cache.overwrites`. */
+	declare permissionOverwrites: ReturnType<typeof channelPermissionOverwrites>;
 
 	constructor(client: UsingClient, data: APIGuildChannel<ChannelType>) {
-		const { permission_overwrites, ...rest } = data;
-		super(client, rest);
+		super(client, data);
 	}
-
-	invites = {
-		list: () => this.client.invites.channels.list(this.id),
-		create: (data: Omit<CreateInviteFromChannel, 'channelId'>) =>
-			this.client.invites.channels.create({
-				...data,
-				channelId: this.id,
-			}),
-		delete: (code: string, reason?: string) => this.client.invites.delete(code, reason),
-	};
-
-	permissionOverwrites = {
-		fetch: (): ReturnType<Overwrites['get']> =>
-			this.client.cache.overwrites?.get(this.id) ||
-			(this.client.cache.adapter.isAsync ? (Promise.resolve() as never) : undefined),
-		values: (): ReturnCache<ReturnType<Overwrites['values']>> =>
-			this.guildId
-				? this.client.cache.overwrites?.values(this.guildId) ||
-					(this.client.cache.adapter.isAsync ? (Promise.resolve([]) as never) : [])
-				: this.client.cache.adapter.isAsync
-					? (Promise.resolve([]) as never)
-					: [],
-		edit: (overwriteId: string, body: ChannelShorterOverwriteBody, reason?: string) =>
-			this.client.channels.editOverwrite(this.id, overwriteId, body, { guildId: this.guildId, reason }),
-		delete: (overwriteId: string, reason?: string) =>
-			this.client.channels.deleteOverwrite(this.id, overwriteId, { guildId: this.guildId, reason }),
-	};
 
 	memberPermissions(member: GuildMember, checkAdmin = true) {
 		return this.client.channels.memberPermissions(this.id, member, checkAdmin);
@@ -312,21 +288,51 @@ export class BaseGuildChannel extends BaseChannel<ChannelType> {
 	}
 }
 
+function channelInvites(channel: BaseGuildChannel) {
+	return {
+		list: () => channel.client.invites.channels.list(channel.id),
+		create: (data: Omit<CreateInviteFromChannel, 'channelId'>) =>
+			channel.client.invites.channels.create({
+				...data,
+				channelId: channel.id,
+			}),
+		delete: (code: string, reason?: string) => channel.client.invites.delete(code, reason),
+	};
+}
+
+function channelPermissionOverwrites(channel: BaseGuildChannel) {
+	return {
+		fetch: (): ReturnType<Overwrites['get']> =>
+			channel.client.cache.overwrites?.get(channel.id) ||
+			(channel.client.cache.adapter.isAsync ? (Promise.resolve() as never) : undefined),
+		values: (): ReturnCache<ReturnType<Overwrites['values']>> =>
+			channel.guildId
+				? channel.client.cache.overwrites?.values(channel.guildId) ||
+					(channel.client.cache.adapter.isAsync ? (Promise.resolve([]) as never) : [])
+				: channel.client.cache.adapter.isAsync
+					? (Promise.resolve([]) as never)
+					: [],
+		edit: (overwriteId: string, body: ChannelShorterOverwriteBody, reason?: string) =>
+			channel.client.channels.editOverwrite(channel.id, overwriteId, body, { guildId: channel.guildId, reason }),
+		delete: (overwriteId: string, reason?: string) =>
+			channel.client.channels.deleteOverwrite(channel.id, overwriteId, { guildId: channel.guildId, reason }),
+	};
+}
+
+defineLazyProperties(BaseGuildChannel, {
+	invites: channelInvites,
+	permissionOverwrites: channelPermissionOverwrites,
+});
+
 export interface MessagesMethods extends BaseNoEditableChannel<ChannelType> {}
 export class MessagesMethods extends DiscordBase {
 	typing() {
 		return this.client.channels.typing(this.id);
 	}
 
-	messages = MessagesMethods.messages({
-		client: this.client,
-		channelId: this.id,
-	});
-	pins = MessagesMethods.pins({ client: this.client, channelId: this.id });
-	reactions = MessagesMethods.reactions({
-		client: this.client,
-		channelId: this.id,
-	});
+	declare messages: ReturnType<typeof MessagesMethods.messages>;
+	declare pins: ReturnType<typeof MessagesMethods.pins>;
+	declare reactions: ReturnType<typeof MessagesMethods.reactions>;
 
 	static messages(ctx: MethodContext<{ channelId: string }>) {
 		return {
@@ -417,6 +423,12 @@ export class MessagesMethods extends DiscordBase {
 		return payload as T;
 	}
 }
+
+defineLazyProperties(MessagesMethods, {
+	messages: channel => MessagesMethods.messages({ client: channel.client, channelId: channel.id }),
+	pins: channel => MessagesMethods.pins({ client: channel.client, channelId: channel.id }),
+	reactions: channel => MessagesMethods.reactions({ client: channel.client, channelId: channel.id }),
+});
 
 export interface TextBaseGuildChannel
 	extends ObjectToLower<Omit<APITextChannel, 'type' | 'permission_overwrites' | 'guild_id'>>,
@@ -572,10 +584,7 @@ export class VoiceChannelMethods extends DiscordBase {
 }
 
 export class WebhookGuildMethods extends DiscordBase {
-	webhooks = WebhookGuildMethods.guild({
-		client: this.client,
-		guildId: this.id,
-	});
+	declare webhooks: ReturnType<typeof WebhookGuildMethods.guild>;
 
 	static guild(ctx: MethodContext<{ guildId: string }>) {
 		return {
@@ -584,11 +593,12 @@ export class WebhookGuildMethods extends DiscordBase {
 	}
 }
 
+defineLazyProperties(WebhookGuildMethods, {
+	webhooks: channel => WebhookGuildMethods.guild({ client: channel.client, guildId: channel.id }),
+});
+
 export class WebhookChannelMethods extends DiscordBase {
-	webhooks = WebhookChannelMethods.channel({
-		client: this.client,
-		channelId: this.id,
-	});
+	declare webhooks: ReturnType<typeof WebhookChannelMethods.channel>;
 
 	static channel(ctx: MethodContext<{ channelId: string }>) {
 		return {
@@ -598,6 +608,10 @@ export class WebhookChannelMethods extends DiscordBase {
 		};
 	}
 }
+
+defineLazyProperties(WebhookChannelMethods, {
+	webhooks: channel => WebhookChannelMethods.channel({ client: channel.client, channelId: channel.id }),
+});
 
 export interface TextGuildChannel
 	extends ObjectToLower<Omit<APITextChannel, 'type' | 'permission_overwrites' | 'guild_id'>>,
@@ -637,9 +651,11 @@ export interface StageChannel
 @mix(TopicableGuildChannel, VoiceChannelMethods)
 export class StageChannel extends BaseGuildChannel {
 	declare type: ChannelType.GuildStageVoice;
-
-	stage = StageInstance.methods({ client: this.client, channelId: this.id });
 }
+
+defineLazyProperties(StageChannel, {
+	stage: channel => StageInstance.methods({ client: channel.client, channelId: channel.id }),
+});
 
 export interface MediaChannel
 	extends ObjectToLower<Omit<APIGuildMediaChannel, 'type' | 'permission_overwrites' | 'guild_id'>>,
@@ -669,10 +685,7 @@ export class ThreadChannel extends BaseChannel<
 > {
 	declare type: ChannelType.PublicThread | ChannelType.AnnouncementThread | ChannelType.PrivateThread;
 
-	webhooks = WebhookChannelMethods.channel({
-		client: this.client,
-		channelId: this.parentId,
-	});
+	declare webhooks: ReturnType<typeof WebhookChannelMethods.channel>;
 
 	async join() {
 		await this.client.threads.join(this.id);
@@ -720,6 +733,10 @@ export class ThreadChannel extends BaseChannel<
 		return this.edit({ locked }, reason);
 	}
 }
+
+defineLazyProperties(ThreadChannel, {
+	webhooks: thread => WebhookChannelMethods.channel({ client: thread.client, channelId: thread.parentId }),
+});
 
 export interface CategoryChannel
 	extends ObjectToLower<Omit<APIGuildCategoryChannel, 'permission_overwrites' | 'guild_id'>> {}

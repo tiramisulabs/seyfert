@@ -1,7 +1,16 @@
 import type { UsingClient } from '../../../commands';
 import { fakePromise } from '../../../common/it/fake-promise';
 import type { GatewayIntentBits } from '../../../types';
+import { bucketKeyOf, namespacedKey } from '../../adapters/shared';
 import type { Cache, CacheFrom, ReturnCache } from '../../index';
+import {
+	filterTruthy,
+	isDirectMemoryBulkGet,
+	isDirectMemoryGet,
+	mapRead,
+	nullToUndefined,
+	usesDefaultKeys,
+} from './read';
 
 export class BaseResource<T = any, S = any> {
 	namespace = 'base';
@@ -34,11 +43,29 @@ export class BaseResource<T = any, S = any> {
 	}
 
 	get(id: string): ReturnCache<T | undefined> {
-		return fakePromise(this.adapter.get(this.hashId(id))).then(data => data ?? undefined) as ReturnCache<T | undefined>;
+		const adapter = this.adapter;
+		const ns = this.namespace;
+		if (isDirectMemoryGet(adapter) && usesDefaultKeys(this, 'hashId', BaseResource.prototype.hashId)) {
+			return (adapter.readEntry(ns, bucketKeyOf(ns, id)) ?? undefined) as ReturnCache<T | undefined>;
+		}
+		return mapRead(adapter.get(this.hashId(id)), nullToUndefined);
 	}
 
 	bulk(ids: string[]): ReturnCache<T[]> {
-		return fakePromise(this.adapter.bulkGet(ids.map(id => this.hashId(id)))).then(x => x.filter(y => y));
+		const adapter = this.adapter;
+		const ns = this.namespace;
+		const len = ids.length;
+		if (isDirectMemoryBulkGet(adapter) && usesDefaultKeys(this, 'hashId', BaseResource.prototype.hashId)) {
+			const result: T[] = [];
+			for (let i = 0; i < len; i++) {
+				const decoded = adapter.readEntry(ns, bucketKeyOf(ns, ids[i]!));
+				if (decoded) result.push(decoded as T);
+			}
+			return result as ReturnCache<T[]>;
+		}
+		const hashed = new Array<string>(len);
+		for (let i = 0; i < len; i++) hashed[i] = this.hashId(ids[i]!);
+		return mapRead(adapter.bulkGet(hashed), filterTruthy);
 	}
 
 	set(from: CacheFrom, id: string, data: S) {
@@ -80,6 +107,6 @@ export class BaseResource<T = any, S = any> {
 	}
 
 	hashId(id: string) {
-		return id.startsWith(`${this.namespace}.`) ? id : `${this.namespace}.${id}`;
+		return namespacedKey(this.namespace, id);
 	}
 }

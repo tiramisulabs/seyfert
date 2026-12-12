@@ -1,16 +1,37 @@
 import { type GuildStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APIGuild, GatewayGuildCreateDispatchData } from '../../types';
 import type { Cache, CacheFrom, ReturnCache } from '..';
+import { bucketKeyOf } from '../adapters/shared';
+import type { StructureCache } from '../structure-cache';
 import { BaseResource } from './default/base';
+import { mapRead } from './default/read';
+
+function buildGuild(raw: APIGuild | undefined, client: UsingClient) {
+	return raw ? Transformers.Guild<'cached'>(client, raw) : undefined;
+}
+
+function mapGuilds(guilds: APIGuild[], client: UsingClient): GuildStructure<'cached'>[] {
+	const len = guilds.length;
+	const out = new Array<GuildStructure<'cached'>>(len);
+	for (let i = 0; i < len; i++) out[i] = Transformers.Guild<'cached'>(client, guilds[i]!);
+	return out;
+}
 
 export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispatchData> {
 	namespace = 'guild';
 
+	/** @internal Built guilds reused until their cached entry changes; set from the client cache options. */
+	structures?: StructureCache<GuildStructure<'cached'>>;
+
 	override get(id: string): ReturnCache<GuildStructure<'cached'> | undefined> {
-		return fakePromise(super.get(id)).then(guild =>
-			guild ? Transformers.Guild<'cached'>(this.client, guild) : undefined,
-		);
+		const structures = this.structures;
+		const memory = structures?.source(this, 'hashId', BaseResource.prototype.hashId);
+		if (memory) {
+			const structure = structures!.read(memory, bucketKeyOf(this.namespace, id), buildGuild, this.client);
+			return structure as ReturnCache<GuildStructure<'cached'> | undefined>;
+		}
+		return mapRead(super.get(id), buildGuild, this.client);
 	}
 
 	raw(id: string): ReturnCache<(APIGuild & { member_count?: number }) | undefined> {
@@ -30,9 +51,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 	}
 
 	override bulk(ids: string[]): ReturnCache<GuildStructure<'cached'>[]> {
-		return fakePromise(super.bulk(ids) as APIGuild[]).then(guilds =>
-			guilds.map(x => Transformers.Guild<'cached'>(this.client, x)),
-		);
+		return mapRead(super.bulk(ids) as APIGuild[], mapGuilds, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<(APIGuild & { member_count?: number })[]> {
@@ -40,9 +59,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 	}
 
 	override values(): ReturnCache<GuildStructure<'cached'>[]> {
-		return fakePromise(super.values() as APIGuild[]).then(guilds =>
-			guilds.map(x => Transformers.Guild<'cached'>(this.client, x)),
-		);
+		return mapRead(super.values() as APIGuild[], mapGuilds, this.client);
 	}
 
 	valuesRaw(): ReturnCache<(APIGuild & { member_count?: number })[]> {

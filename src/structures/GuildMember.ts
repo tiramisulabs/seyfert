@@ -31,6 +31,7 @@ import {
 import type {
 	APIGuildMember,
 	APIInteractionDataResolvedGuildMember,
+	APIRole,
 	APIUser,
 	GatewayGuildMemberAddDispatchData,
 	GatewayGuildMemberUpdateDispatchData,
@@ -132,21 +133,7 @@ export class BaseGuildMember extends DiscordBase {
 	}
 
 	get roles() {
-		return {
-			keys: Object.freeze(this._roles.concat(this.guildId)) as readonly string[],
-			list: (force = false): Promise<GuildRoleStructure[]> =>
-				this.client.roles
-					.list(this.guildId, force)
-					.then(roles => roles.filter(role => this.roles.keys.includes(role.id))),
-			add: (id: string, reason?: string) => this.client.members.addRole(this.guildId, this.id, id, reason),
-			remove: (id: string, reason?: string) => this.client.members.removeRole(this.guildId, this.id, id, reason),
-			permissions: (force = false) =>
-				this.roles.list(force).then(roles => new PermissionsBitField(roles.map(x => BigInt(x.permissions.bits)))),
-			sorted: (force = false): Promise<GuildRoleStructure[]> =>
-				this.roles.list(force).then(roles => roles.sort((a, b) => GuildRole.comparePositions(b, a))),
-			highest: (force = false): Promise<GuildRoleStructure | undefined> =>
-				this.roles.sorted(force).then(roles => roles.at(0)),
-		};
+		return memberRoles(this, this._roles);
 	}
 
 	static methods({ client, guildId }: MethodContext<{ guildId: string }>) {
@@ -177,6 +164,41 @@ export class BaseGuildMember extends DiscordBase {
 			): Promise<GuildMemberStructure[]> => client.members.list(guildId, query, options),
 		};
 	}
+}
+
+function memberRoles(member: BaseGuildMember, roles: string[]) {
+	const keys = Object.freeze(roles.concat(member.guildId)) as readonly string[];
+	// Filters the guild's raw roles first, so only the member's roles are ever built.
+	const rawRoles = (force: boolean) =>
+		member.client.roles.listRaw(member.guildId, force).then(guildRoles => {
+			const wanted = new Set(keys);
+			return guildRoles.filter(role => wanted.has(role.id));
+		});
+	const build = (role: APIRole) => Transformers.GuildRole(member.client, role, member.guildId);
+	const rolesApi = {
+		keys,
+		list: (force = false): Promise<GuildRoleStructure[]> => rawRoles(force).then(roles => roles.map(build)),
+		add: (id: string, reason?: string) => member.client.members.addRole(member.guildId, member.id, id, reason),
+		remove: (id: string, reason?: string) => member.client.members.removeRole(member.guildId, member.id, id, reason),
+		permissions: (force = false) =>
+			rawRoles(force).then(roles => {
+				let bits = 0n;
+				for (let i = 0; i < roles.length; i++) bits |= BigInt(roles[i]!.permissions);
+				return new PermissionsBitField(bits);
+			}),
+		sorted: (force = false): Promise<GuildRoleStructure[]> =>
+			rolesApi.list(force).then(roles => roles.sort((a, b) => GuildRole.comparePositions(b, a))),
+		highest: (force = false): Promise<GuildRoleStructure | undefined> =>
+			rawRoles(force).then(roles => {
+				let highest: APIRole | undefined;
+				for (let i = 0; i < roles.length; i++) {
+					const role = roles[i]!;
+					if (!highest || GuildRole.comparePositions(role, highest) > 0) highest = role;
+				}
+				return highest && build(highest);
+			}),
+	};
+	return rolesApi;
 }
 
 export interface GuildMember extends ObjectToLower<Omit<APIGuildMember, 'user' | 'roles'>> {}

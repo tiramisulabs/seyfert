@@ -22,7 +22,7 @@ export interface Emoji extends DiscordBase, ObjectToLower<Omit<APIEmoji, 'id' | 
 export class Emoji<T extends boolean = false> extends DiscordBase {
 	user: When<T, UserStructure>;
 	constructor(client: UsingClient, data: APIEmoji) {
-		super(client, { ...data, id: data.id! });
+		super(client, data as APIEmoji & { id: string });
 		this.user = (data.user && Transformers.User(client, data.user)) as never;
 	}
 

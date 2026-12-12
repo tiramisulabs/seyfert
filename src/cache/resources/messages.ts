@@ -1,8 +1,79 @@
 import type { AdapterEntry, CacheFrom, MessageData, ReturnCache } from '../..';
 import { type MessageStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APIMessage, APIUser } from '../../types';
+import { bucketKeyOf } from '../adapters/shared';
 import { GuildRelatedResource } from './default/guild-related';
+import { isDirectMemoryBulkGet, isDirectMemoryGet, mapRead, usesDefaultKeys } from './default/read';
+import { Users } from './users';
+
+function joinMessagesAndUsers(
+	client: UsingClient,
+	messages: APIMessageResource[],
+	users: APIUser[],
+): MessageStructure[] {
+	if (!users.length) return [];
+	const userMap = new Map<string, APIUser>();
+	for (let i = 0; i < users.length; i++) {
+		const user = users[i]!;
+		userMap.set(user.id, user);
+	}
+	const result: MessageStructure[] = [];
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i]!;
+		const user = message.user_id ? userMap.get(message.user_id) : undefined;
+		if (user) result.push(Transformers.Message(client, { ...message, author: user }));
+	}
+	return result;
+}
+
+function hydrateMessages(messages: APIMessageResource[], resource: Messages): ReturnCache<MessageStructure[]> {
+	const len = messages.length;
+	const usersResource = resource.client.cache.users;
+	if (!len || !usersResource) return [] as ReturnCache<MessageStructure[]>;
+
+	const adapter = resource.adapter;
+	const userNs = usersResource.namespace;
+	if (isDirectMemoryBulkGet(adapter) && usesDefaultKeys(usersResource, 'hashId', Users.prototype.hashId)) {
+		const client = resource.client;
+		const result: MessageStructure[] = [];
+		for (let i = 0; i < len; i++) {
+			const message = messages[i]!;
+			const userId = message.user_id;
+			if (!userId) continue;
+			const user = adapter.readEntry(userNs, bucketKeyOf(userNs, userId)) as APIUser | null | undefined;
+			if (user) result.push(Transformers.Message(client, { ...message, author: user }));
+		}
+		return result as ReturnCache<MessageStructure[]>;
+	}
+
+	const seen = new Set<string>();
+	const hashes: string[] = [];
+	for (let i = 0; i < len; i++) {
+		const userId = messages[i]!.user_id;
+		if (userId && !seen.has(userId)) {
+			seen.add(userId);
+			hashes.push(usersResource.hashId(userId));
+		}
+	}
+	if (!hashes.length) return [] as ReturnCache<MessageStructure[]>;
+
+	return mapRead(adapter.bulkGet(hashes) as APIUser[], users => joinMessagesAndUsers(resource.client, messages, users));
+}
+
+function messageWithAuthor(raw: APIMessageResource | undefined, resource: Messages) {
+	const usersResource = resource.client.cache.users;
+	const userId = raw?.user_id;
+	if (!usersResource || !userId) return undefined;
+	const adapter = resource.adapter;
+	const userNs = usersResource.namespace;
+	const rawUser = (
+		isDirectMemoryGet(adapter) && usesDefaultKeys(usersResource, 'hashId', Users.prototype.hashId)
+			? adapter.readEntry(userNs, bucketKeyOf(userNs, userId))
+			: adapter.get(usersResource.hashId(userId))
+	) as APIUser | undefined;
+	return mapRead(rawUser, user => (user ? Transformers.Message(resource.client, { ...raw, author: user }) : undefined));
+}
 
 export class Messages extends GuildRelatedResource<any, MessageData> {
 	namespace = 'message';
@@ -62,15 +133,7 @@ export class Messages extends GuildRelatedResource<any, MessageData> {
 	}
 
 	override get(id: string): ReturnCache<MessageStructure | undefined> {
-		return fakePromise(super.get(id) as APIMessageResource | undefined).then(rawMessage => {
-			return this.cache.users && rawMessage?.user_id
-				? fakePromise(this.cache.adapter.get(this.cache.users.hashId(rawMessage.user_id)) as APIUser | undefined).then(
-						user => {
-							return user ? Transformers.Message(this.client, { ...rawMessage, author: user }) : undefined;
-						},
-					)
-				: undefined;
-		});
+		return mapRead(super.get(id) as APIMessageResource | undefined, messageWithAuthor, this);
 	}
 
 	raw(id: string): ReturnCache<APIMessageResource | undefined> {
@@ -78,21 +141,7 @@ export class Messages extends GuildRelatedResource<any, MessageData> {
 	}
 
 	override bulk(ids: string[]): ReturnCache<MessageStructure[]> {
-		return fakePromise(super.bulk(ids) as APIMessageResource[]).then(messages => {
-			const hashes: (string | undefined)[] = this.cache.users
-				? messages.map(x => (x.user_id ? this.cache.users?.hashId(x.user_id) : undefined))
-				: [];
-			return fakePromise(this.cache.adapter.bulkGet(hashes.filter(x => x !== undefined)) as APIUser[]).then(users => {
-				const userMap = new Map<string, APIUser>();
-				for (const user of users) userMap.set(user.id, user);
-				const result: MessageStructure[] = [];
-				for (const message of messages) {
-					const user = message.user_id ? userMap.get(message.user_id) : undefined;
-					if (user) result.push(Transformers.Message(this.client, { ...message, author: user }));
-				}
-				return result;
-			});
-		});
+		return mapRead(super.bulk(ids) as APIMessageResource[], hydrateMessages, this);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<APIMessageResource[]> {
@@ -100,21 +149,7 @@ export class Messages extends GuildRelatedResource<any, MessageData> {
 	}
 
 	override values(channel: '*' | (string & {})): ReturnCache<MessageStructure[]> {
-		return fakePromise(super.values(channel) as APIMessageResource[]).then(messages => {
-			const hashes: (string | undefined)[] = this.cache.users
-				? messages.map(x => (x.user_id ? this.cache.users?.hashId(x.user_id) : undefined))
-				: [];
-			return fakePromise(this.cache.adapter.bulkGet(hashes.filter(x => x !== undefined)) as APIUser[]).then(users => {
-				const userMap = new Map<string, APIUser>();
-				for (const user of users) userMap.set(user.id, user);
-				const result: MessageStructure[] = [];
-				for (const message of messages) {
-					const user = message.user_id ? userMap.get(message.user_id) : undefined;
-					if (user) result.push(Transformers.Message(this.client, { ...message, author: user }));
-				}
-				return result;
-			});
-		});
+		return mapRead(super.values(channel) as APIMessageResource[], hydrateMessages, this);
 	}
 
 	valuesRaw(channel: string): ReturnCache<APIMessageResource[]> {

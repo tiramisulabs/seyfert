@@ -1,18 +1,30 @@
 import type { ApplicationEmojiStructure, ReturnCache } from '../..';
 import { type GuildEmojiStructure, Transformers } from '../../client/transformers';
-import { fakePromise } from '../../common/it/fake-promise';
+import type { UsingClient } from '../../commands';
 import type { APIApplicationEmoji, APIEmoji } from '../../types';
 import { GuildRelatedResource } from './default/guild-related';
+import { mapRead } from './default/read';
+
+type CachedEmoji = APIEmoji & { id: string; guild_id: string };
+
+function buildEmoji(raw: CachedEmoji | undefined, client: UsingClient) {
+	if (!raw) return undefined;
+	if (raw.guild_id === client.applicationId) return Transformers.ApplicationEmoji(client, raw as APIApplicationEmoji);
+	return Transformers.GuildEmoji(client, raw, raw.guild_id);
+}
+
+function mapEmojis(emojis: CachedEmoji[], client: UsingClient): (GuildEmojiStructure | ApplicationEmojiStructure)[] {
+	const len = emojis.length;
+	const out = new Array<GuildEmojiStructure | ApplicationEmojiStructure>(len);
+	for (let i = 0; i < len; i++) out[i] = buildEmoji(emojis[i]!, client)!;
+	return out;
+}
 
 export class Emojis extends GuildRelatedResource<any, APIEmoji | APIApplicationEmoji> {
 	namespace = 'emoji';
 
 	override get(id: string): ReturnCache<GuildEmojiStructure | ApplicationEmojiStructure | undefined> {
-		return fakePromise(super.get(id)).then(rawEmoji => {
-			if (!rawEmoji) return undefined;
-			if (rawEmoji.guild_id === this.client.applicationId) return Transformers.ApplicationEmoji(this.client, rawEmoji);
-			return Transformers.GuildEmoji(this.client, rawEmoji, rawEmoji.guild_id);
-		});
+		return mapRead(super.get(id), buildEmoji, this.client);
 	}
 
 	raw(id: string): ReturnCache<APIEmoji | undefined> {
@@ -20,13 +32,7 @@ export class Emojis extends GuildRelatedResource<any, APIEmoji | APIApplicationE
 	}
 
 	override bulk(ids: string[]): ReturnCache<(GuildEmojiStructure | ApplicationEmojiStructure)[]> {
-		return fakePromise(super.bulk(ids) as (APIEmoji & { id: string; guild_id: string })[]).then(emojis =>
-			emojis.map(rawEmoji => {
-				if (rawEmoji.guild_id === this.client.applicationId)
-					return Transformers.ApplicationEmoji(this.client, rawEmoji as APIApplicationEmoji);
-				return Transformers.GuildEmoji(this.client, rawEmoji, rawEmoji.guild_id);
-			}),
-		);
+		return mapRead(super.bulk(ids) as (APIEmoji & { id: string; guild_id: string })[], mapEmojis, this.client);
 	}
 
 	bulkRaw(ids: string[]): ReturnCache<(APIEmoji & { id: string; guild_id: string })[]> {
@@ -34,13 +40,7 @@ export class Emojis extends GuildRelatedResource<any, APIEmoji | APIApplicationE
 	}
 
 	override values(guild: '*' | (string & {})): ReturnCache<(GuildEmojiStructure | ApplicationEmojiStructure)[]> {
-		return fakePromise(super.values(guild) as (APIEmoji & { id: string; guild_id: string })[]).then(emojis =>
-			emojis.map(rawEmoji => {
-				if (rawEmoji.guild_id === this.client.applicationId)
-					return Transformers.ApplicationEmoji(this.client, rawEmoji as APIApplicationEmoji);
-				return Transformers.GuildEmoji(this.client, rawEmoji, rawEmoji.guild_id);
-			}),
-		);
+		return mapRead(super.values(guild) as (APIEmoji & { id: string; guild_id: string })[], mapEmojis, this.client);
 	}
 
 	valuesRaw(

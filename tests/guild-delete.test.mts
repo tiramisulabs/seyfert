@@ -3,10 +3,10 @@ import { describe, expect, test, vi } from 'vitest';
 import { CacheFrom, Client, createEvent, Guild, MemoryAdapter } from '../lib';
 
 describe('guildDelete', () => {
-	test('uses the packet unavailable value for cached guilds without mutating snapshots', async () => {
+	test.each([false, true])('preserves previous snapshots when structures are reused: %s', async structures => {
 		for (const unavailable of [true, false, undefined] as const) {
 			const client = new Client();
-			client.setServices({ cache: { adapter: new MemoryAdapter() } });
+			client.setServices({ cache: { adapter: new MemoryAdapter(), structures } });
 			const run = vi.fn();
 			await using bot = await createMockBot({
 				client,

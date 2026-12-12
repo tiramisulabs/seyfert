@@ -1,3 +1,5 @@
+import { mergeLazyKeys } from '../structures/extra/lazy';
+
 const IgnoredProps = ['constructor', 'prototype', 'name'];
 export function copyProperties(target: InstanceType<TypeClass>, source: TypeClass) {
 	const keys = Reflect.ownKeys(source);
@@ -11,24 +13,23 @@ export function copyProperties(target: InstanceType<TypeClass>, source: TypeClas
 	}
 }
 
+/**
+ * Mixins contribute prototype members only (methods, getters and lazy properties): they are copied onto the mixed
+ * class once, so building an instance never constructs the mixins. Members the base class chain already has win.
+ */
 export function Mixin<T, C extends TypeClass[]>(...mixins: C): C[number] & T {
 	const Base = mixins[0];
 
-	class MixedClass extends Base {
-		constructor(...args: any[]) {
-			super(...args);
-			for (const mixin of mixins.slice(1)) {
-				// @ts-expect-error
-				const mixinInstance = new mixin(...args);
-				copyProperties(this, mixinInstance);
-				let proto = Object.getPrototypeOf(mixinInstance);
-				while (proto && proto !== Object.prototype) {
-					copyProperties(this, proto);
-					proto = Object.getPrototypeOf(proto);
-				}
-			}
+	class MixedClass extends Base {}
+
+	for (const mixin of mixins.slice(1)) {
+		let proto = mixin.prototype;
+		while (proto && proto !== Object.prototype) {
+			copyProperties(MixedClass.prototype, proto);
+			proto = Object.getPrototypeOf(proto);
 		}
 	}
+	mergeLazyKeys(MixedClass.prototype, ...mixins.slice(1).map(mixin => mixin.prototype));
 
 	return MixedClass as C[number] & T;
 }

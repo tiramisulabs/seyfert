@@ -20,7 +20,20 @@ import {
 	MemoryAdapter,
 	PresenceUpdateStatus,
 } from '../src/index';
-import type { Adapter, APIUser, DisabledCache, PresenceUpdateReceiveStatus } from '../src/index';
+import { Bans } from '../src/cache/resources/bans';
+import { Roles } from '../src/cache/resources/roles';
+import { Users } from '../src/cache/resources/users';
+import type {
+	Adapter,
+	AdapterEntry,
+	APIOverwrite,
+	APIRole,
+	APIUser,
+	CacheStructuresOptions,
+	DisabledCache,
+	GatewayDispatchPayload,
+	PresenceUpdateReceiveStatus,
+} from '../src/index';
 import { BaseClient } from '../src/client/base';
 import { PRESENCE_UPDATE } from '../src/events/hooks/presence';
 
@@ -806,6 +819,82 @@ describe('limited memory cache adapter ownership', () => {
 		rejectDecode = true;
 		adapter.remove('message.message-1');
 		assert.equal(adapter.contains('message.channel-1', 'message-1'), false);
+	});
+
+	test('reads honor a resource that overrides how it keys entries', async () => {
+		class PrefixedUsers extends Users {
+			override hashId(id: string) {
+				return `${this.namespace}.custom-${id}`;
+			}
+		}
+		class PrefixedBans extends Bans {
+			override hashGuildId(guild: string, id: string) {
+				return `${this.namespace}.${guild}.custom-${id}`;
+			}
+		}
+		const client: any = {};
+		const cache = new Cache(0, new MemoryAdapter(), {}, client);
+		client.cache = cache;
+		cache.users = new PrefixedUsers(cache, client);
+		cache.bans = new PrefixedBans(cache, client);
+		const user = apiUser({ id: 'user-1', username: 'socram' });
+
+		await cache.users.set(CacheFrom.Rest, user.id, user);
+		await cache.bans.set(CacheFrom.Rest, user.id, 'guild-1', { user, reason: 'spam' });
+
+		assert.equal((await cache.users.get(user.id))?.username, 'socram');
+		assert.deepEqual(await cache.users.bulkRaw([user.id]), [user]);
+		assert.equal((await cache.bans.get(user.id, 'guild-1'))?.reason, 'spam');
+		assert.equal((await cache.bans.bulk([user.id], 'guild-1')).length, 1);
+		assert.equal((await cache.bans.values('guild-1')).length, 1);
+	});
+
+	test('reads go through a patched MemoryAdapter get and bulkGet', async () => {
+		const client: any = {};
+		const adapter = new MemoryAdapter();
+		const cache = new Cache(0, adapter, {}, client);
+		client.cache = cache;
+		const user = apiUser({ id: 'user-1' });
+		await cache.users!.set(CacheFrom.Rest, user.id, user);
+		await cache.roles!.set(CacheFrom.Rest, 'role-1', 'guild-1', {
+			id: 'role-1',
+			name: 'mods',
+			permissions: '0',
+		} as never);
+		const get = vi.spyOn(adapter, 'get');
+		const bulkGet = vi.spyOn(adapter, 'bulkGet');
+
+		await cache.users!.get(user.id);
+		await cache.roles!.get('role-1');
+		await cache.users!.bulk([user.id]);
+		await cache.roles!.bulk(['role-1']);
+
+		expect(get.mock.calls.map(([key]) => key)).toEqual(['user.user-1', 'role.role-1']);
+		expect(bulkGet.mock.calls.map(([keys]) => keys)).toEqual([['user.user-1'], ['role.role-1']]);
+	});
+
+	test('guild values read the same entries whether or not the adapter is patched', async () => {
+		class PrefixedRoles extends Roles {
+			override hashId(id: string) {
+				return `${this.namespace}.custom-${id}`;
+			}
+		}
+		const read = async (patch: boolean) => {
+			const client: any = {};
+			const adapter = new MemoryAdapter();
+			if (patch) adapter.bulkGet = adapter.bulkGet.bind(adapter);
+			const cache = new Cache(0, adapter, {}, client);
+			client.cache = cache;
+			cache.roles = new PrefixedRoles(cache, client);
+			await cache.roles.set(CacheFrom.Rest, 'role-1', 'guild-1', {
+				id: 'role-1',
+				name: 'mods',
+				permissions: '0',
+			} as never);
+			return (await cache.roles.values('guild-1')).map(role => role.id);
+		};
+
+		expect(await read(false)).toEqual(await read(true));
 	});
 
 	test('message cache stores authors so transformed messages can be read back', async () => {
@@ -2945,5 +3034,496 @@ describe('MemoryAdapter flat buckets and hybrid relationships', () => {
 		} finally {
 			spy.mockRestore();
 		}
+	});
+
+	test('sync MemoryAdapter returns non-Promise reads while async adapters preserve Promises and values()/bulk() match get()', async () => {
+		const guildId = '100000000000000001';
+		const channelId = '100000000000000002';
+		const roleId = '100000000000000003';
+		const userId = '100000000000000004';
+		const emojiId = '100000000000000005';
+		const stickerId = '100000000000000006';
+		const messageId = '100000000000000007';
+		const stageId = '100000000000000008';
+
+		const user = apiUser({ id: userId, username: 'alice' });
+		const seed = async (cache: Cache) => {
+			await cache.guilds!.set(CacheFrom.Test, guildId, { id: guildId, name: 'Test Guild' } as any);
+			await cache.channels!.set(CacheFrom.Test, channelId, guildId, {
+				id: channelId,
+				guild_id: guildId,
+				type: ChannelType.GuildText,
+				name: 'general',
+			} as any);
+			await cache.roles!.set(CacheFrom.Test, roleId, guildId, {
+				id: roleId,
+				name: 'mod',
+				permissions: '8',
+				position: 1,
+			} as any);
+			await cache.overwrites!.set(CacheFrom.Test, channelId, guildId, [
+				{ id: roleId, type: 0, allow: '1024', deny: '0' },
+			] as any);
+			await cache.members!.set(CacheFrom.Test, userId, guildId, apiMember({ user, roles: [roleId] }) as any);
+			await cache.emojis!.set(CacheFrom.Test, emojiId, guildId, { id: emojiId, name: 'wave' } as any);
+			await cache.stickers!.set(CacheFrom.Test, stickerId, guildId, {
+				id: stickerId,
+				name: 'hi',
+				user,
+			} as any);
+			await cache.bans!.set(CacheFrom.Test, userId, guildId, { reason: 'rule', user } as any);
+			await cache.voiceStates!.set(CacheFrom.Test, userId, guildId, apiVoiceState({ channelId, userId }) as any);
+			await cache.stageInstances!.set(CacheFrom.Test, channelId, guildId, {
+				id: stageId,
+				guild_id: guildId,
+				channel_id: channelId,
+				topic: 'talk',
+				privacy_level: 2,
+			} as any);
+			await cache.messages!.set(
+				CacheFrom.Test,
+				messageId,
+				channelId,
+				apiMessage({ id: messageId, channelId, guildId, author: user, content: 'hello' }) as any,
+			);
+		};
+
+		const syncAdapter = new MemoryAdapter();
+		const syncClient: any = {};
+		const syncCache = new Cache(intents, syncAdapter, {}, syncClient);
+		syncClient.cache = syncCache;
+		await seed(syncCache);
+		expect(syncCache.bans!.values('*')).toMatchObject([{ guildId, user: { id: userId } }]);
+
+		const syncChecks = [
+			[syncCache.guilds!.get(guildId), syncCache.guilds!.values(), syncCache.guilds!.bulk([guildId])],
+			[syncCache.channels!.get(channelId), syncCache.channels!.values(guildId), syncCache.channels!.bulk([channelId])],
+			[syncCache.roles!.get(roleId), syncCache.roles!.values(guildId), syncCache.roles!.bulk([roleId])],
+			[
+				syncCache.members!.get(userId, guildId),
+				syncCache.members!.values(guildId),
+				syncCache.members!.bulk([userId], guildId),
+			],
+			[syncCache.users!.get(userId), syncCache.users!.values(), syncCache.users!.bulk([userId])],
+			[syncCache.emojis!.get(emojiId), syncCache.emojis!.values(guildId), syncCache.emojis!.bulk([emojiId])],
+			[syncCache.stickers!.get(stickerId), syncCache.stickers!.values(guildId), syncCache.stickers!.bulk([stickerId])],
+			[syncCache.bans!.get(userId, guildId), syncCache.bans!.values(guildId), syncCache.bans!.bulk([userId], guildId)],
+			[
+				syncCache.voiceStates!.get(userId, guildId),
+				syncCache.voiceStates!.values(guildId),
+				syncCache.voiceStates!.bulk([userId], guildId),
+			],
+			[
+				syncCache.stageInstances!.get(channelId),
+				syncCache.stageInstances!.values(guildId),
+				syncCache.stageInstances!.bulk([channelId]),
+			],
+			[
+				syncCache.messages!.get(messageId),
+				syncCache.messages!.values(channelId),
+				syncCache.messages!.bulk([messageId]),
+			],
+		] as const;
+
+		for (const [single, values, bulk] of syncChecks) {
+			expect(single instanceof Promise).toBe(false);
+			expect(values instanceof Promise).toBe(false);
+			expect(bulk instanceof Promise).toBe(false);
+			expect(single).toBeDefined();
+			expect((values as any[]).length).toBe(1);
+			expect((bulk as any[]).length).toBe(1);
+			expect((values as any[])[0].constructor).toBe((single as any).constructor);
+			expect((bulk as any[])[0].constructor).toBe((single as any).constructor);
+			expect((values as any[])[0].id ?? (values as any[])[0].userId).toBe((single as any).id ?? (single as any).userId);
+		}
+		const syncOverwrites = syncCache.overwrites!.get(channelId);
+		const syncOverwritesValues = syncCache.overwrites!.values(guildId);
+		expect(syncOverwrites instanceof Promise).toBe(false);
+		expect(syncOverwritesValues instanceof Promise).toBe(false);
+		expect(syncOverwrites![0].allow.bits).toBe(1024n);
+		expect(syncOverwrites![0].deny.bits).toBe(0n);
+		expect(syncOverwritesValues[0][0].allow.bits).toBe(1024n);
+		expect(syncCache.members!.get('missing', guildId)).toBeUndefined();
+		expect(syncCache.messages!.get('missing')).toBeUndefined();
+
+		const backing = new MemoryAdapter();
+		const asyncAdapter: Adapter = {
+			isAsync: true,
+			start: async () => {},
+			scan: async (q: string, k?: boolean) => (k ? backing.scan(q, true) : backing.scan(q, false)),
+			bulkGet: async keys => backing.bulkGet(keys),
+			get: async key => backing.get(key),
+			bulkSet: async entries => backing.bulkSet(entries),
+			set: async (k, v, r) => backing.set(k, v, r),
+			bulkPatch: async entries => backing.bulkPatch(entries),
+			patch: async (k, v, r) => backing.patch(k, v, r),
+			values: async to => backing.values(to),
+			keys: async to => backing.keys(to),
+			count: async to => backing.count(to),
+			bulkRemove: async keys => backing.bulkRemove(keys),
+			remove: async key => backing.remove(key),
+			flush: async () => backing.flush(),
+			contains: async (to, key) => backing.contains(to, key),
+			getToRelationship: async to => backing.getToRelationship(to),
+			removeToRelationship: async (to, keys) => backing.removeToRelationship(to, keys),
+			removeRelationship: async to => backing.removeRelationship(to),
+		};
+		const asyncClient: any = {};
+		const asyncCache = new Cache(intents, asyncAdapter, {}, asyncClient);
+		asyncClient.cache = asyncCache;
+		await seed(asyncCache);
+		expect(await asyncCache.bans!.values('*')).toMatchObject([{ guildId, user: { id: userId } }]);
+
+		const asyncPairs = [
+			[asyncCache.guilds!.get(guildId), asyncCache.guilds!.values(), asyncCache.guilds!.bulk([guildId])],
+			[
+				asyncCache.channels!.get(channelId),
+				asyncCache.channels!.values(guildId),
+				asyncCache.channels!.bulk([channelId]),
+			],
+			[asyncCache.roles!.get(roleId), asyncCache.roles!.values(guildId), asyncCache.roles!.bulk([roleId])],
+			[
+				asyncCache.members!.get(userId, guildId),
+				asyncCache.members!.values(guildId),
+				asyncCache.members!.bulk([userId], guildId),
+			],
+			[asyncCache.users!.get(userId), asyncCache.users!.values(), asyncCache.users!.bulk([userId])],
+			[asyncCache.emojis!.get(emojiId), asyncCache.emojis!.values(guildId), asyncCache.emojis!.bulk([emojiId])],
+			[
+				asyncCache.stickers!.get(stickerId),
+				asyncCache.stickers!.values(guildId),
+				asyncCache.stickers!.bulk([stickerId]),
+			],
+			[
+				asyncCache.bans!.get(userId, guildId),
+				asyncCache.bans!.values(guildId),
+				asyncCache.bans!.bulk([userId], guildId),
+			],
+			[
+				asyncCache.voiceStates!.get(userId, guildId),
+				asyncCache.voiceStates!.values(guildId),
+				asyncCache.voiceStates!.bulk([userId], guildId),
+			],
+			[
+				asyncCache.stageInstances!.get(channelId),
+				asyncCache.stageInstances!.values(guildId),
+				asyncCache.stageInstances!.bulk([channelId]),
+			],
+			[
+				asyncCache.messages!.get(messageId),
+				asyncCache.messages!.values(channelId),
+				asyncCache.messages!.bulk([messageId]),
+			],
+		] as const;
+
+		for (const [singleP, valuesP, bulkP] of asyncPairs) {
+			expect(singleP).toBeInstanceOf(Promise);
+			expect(valuesP).toBeInstanceOf(Promise);
+			expect(bulkP).toBeInstanceOf(Promise);
+			const [single, values, bulk] = await Promise.all([singleP, valuesP, bulkP]);
+			expect(single).toBeDefined();
+			expect((values as any[]).length).toBe(1);
+			expect((bulk as any[]).length).toBe(1);
+			expect((values as any[])[0].constructor).toBe((single as any).constructor);
+			expect((bulk as any[])[0].constructor).toBe((single as any).constructor);
+		}
+		const missMember = asyncCache.members!.get('missing', guildId);
+		const missMessage = asyncCache.messages!.get('missing');
+		expect(missMember).toBeInstanceOf(Promise);
+		expect(missMessage).toBeInstanceOf(Promise);
+		await expect(missMember).resolves.toBeUndefined();
+		await expect(missMessage).resolves.toBeUndefined();
+	});
+
+	test('direct MemoryAdapter bulk and hydration reads bind this on stateful codecs', async () => {
+		class StatefulJsonCodec {
+			tag = 'v1:';
+			encode(data: unknown) {
+				return `${this.tag}${JSON.stringify(data)}`;
+			}
+			decode(raw: string) {
+				return JSON.parse(raw.slice(this.tag.length));
+			}
+		}
+		const adapter = new MemoryAdapter(new StatefulJsonCodec());
+		const client: any = {};
+		const cache = new Cache(intents, adapter, {}, client);
+		client.cache = cache;
+
+		const user = apiUser({ id: 'u1', username: 'codec-user' });
+		await cache.members!.set(CacheFrom.Test, 'u1', 'g1', apiMember({ user, roles: [] }) as any);
+		await cache.messages!.set(
+			CacheFrom.Test,
+			'm1',
+			'c1',
+			apiMessage({ id: 'm1', channelId: 'c1', guildId: 'g1', author: user, content: 'encoded' }) as any,
+		);
+
+		expect((await cache.users!.bulk(['u1']))[0]?.username).toBe('codec-user');
+		expect((await cache.members!.values('g1'))[0]?.user.username).toBe('codec-user');
+		expect((await cache.members!.bulk(['u1'], 'g1'))[0]?.user.username).toBe('codec-user');
+		expect((await cache.messages!.values('c1'))[0]?.author.username).toBe('codec-user');
+		expect((await cache.messages!.bulk(['m1']))[0]?.content).toBe('encoded');
+	});
+});
+
+describe('cached structure reuse', () => {
+	const guildId = 'guild-1';
+
+	function guildPayload(name = 'guild') {
+		return {
+			id: guildId,
+			name,
+			joined_at: new Date(0).toISOString(),
+			member_count: 5,
+			large: false,
+			unavailable: false,
+			roles: [{ id: guildId, name: '@everyone', permissions: '1024', position: 0 }],
+			channels: [
+				{
+					id: 'channel-1',
+					type: ChannelType.GuildText,
+					name: 'general',
+					permission_overwrites: [{ id: guildId, type: 0, allow: '0', deny: '1024' }],
+				},
+			],
+		};
+	}
+
+	async function createCache(structures: CacheStructuresOptions | undefined, adapter: Adapter = new MemoryAdapter()) {
+		const client: any = {};
+		const cache = new Cache(intents, adapter, {}, client);
+		client.cache = cache;
+		cache.configureStructures(structures);
+		await cache.guilds!.set(CacheFrom.Gateway, guildId, guildPayload());
+		return cache;
+	}
+
+	test('a hit returns the same instance until the entry changes', async () => {
+		const cache = await createCache(true);
+		const guild = cache.guilds!.get(guildId)!;
+		assert.equal(guild.name, 'guild');
+		assert.equal(cache.guilds!.get(guildId), guild);
+		const channel = cache.channels!.get('channel-1')!;
+		assert.equal((channel as { name?: string }).name, 'general');
+		assert.equal(cache.channels!.get('channel-1'), channel);
+		const role = cache.roles!.get(guildId)!;
+		assert.equal(role.name, '@everyone');
+		assert.equal(cache.roles!.get(guildId), role);
+		const overwrites = cache.overwrites!.get('channel-1')!;
+		assert.equal(overwrites[0]!.deny.bits, 1024n);
+		assert.equal(cache.overwrites!.get('channel-1'), overwrites);
+		assert.equal(cache.roles!.get('missing'), undefined);
+	});
+
+	test('without the option every read builds a new structure', async () => {
+		const cache = await createCache(undefined);
+		assert.notEqual(cache.guilds!.get(guildId), cache.guilds!.get(guildId));
+		assert.notEqual(cache.roles!.get(guildId), cache.roles!.get(guildId));
+	});
+
+	test('patch, set, increment, and remove replace the reused structure', async () => {
+		const cache = await createCache(true);
+
+		const guild = cache.guilds!.get(guildId)!;
+		await cache.guilds!.patch(CacheFrom.Gateway, guildId, { name: 'patched' });
+		const patched = cache.guilds!.get(guildId)!;
+		assert.notEqual(patched, guild);
+		assert.equal(patched.name, 'patched');
+		assert.equal(guild.name, 'guild');
+
+		await cache.guilds!.incrementMemberCount(CacheFrom.Gateway, guildId, 1);
+		const incremented = cache.guilds!.get(guildId)!;
+		assert.notEqual(incremented, patched);
+		assert.equal(incremented.memberCount, 6);
+
+		const role = cache.roles!.get(guildId)!;
+		await cache.roles!.set(CacheFrom.Gateway, guildId, guildId, {
+			id: guildId,
+			name: '@everyone',
+			permissions: '0',
+			position: 0,
+		} as APIRole);
+		const replaced = cache.roles!.get(guildId)!;
+		assert.notEqual(replaced, role);
+		assert.equal(replaced.permissions.bits, 0n);
+
+		await cache.onPacket({
+			op: 0,
+			s: 1,
+			t: GatewayDispatchEvents.ChannelUpdate,
+			d: {
+				id: 'channel-1',
+				guild_id: guildId,
+				type: ChannelType.GuildText,
+				name: 'renamed',
+				permission_overwrites: [{ id: guildId, type: 0, allow: '1024', deny: '0' }],
+			},
+		} as GatewayDispatchPayload);
+		assert.equal((cache.channels!.get('channel-1') as { name?: string }).name, 'renamed');
+		assert.equal(cache.overwrites!.get('channel-1')![0]!.allow.bits, 1024n);
+
+		await cache.roles!.remove(guildId, guildId);
+		assert.equal(cache.roles!.get(guildId), undefined);
+		await cache.guilds!.remove(guildId);
+		assert.equal(cache.guilds!.get(guildId), undefined);
+		assert.equal(cache.channels!.get('channel-1'), undefined);
+	});
+
+	test('adapters with overridden mutations build a new structure on every read', async () => {
+		class InPlaceAdapter extends MemoryAdapter<any> {
+			override bulkPatch(entries: AdapterEntry[]) {
+				for (const [key, value] of entries) {
+					const current = this.get(key);
+					if (current) Object.assign(current, value);
+				}
+			}
+		}
+		const inPlace = await createCache(true, new InPlaceAdapter());
+		assert.notEqual(inPlace.roles!.get(guildId), inPlace.roles!.get(guildId));
+		await inPlace.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+		assert.equal(inPlace.roles!.get(guildId)!.name, 'everyone');
+
+		const limited = await createCache(true, createTestAdapter('LimitedMemoryAdapter'));
+		assert.notEqual(limited.roles!.get(guildId), limited.roles!.get(guildId));
+	});
+
+	test('a MemoryAdapter codec keeps reuse and stays fresh after writes', async () => {
+		const cache = await createCache(
+			true,
+			createTestAdapter('MemoryAdapter', { encode: JSON.stringify, decode: JSON.parse }),
+		);
+		const role = cache.roles!.get(guildId)!;
+		assert.equal(cache.roles!.get(guildId), role);
+		await cache.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+		assert.notEqual(cache.roles!.get(guildId), role);
+		assert.equal(cache.roles!.get(guildId)!.name, 'everyone');
+	});
+
+	test('writing back a mutated stored payload replaces the reused structure', async () => {
+		const cache = await createCache(true);
+		const role = cache.roles!.get(guildId)!;
+		const raw = cache.roles!.raw(guildId) as APIRole;
+		raw.name = 'renamed';
+		await cache.roles!.set(CacheFrom.Rest, guildId, guildId, raw);
+		assert.notEqual(cache.roles!.get(guildId), role);
+		assert.equal(cache.roles!.get(guildId)!.name, 'renamed');
+
+		const overwrites = cache.overwrites!.get('channel-1')!;
+		const rawOverwrites = cache.overwrites!.raw('channel-1') as APIOverwrite[];
+		rawOverwrites[0]!.allow = '1024';
+		await cache.overwrites!.patch(CacheFrom.Rest, 'channel-1', guildId, rawOverwrites);
+		assert.notEqual(cache.overwrites!.get('channel-1'), overwrites);
+		assert.equal(cache.overwrites!.get('channel-1')![0]!.allow.bits, 1024n);
+	});
+
+	test('a resource with its own key scheme never serves a stale structure', async () => {
+		class PrefixedRoles extends Roles {
+			override hashId(id: string) {
+				return `${this.namespace}.custom-${id}`;
+			}
+		}
+		const client: any = {};
+		const cache = new Cache(intents, new MemoryAdapter(), {}, client);
+		client.cache = cache;
+		const roles = new PrefixedRoles(cache, client);
+		cache.roles = roles;
+		cache.configureStructures(true);
+		await roles.set(CacheFrom.Rest, 'role-1', guildId, {
+			id: 'role-1',
+			name: 'old',
+			permissions: '0',
+			position: 1,
+		} as APIRole);
+		assert.equal(roles.get('role-1')!.name, 'old');
+		await roles.patch(CacheFrom.Rest, 'role-1', guildId, { name: 'new' });
+		assert.equal(roles.get('role-1')!.name, 'new');
+	});
+
+	test("clients sharing an adapter see each other's writes, flushes, and removals", async () => {
+		const adapter = new MemoryAdapter();
+		const first = await createCache(true, adapter);
+		const second = await createCache(true, adapter);
+		const role = first.roles!.get(guildId)!;
+		assert.equal(first.roles!.get(guildId), role);
+		assert.notEqual(second.roles!.get(guildId), role);
+
+		await second.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+		assert.equal(first.roles!.get(guildId)!.name, 'everyone');
+
+		assert.equal(first.guilds!.get(guildId)!.name, 'guild');
+		adapter.removeRelationship('guild');
+		assert.equal(first.guilds!.get(guildId), undefined);
+
+		assert.ok(first.channels!.get('channel-1'));
+		await second.flush();
+		assert.equal(first.channels!.get('channel-1'), undefined);
+		assert.equal(first.roles!.get(guildId), undefined);
+	});
+
+	test('relationship removals on the adapter drop the structures they remove', async () => {
+		const cache = await createCache(true);
+		const adapter = cache.adapter as MemoryAdapter<any>;
+		assert.ok(cache.guilds!.get(guildId));
+		adapter.removeToRelationship('guild', guildId);
+		assert.equal(cache.guilds!.get(guildId), undefined);
+
+		assert.ok(cache.roles!.get(guildId));
+		adapter.removeToRelationship(`role.${guildId}`, guildId);
+		assert.equal(cache.roles!.get(guildId), undefined);
+
+		assert.ok(cache.channels!.get('channel-1'));
+		adapter.removeRelationship(`channel.${guildId}`);
+		assert.equal(cache.channels!.get('channel-1'), undefined);
+	});
+
+	test('swapping the adapter drops structures kept from the previous one', async () => {
+		const cache = await createCache(true);
+		const previous = cache.adapter;
+		assert.equal(cache.roles!.get(guildId)!.name, '@everyone');
+
+		const next = new MemoryAdapter();
+		cache.adapter = next;
+		assert.equal(cache.roles!.get(guildId), undefined);
+		await cache.roles!.set(CacheFrom.Rest, guildId, guildId, {
+			id: guildId,
+			name: 'next',
+			permissions: '0',
+			position: 0,
+		} as APIRole);
+		assert.equal(cache.roles!.get(guildId)!.name, 'next');
+
+		previous.remove(`role.${guildId}`);
+		cache.adapter = previous;
+		assert.equal(cache.roles!.get(guildId), undefined);
+	});
+
+	test('runtimes without WeakRef still reuse and drop structures', async () => {
+		vi.stubGlobal('WeakRef', undefined);
+		try {
+			const cache = await createCache(true);
+			const role = cache.roles!.get(guildId)!;
+			assert.equal(cache.roles!.get(guildId), role);
+			await cache.roles!.patch(CacheFrom.Gateway, guildId, guildId, { name: 'everyone' });
+			assert.equal(cache.roles!.get(guildId)!.name, 'everyone');
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	test('the client option survives a cache rebuild', async () => {
+		const client = new Client({ getRC: () => ({ locations: { base: '', output: '' }, intents, token: '' }) });
+		client.setServices({ cache: { structures: { roles: true } } });
+		client.setServices({ cache: { disabledCache: { messages: true } } });
+		await client.cache.roles!.set(CacheFrom.Rest, 'role-1', guildId, {
+			id: 'role-1',
+			name: 'role',
+			permissions: '0',
+			position: 1,
+		} as APIRole);
+		const role = client.cache.roles!.get('role-1')!;
+		assert.equal(role.name, 'role');
+		assert.equal(client.cache.roles!.get('role-1'), role);
+		assert.equal(client.cache.guilds!.structures, undefined);
 	});
 });

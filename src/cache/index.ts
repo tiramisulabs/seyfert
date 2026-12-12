@@ -13,6 +13,7 @@ import {
 	type GatewayMessageCreateDispatchData,
 } from '../types';
 import { type Adapter, type AdapterEntry, MemoryAdapter } from './adapters';
+import { bucketKeyOf } from './adapters/shared';
 import { testCacheAdapter } from './conformance';
 import { GuildWriteQueue, type GuildWriteStage } from './guild-write-queue';
 import { Bans } from './resources/bans';
@@ -28,6 +29,12 @@ import { StageInstances } from './resources/stage-instances';
 import { Stickers } from './resources/stickers';
 import { Users } from './resources/users';
 import { VoiceStates } from './resources/voice-states';
+import {
+	type CacheStructureResource,
+	type CacheStructuresOptions,
+	StructureCache,
+	structuresEnabled,
+} from './structure-cache';
 
 export { BaseResource } from './resources/default/base';
 export { GuildBasedResource } from './resources/default/guild-based';
@@ -85,6 +92,7 @@ type PluginCacheResourceContributionLike = {
 };
 
 export * from './adapters/index';
+export type { CacheStructureResource, CacheStructuresOptions } from './structure-cache';
 
 export type CachedEvents =
 	| 'READY'
@@ -175,6 +183,7 @@ export class Cache {
 	}[] = [];
 	private pluginResourcePacketErrorLogger?: (plugin: string, error: unknown) => void;
 	private guildWrites = new GuildWriteQueue();
+	private structureOptions?: CacheStructuresOptions;
 
 	constructor(
 		public intents: number,
@@ -191,6 +200,11 @@ export class Cache {
 		}
 		this.pluginResourceNames.clear();
 		this.pluginResourcePacketHandlers = [];
+		// Rebuilt resources start new structure caches; the old ones must stop being invalidated by the adapter.
+		this.guilds?.structures?.dispose();
+		this.channels?.structures?.dispose();
+		this.roles?.structures?.dispose();
+		this.overwrites?.structures?.dispose();
 		this.pluginResourcePacketErrorLogger = (client as { logger?: Pick<Logger, 'error'> }).logger
 			? (plugin, error) =>
 					(client as { logger: Pick<Logger, 'error'> }).logger.error(
@@ -237,6 +251,23 @@ export class Cache {
 					plugin: contribution.record?.identity ?? contribution.name,
 				});
 			}
+		}
+		this.applyStructureOptions();
+	}
+
+	/** @internal Sets which resources reuse built structures; resources rebuilt later keep the setting. */
+	configureStructures(options: CacheStructuresOptions | undefined) {
+		this.structureOptions = options;
+		this.applyStructureOptions();
+	}
+
+	private applyStructureOptions() {
+		const options = this.structureOptions;
+		if (this.guilds) this.guilds.structures = replaceStructureCache(this.guilds.structures, options, 'guilds');
+		if (this.channels) this.channels.structures = replaceStructureCache(this.channels.structures, options, 'channels');
+		if (this.roles) this.roles.structures = replaceStructureCache(this.roles.structures, options, 'roles');
+		if (this.overwrites) {
+			this.overwrites.structures = replaceStructureCache(this.overwrites.structures, options, 'overwrites');
 		}
 	}
 
@@ -434,13 +465,13 @@ export class Cache {
 					if (type === 'messages' && data?.author?.id && this.users?.filter(data.author, data.author.id, from)) {
 						const userNs = this.users.namespace;
 						const authorId = data.author.id;
-						adapter.writeEntry(userNs, stripNamespace(userNs, authorId), data.author, '', authorId, patch);
+						adapter.writeEntry(userNs, bucketKeyOf(userNs, authorId), data.author, '', authorId, patch);
 					}
 					adapter.writeEntry(
 						ns,
-						stripNamespace(ns, id),
+						bucketKeyOf(ns, id),
 						resource.parse(data, id, guildId!),
-						stripNamespace(ns, guildId!),
+						bucketKeyOf(ns, guildId!),
 						id,
 						patch,
 					);
@@ -453,7 +484,7 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
 					const ns = resource.namespace;
-					const scope = stripNamespace(ns, guildId!);
+					const scope = bucketKeyOf(ns, guildId!);
 					const bucketKey =
 						id.startsWith(ns) && id.charCodeAt(ns.length) === 46 ? id.slice(ns.length + 1) : `${scope}.${id}`;
 					data.guild_id = guildId;
@@ -465,7 +496,7 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, from)) continue;
 					const ns = resource.namespace;
-					adapter.writeEntry(ns, stripNamespace(ns, id), data, '', id, patch);
+					adapter.writeEntry(ns, bucketKeyOf(ns, id), data, '', id, patch);
 					break;
 				}
 				default:
@@ -851,8 +882,13 @@ export enum CacheFrom {
 	Test,
 }
 
-function stripNamespace(namespace: string, id: string) {
-	return id.startsWith(namespace) && id.charCodeAt(namespace.length) === 46 ? id.slice(namespace.length + 1) : id;
+function replaceStructureCache<V>(
+	current: StructureCache<V> | undefined,
+	options: CacheStructuresOptions | undefined,
+	resource: CacheStructureResource,
+) {
+	current?.dispose();
+	return structuresEnabled(options, resource) ? new StructureCache<V>() : undefined;
 }
 
 // An ordered cache phase must drain both writes before a later snapshot can start, including on failure.
