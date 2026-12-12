@@ -1668,10 +1668,15 @@ describe('plugin api v3', () => {
 		client.setServices({ cache: { trackMemberCount: true } });
 		const guild = (member_count: number) => ({ t: 'GUILD_CREATE', d: { id: 'guild-1', member_count } }) as never;
 		await runGatewayPacket(client, guild(10));
-		const get = vi.spyOn(client.cache.members!, 'get').mockImplementation(() => {
-			entered.resolve();
-			return gate.promise as never;
-		});
+		// Holding the redirected removal's cache write must keep the later snapshot behind it.
+		const increment = client.cache.guilds!.incrementMemberCount.bind(client.cache.guilds);
+		const incrementSpy = vi
+			.spyOn(client.cache.guilds!, 'incrementMemberCount')
+			.mockImplementation(async (from, id, delta) => {
+				entered.resolve();
+				await gate.promise;
+				return increment(from, id, delta);
+			});
 		const removal = runGatewayPacket(client, { t: 'TYPING_START', d: { guild_id: 'guild-1' } } as never);
 		let snapshot: ReturnType<typeof runGatewayPacket> | undefined;
 		try {
@@ -1682,7 +1687,7 @@ describe('plugin api v3', () => {
 		} finally {
 			gate.resolve(undefined);
 			await Promise.all([removal, snapshot]);
-			get.mockRestore();
+			incrementSpy.mockRestore();
 		}
 		expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(9);
 

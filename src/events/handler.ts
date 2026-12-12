@@ -372,9 +372,10 @@ export class EventHandler extends CustomEventHandler {
 				break;
 		}
 
+		// Collectors start first: their hook issues its old-value reads before runEvent issues this packet's cache write.
 		const tasks = [
-			this.runEvent(raw.t as never, client, raw.d, shardId),
 			client.cache.withoutGuildWriteOrder(() => this.runGatewayCollectors(raw.t, raw.d)),
+			this.runEvent(raw.t as never, client, raw.d, shardId),
 		];
 		if (client.cache.trackMemberCount) {
 			// A rejected task (e.g. a throwing onFail) must not release a dispatch while its cache phase still runs.
@@ -426,25 +427,32 @@ export class EventHandler extends CustomEventHandler {
 						} as GatewayDispatchPayload)
 					: undefined;
 			}
+			// Hooks issue their old-value reads synchronously, before the cache write below. Awaiting the hook first would
+			// delay this packet's write past later packets that have no listeners, letting the stale write land last.
+			const hookResult = settleOutcome(() =>
+				client.cache.withoutGuildWriteOrder(() => resolveRawEventData(name, client, packet)),
+			);
+			const cacheResult = runCache
+				? settleOutcome(() =>
+						this.client.cache.onPacket({
+							t: name,
+							d: packet,
+						} as GatewayDispatchPayload),
+					)
+				: undefined;
+
 			let hook = packet;
 			let transformed = false;
+			const [hookOutcome, cacheOutcome] = await Promise.all([hookResult, cacheResult]);
 			try {
-				hook = await client.cache.withoutGuildWriteOrder(() => resolveRawEventData(name, client, packet));
-				transformed = true;
-			} catch (error) {
-				await this.reportEventFailure(name, error);
-			}
-
-			if (runCache) {
-				// A failing cache adapter must not silence listeners; they run against whatever the cache holds.
-				try {
-					await this.client.cache.onPacket({
-						t: name,
-						d: packet,
-					} as GatewayDispatchPayload);
-				} catch (error) {
-					await this.reportEventFailure(name, error);
-				}
+				if (hookOutcome.ok) {
+					hook = hookOutcome.value;
+					transformed = true;
+				} else await this.reportEventFailure(name, hookOutcome.error);
+			} finally {
+				// A failing cache adapter must not silence listeners; they run against whatever the cache holds. Its failure
+				// is reported even when reporting the hook's failure threw.
+				if (cacheOutcome && !cacheOutcome.ok) await this.reportEventFailure(name, cacheOutcome.error);
 			}
 
 			const tasks: Promise<unknown>[] = [];
@@ -528,4 +536,18 @@ export class EventHandler extends CustomEventHandler {
 	}
 
 	callback = (file: ClientEvent): ClientEvent | false => file;
+}
+
+type TaskOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+// Observes a rejection as soon as it happens, so a task failing while another one is awaited is never unhandled.
+function settleOutcome<T>(task: () => Awaitable<T>): Promise<TaskOutcome<T>> {
+	try {
+		return Promise.resolve(task()).then(
+			(value): TaskOutcome<T> => ({ ok: true, value }),
+			(error): TaskOutcome<T> => ({ ok: false, error }),
+		);
+	} catch (error) {
+		return Promise.resolve({ ok: false, error });
+	}
 }

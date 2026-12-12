@@ -9,7 +9,8 @@ export type GuildWriteStage = keyof typeof stages;
 
 type GuildWriteSlot = {
 	guildId: string;
-	ready: Promise<void>;
+	/** The preceding writer's phase, absent when the guild had no writer queued. */
+	ready?: Promise<void>;
 	release(): void;
 };
 
@@ -72,7 +73,9 @@ export class GuildWriteQueue {
 
 	private async writeOrdered<T>(context: GuildWriteContext, write: () => Awaitable<T>): Promise<T> {
 		const slot = context.slot;
-		await slot?.ready;
+		// An idle guild writes in the arrival tick, like packets without a guild target, so a later packet's write
+		// cannot land before it. Only a queued writer for the same guild delays it.
+		if (slot?.ready) await slot.ready;
 		try {
 			return await this.outside(write);
 		} finally {
@@ -88,7 +91,7 @@ export class GuildWriteQueue {
 	}
 
 	private enqueue(guildId: string): GuildWriteSlot {
-		const ready = this.tails.get(guildId) ?? Promise.resolve();
+		const ready = this.tails.get(guildId);
 		let release!: () => void;
 		const tail = new Promise<void>(resolve => {
 			// Even an early veto must keep later packets behind the preceding cache phase.
