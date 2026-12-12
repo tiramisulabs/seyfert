@@ -1966,6 +1966,24 @@ describe('cached list pagination', () => {
 });
 
 describe('event dispatch with a failing cache adapter', () => {
+	test('a message update with messages disabled does not depend on reading the author', async () => {
+		const client = new Client();
+		const adapter = new MemoryAdapter();
+		adapter.get = () => {
+			throw new Error('read unavailable');
+		};
+		client.setServices({ cache: { adapter, disabledCache: { messages: true } } });
+		const seen = vi.fn();
+		client.events.onFail = vi.fn();
+		client.events.set([createEvent({ data: { name: 'messageUpdate' }, run: seen }) as never]);
+		const message = apiMessage({ content: 'edited' });
+
+		await client.events.runEvent('MESSAGE_UPDATE', client, message, 0);
+
+		expect(client.events.onFail).not.toHaveBeenCalled();
+		expect(seen).toHaveBeenCalledWith([expect.objectContaining({ content: 'edited' }), undefined], client, 0);
+	});
+
 	test('runs listeners for hydrating events and reports the cache error', async () => {
 		const failure = new Error('adapter down');
 		const adapter = new MemoryAdapter();
@@ -2188,6 +2206,29 @@ describe('event dispatch cache write order', () => {
 			expect((await cache.users?.raw(oldUser.id))?.username).toBe('new user');
 			expect((await cache.messages?.raw(oldMessage.id))?.content).toBe('new content');
 			expect((await cache.users?.raw(oldAuthor.id))?.username).toBe('new author');
+		},
+	);
+
+	test.each(orderingAdapterKinds)(
+		'a partial message update sees its original author before a later packet changes the user (%s)',
+		async kind => {
+			const client = createOrderingClient(kind);
+			const author = apiUser({ username: 'before' });
+			const message = apiMessage({ author, content: 'original' });
+			await client.cache.messages!.set(CacheFrom.Test, message.id, message.channel_id, message);
+			const seen = vi.fn();
+			client.events.set([createEvent({ data: { name: 'messageUpdate' }, run: seen }) as never]);
+			const partial = { id: message.id, channel_id: message.channel_id, content: 'edited' };
+			const later = apiMessage({ author: { ...author, username: 'after' } });
+
+			await Promise.all([
+				client.events.execute({ t: 'MESSAGE_UPDATE', d: partial } as never, client as never, 0),
+				client.events.execute({ t: 'MESSAGE_CREATE', d: later } as never, client as never, 0),
+			]);
+
+			expect(seen.mock.calls[0]?.[0][1]).toMatchObject({ content: 'original', author: { username: 'before' } });
+			expect((await client.cache.users!.raw(author.id))?.username).toBe('after');
+			expect((await client.cache.messages!.raw(message.id))?.content).toBe('edited');
 		},
 	);
 

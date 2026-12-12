@@ -1,4 +1,4 @@
-import type { CacheFrom, MessageData, ReturnCache } from '../..';
+import type { AdapterEntry, CacheFrom, MessageData, ReturnCache } from '../..';
 import { type MessageStructure, Transformers } from '../../client/transformers';
 import { fakePromise } from '../../common/it/fake-promise';
 import type { APIMessage, APIUser } from '../../types';
@@ -6,6 +6,53 @@ import { GuildRelatedResource } from './default/guild-related';
 
 export class Messages extends GuildRelatedResource<any, MessageData> {
 	namespace = 'message';
+	private readonly pendingAuthors = new Set<Map<string, Promise<APIUser[]>>>();
+
+	/** @internal Read the message and its author as they were before the update. */
+	async getForUpdate(id: string, authorId?: string): Promise<MessageStructure | undefined> {
+		const users = this.cache.users;
+		if (!users) return;
+		if (!this.adapter.isAsync) return this.get(id);
+		if (authorId) {
+			const [raw, author] = await Promise.all([this.raw(id), users.raw(authorId)]);
+			if (raw?.user_id === authorId && author) return Transformers.Message(this.client, { ...raw, author });
+			return;
+		}
+
+		// A partial update can omit the author. Until the message read reveals its id, keep the first pre-write
+		// version of each user touched by a concurrent packet, without delaying that packet's cache writes.
+		const snapshots = new Map<string, Promise<APIUser[]>>();
+		this.pendingAuthors.add(snapshots);
+		let raw: APIMessageResource | undefined;
+		try {
+			raw = await this.raw(id);
+		} finally {
+			this.pendingAuthors.delete(snapshots);
+		}
+		const userId = raw?.user_id;
+		if (!raw || !userId) return;
+		const saved = snapshots.get(userId);
+		const author = saved ? (await saved).find(user => user.id === userId) : await users.raw(userId);
+		return author ? Transformers.Message(this.client, { ...raw, author }) : undefined;
+	}
+
+	/** @internal Snapshot only users about to change while a partial update is resolving its author id. */
+	preserveAuthors(writes: AdapterEntry[] | string) {
+		const users = this.cache.users;
+		if (!this.pendingAuthors.size || !users) return;
+		const ids = new Set<string>();
+		if (typeof writes === 'string') ids.add(writes);
+		else {
+			for (const [, , [namespace, id]] of writes) if (namespace === users.namespace) ids.add(id);
+		}
+		if (!ids.size) return;
+		const saved = (async () => users.bulkRaw([...ids]))();
+		// Only the matching message consumes this read. Unrelated users may never be awaited.
+		void saved.catch(() => {});
+		for (const snapshots of this.pendingAuthors) {
+			for (const id of ids) if (!snapshots.has(id)) snapshots.set(id, saved);
+		}
+	}
 
 	override parse(data: any, _key: string, _channel_id: string) {
 		const { author, member, ...rest } = data;

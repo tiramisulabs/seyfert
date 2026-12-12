@@ -402,6 +402,7 @@ export class Cache {
 					throw new SeyfertError('INTERNAL_ERROR', { metadata: { detail: `Invalid type ${type}` } });
 			}
 		}
+		this.messages?.preserveAuthors(writes);
 		return writes;
 	}
 
@@ -551,6 +552,7 @@ export class Cache {
 	protected async onPacketDefault(event: GatewayDispatchPayload) {
 		switch (event.t) {
 			case 'READY':
+				this.messages?.preserveAuthors(event.d.user.id);
 				await this.users?.set(CacheFrom.Gateway, event.d.user.id, event.d.user);
 				break;
 			case 'GUILD_CREATE':
@@ -732,6 +734,7 @@ export class Cache {
 				break;
 
 			case 'USER_UPDATE':
+				this.messages?.preserveAuthors(event.d.id);
 				await this.users?.set(CacheFrom.Gateway, event.d.id, event.d);
 				break;
 
