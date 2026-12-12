@@ -138,8 +138,8 @@ export class BaseGuildMember extends DiscordBase {
 				this.client.roles
 					.list(this.guildId, force)
 					.then(roles => roles.filter(role => this.roles.keys.includes(role.id))),
-			add: (id: string) => this.client.members.addRole(this.guildId, this.id, id),
-			remove: (id: string) => this.client.members.removeRole(this.guildId, this.id, id),
+			add: (id: string, reason?: string) => this.client.members.addRole(this.guildId, this.id, id, reason),
+			remove: (id: string, reason?: string) => this.client.members.removeRole(this.guildId, this.id, id, reason),
 			permissions: (force = false) =>
 				this.roles.list(force).then(roles => new PermissionsBitField(roles.map(x => BigInt(x.permissions.bits)))),
 			sorted: (force = false): Promise<GuildRoleStructure[]> =>
@@ -165,8 +165,9 @@ export class BaseGuildMember extends DiscordBase {
 				client.members.edit(guildId, id, body, reason),
 			add: (id: string, body: RESTPutAPIGuildMemberJSONBody): Promise<GuildMemberStructure | undefined> =>
 				client.members.add(guildId, id, body),
-			addRole: (memberId: string, id: string) => client.members.addRole(guildId, memberId, id),
-			removeRole: (memberId: string, id: string) => client.members.removeRole(guildId, memberId, id),
+			addRole: (memberId: string, id: string, reason?: string) => client.members.addRole(guildId, memberId, id, reason),
+			removeRole: (memberId: string, id: string, reason?: string) =>
+				client.members.removeRole(guildId, memberId, id, reason),
 			fetch: (memberId: string, force = false): Promise<GuildMemberStructure> =>
 				client.members.fetch(guildId, memberId, force),
 			/** @param options Force REST or override the client cache query policy. A boolean means force. */

@@ -1,6 +1,13 @@
 import { createMockBot, mockWorld, Routes } from '@slipher/testing';
 import { describe, expect, test } from 'vitest';
-import { Client, GatewayIntentBits, MemoryAdapter, OverwriteType } from '../lib';
+import {
+	Client,
+	GatewayIntentBits,
+	LimitedMemoryAdapter,
+	MemoryAdapter,
+	OverwriteType,
+	PermissionFlagsBits,
+} from '../lib';
 
 describe('channel overwrites endpoint', () => {
 	test('channel edits preserve guild ownership', async () => {
@@ -36,6 +43,62 @@ describe('channel overwrites endpoint', () => {
 		expect(adapter.scan('channel.*')).toEqual([]);
 		expect(adapter.scan('overwrite.*')).toEqual([]);
 	});
+
+	test('gateway updates that clear every overwrite restore the member permissions they denied', async () => {
+		const world = mockWorld();
+		const guild = world.registerGuild({ everyonePermissions: ['ViewChannel'] });
+		const role = world.registerRole(guild.id);
+		const channel = world.registerChannel(guild.id, {
+			overwrites: [{ id: role.id, type: 'role', allow: [], deny: ['ViewChannel'] }],
+		});
+		const member = world.registerMember(guild.id, { roles: [role.id] });
+		await using bot = await createMockBot({ world });
+		const { client } = bot;
+		const raw = await client.channels.raw(channel.id, true);
+		const guildMember = await client.members.fetch(guild.id, member.user.id);
+		const canView = async () =>
+			(await client.channels.memberPermissions(channel.id, guildMember)).has([PermissionFlagsBits.ViewChannel]);
+		expect(await canView()).toBe(false);
+
+		// An absent field carries no overwrite information and keeps the cached overwrites.
+		const { permission_overwrites: _overwrites, ...withoutOverwrites } = raw as typeof raw & {
+			permission_overwrites: unknown;
+		};
+		await client.events.runEvent('CHANNEL_UPDATE', client, { ...withoutOverwrites, name: 'renamed' }, 0);
+		expect(await canView()).toBe(false);
+
+		await client.events.runEvent('CHANNEL_UPDATE', client, { ...raw, permission_overwrites: [] }, 0);
+		expect(await client.cache.overwrites?.raw(channel.id)).toEqual([]);
+		expect(await canView()).toBe(true);
+	});
+
+	test.each(['MemoryAdapter', 'LimitedMemoryAdapter'] as const)(
+		'a guild snapshot with an empty overwrite list replaces the cached overwrites (%s)',
+		async kind => {
+			const world = mockWorld();
+			const guild = world.registerGuild();
+			const role = world.registerRole(guild.id);
+			const channel = world.registerChannel(guild.id, {
+				overwrites: [{ id: role.id, type: 'role', allow: [], deny: ['ViewChannel'] }],
+			});
+			const client = new Client();
+			client.setServices({
+				cache: { adapter: kind === 'MemoryAdapter' ? new MemoryAdapter() : new LimitedMemoryAdapter() },
+			});
+			await using _bot = await createMockBot({ world, client });
+			const raw = await client.channels.raw(channel.id, true);
+			expect(await client.cache.overwrites?.raw(channel.id)).toHaveLength(1);
+
+			await client.events.runEvent(
+				'GUILD_CREATE',
+				client,
+				{ ...(await client.guilds.raw(guild.id)), channels: [{ ...raw, permission_overwrites: [] }] },
+				0,
+			);
+
+			expect(await client.cache.overwrites?.raw(channel.id)).toEqual([]);
+		},
+	);
 
 	test('edit and delete overwrite keeps the real cache and world in sync', async () => {
 		const world = mockWorld();

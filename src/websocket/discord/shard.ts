@@ -1,5 +1,14 @@
 import { inflateSync } from 'node:zlib';
-import { delay, hasIntent, Logger, LogLevels, type MakePresent, MergeOptions, SeyfertError } from '../../common';
+import {
+	delay,
+	hasIntent,
+	isPromiseLike,
+	Logger,
+	LogLevels,
+	type MakePresent,
+	MergeOptions,
+	SeyfertError,
+} from '../../common';
 import {
 	type APIGuildMember,
 	GatewayCloseCodes,
@@ -148,7 +157,7 @@ export class Shard {
 		this.transferredSessionFailure = undefined;
 	}
 
-	private async connectSocket(immediate: boolean) {
+	private async connectSocket(immediate: boolean, reidentify = false) {
 		if (this.connectingLifecycle !== undefined) {
 			this.debugger?.debug(`[Shard #${this.id}] Already connecting, skipping`);
 			return;
@@ -157,6 +166,10 @@ export class Shard {
 		const lifecycle = ++this.lifecycle;
 		this.connectingLifecycle = lifecycle;
 		if (!immediate) await this.connectTimeout.wait();
+		// A reconnect that must identify shares the owner's Identify buckets with every other shard, including an
+		// immediate one such as an op 7 Reconnect that arrives before READY.
+		const queueIdentify = reidentify && !this.resumable ? this.options.queueIdentify : undefined;
+		if (queueIdentify) await new Promise<void>(resolve => queueIdentify(resolve));
 		if (this.connectingLifecycle !== lifecycle) return;
 		if (lifecycle !== this.lifecycle) {
 			this.connectingLifecycle = undefined;
@@ -355,7 +368,7 @@ export class Shard {
 			if (code === ShardSocketCloseCodes.Timeout) this.resetSession();
 			if (wait > 0) await delay(wait);
 			if (lifecycle !== this.lifecycle) return;
-			await this.connectSocket(immediate);
+			await this.connectSocket(immediate, true);
 		})();
 		const settled = reconnect.finally(() => {
 			if (this.reconnectPromise === settled) this.reconnectPromise = undefined;
@@ -477,7 +490,7 @@ export class Shard {
 								this.connectionTimeout = undefined;
 								this.isReady = true;
 								this.flushOfflineSendQueue();
-								this.options.handlePayload(this.id, packet);
+								this.dispatch(packet);
 							}
 							break;
 						case GatewayDispatchEvents.Ready: {
@@ -490,10 +503,10 @@ export class Shard {
 							this.data.resume_gateway_url = packet.d.resume_gateway_url;
 							this.data.session_id = packet.d.session_id;
 							this.flushOfflineSendQueue();
-							this.options.handlePayload(this.id, packet);
+							this.dispatch(packet);
 							if (!this.pendingGuilds?.size) {
 								this.isReady = true;
-								this.options.handlePayload(this.id, {
+								this.dispatch({
 									t: GatewayDispatchEvents.GuildsReady,
 									op: packet.op,
 									s: packet.s,
@@ -505,28 +518,28 @@ export class Shard {
 						case GatewayDispatchEvents.GuildDelete:
 							if (this.pendingGuilds?.delete(packet.d.id)) {
 								(packet as any).t = `RAW_${packet.t}`;
-								this.options.handlePayload(this.id, packet);
+								this.dispatch(packet);
 								if (this.pendingGuilds.size === 0) {
 									this.isReady = true;
-									this.options.handlePayload(this.id, {
+									this.dispatch({
 										t: GatewayDispatchEvents.GuildsReady,
 										op: packet.op,
 										s: packet.s,
 									});
 								}
 							} else {
-								this.options.handlePayload(this.id, packet);
+								this.dispatch(packet);
 							}
 							break;
 						case GatewayDispatchEvents.GuildMembersChunk:
 							{
 								if (!packet.d.nonce) {
-									this.options.handlePayload(this.id, packet);
+									this.dispatch(packet);
 									break;
 								}
 								const guildMemberChunk = this.requestGuildMembersChunk.get(packet.d.nonce);
 								if (!guildMemberChunk) {
-									this.options.handlePayload(this.id, packet);
+									this.dispatch(packet);
 									break;
 								}
 								guildMemberChunk.members.push(...packet.d.members);
@@ -540,7 +553,7 @@ export class Shard {
 										presences: guildMemberChunk.presences,
 									});
 								}
-								this.options.handlePayload(this.id, packet);
+								this.dispatch(packet);
 							}
 							break;
 						case GatewayDispatchEvents.RateLimited:
@@ -551,11 +564,11 @@ export class Shard {
 											const { retry_after, meta } = packet.d;
 											const nonce = meta.nonce;
 											if (!nonce) {
-												this.options.handlePayload(this.id, packet);
+												this.dispatch(packet);
 												return;
 											}
 											if (!this.requestGuildMembersChunk.has(nonce)) {
-												this.options.handlePayload(this.id, packet);
+												this.dispatch(packet);
 												return;
 											}
 											void delay((retry_after + 0.5) * 1e3).then(() => this.sendGuildMemberRequest(nonce));
@@ -563,16 +576,23 @@ export class Shard {
 										break;
 								}
 							}
-							this.options.handlePayload(this.id, packet);
+							this.dispatch(packet);
 							break;
 						default:
-							this.options.handlePayload(this.id, packet);
+							this.dispatch(packet);
 							break;
 					}
 				}
 				break;
 		}
 		return undefined;
+	}
+
+	// Dispatch stays fire-and-forget; an unobserved handler rejection would otherwise crash the process.
+	private dispatch(packet: GatewayDispatchPayload) {
+		const result = this.options.handlePayload(this.id, packet);
+		if (isPromiseLike(result))
+			void result.then(undefined, error => this.logger.error(`Failed to handle ${packet.t}`, error));
 	}
 
 	async requestGuildMember(

@@ -4,6 +4,8 @@ import {
 	type APIEmoji,
 	type APIInteractionGuildMember,
 	type APISticker,
+	type APIThreadChannel,
+	type APIThreadMember,
 	type APIUser,
 	ChannelType,
 	type GatewayDispatchPayload,
@@ -111,6 +113,8 @@ export type CachedEvents =
 	| 'THREAD_DELETE'
 	| 'THREAD_CREATE'
 	| 'THREAD_UPDATE'
+	| 'THREAD_LIST_SYNC'
+	| 'THREAD_MEMBERS_UPDATE'
 	| 'USER_UPDATE'
 	| 'VOICE_CHANNEL_STATUS_UPDATE'
 	| 'VOICE_STATE_UPDATE'
@@ -339,6 +343,13 @@ export class Cache {
 	getDirectMemoryAdapter(patch: boolean): MemoryAdapter<any> | undefined {
 		const adapter = this.adapter;
 		if (!(adapter instanceof MemoryAdapter)) return undefined;
+		// Direct writes construct keys inline. A custom ban or user key must go through the resource's hash method.
+		if (
+			this.bans &&
+			(this.bans.hashGuildId !== Bans.prototype.hashGuildId || this.bans.hashId !== Bans.prototype.hashId)
+		)
+			return undefined;
+		if (this.users && this.users.hashId !== Users.prototype.hashId) return undefined;
 		if (patch) {
 			if (this.bulkPatch !== defaultCacheBulkPatch) return undefined;
 			if (adapter.bulkPatch !== defaultMemoryBulkPatch) return undefined;
@@ -580,7 +591,8 @@ export class Cache {
 						await settleMemberWrites([
 							(async () => this.channels?.set(CacheFrom.Gateway, channel.id, channel.guild_id!, channel))(),
 							(async () => {
-								if (channel.permission_overwrites?.length)
+								// An empty list clears overwrites removed since the last snapshot.
+								if (channel.permission_overwrites)
 									await this.overwrites?.set(
 										CacheFrom.Gateway,
 										channel.id,
@@ -717,7 +729,7 @@ export class Cache {
 							if (event.d.guild_id) await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id, event.d);
 						})(),
 						(async () => {
-							if (event.d.permission_overwrites?.length)
+							if (event.d.permission_overwrites)
 								await this.overwrites?.set(
 									CacheFrom.Gateway,
 									event.d.id,
@@ -731,6 +743,34 @@ export class Cache {
 
 			case 'THREAD_DELETE':
 				await this.channels?.remove(event.d.id, event.d.guild_id);
+				break;
+
+			// Upsert only: a cached thread missing from the sync may be archived or hidden; only THREAD_DELETE proves it gone.
+			case 'THREAD_LIST_SYNC':
+				if (this.channels && event.d.threads.length) {
+					// The current user's thread members arrive beside the threads; GUILD_CREATE carries them inline.
+					const members = new Map<string, APIThreadMember>();
+					for (const member of event.d.members) if (member.id) members.set(member.id, member);
+					await this.channels.set(
+						CacheFrom.Gateway,
+						event.d.threads.map(thread => {
+							const member = members.get(thread.id);
+							return [thread.id, member ? { ...thread, member } : thread] as [string, APIThreadChannel];
+						}),
+						event.d.guild_id,
+					);
+				}
+				break;
+
+			// Only carried members are written: member_count is approximate, and a partial thread is never cached.
+			case 'THREAD_MEMBERS_UPDATE':
+				{
+					const data: BulkWriteKey[] = [];
+					for (const added of event.d.added_members ?? []) {
+						if (added.member) this.appendUserAndMember(data, added.member.user, added.member, event.d.guild_id);
+					}
+					if (data.length) await this.bulkPatch(data);
+				}
 				break;
 
 			case 'USER_UPDATE':

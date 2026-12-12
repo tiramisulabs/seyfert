@@ -1,4 +1,4 @@
-import { randomUUID, type UUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { UsingClient } from '../commands';
 import { type Awaitable, type CamelCase, ReplaceRegex } from '../common';
 import type {
@@ -41,14 +41,9 @@ function normalizeCollectorEventName<T extends ClientDispatchEvent>(name: T): Pa
 export class Collectors {
 	readonly values = new Map<AllClientEvents, RunData<any>[]>();
 
-	private generateRandomUUID(name: AllClientEvents): UUID | '*' {
-		if (!this.values.has(name)) return '*';
-		return randomUUID();
-	}
-
 	create<T extends AllClientEvents>(options: RunData<T>['options']) {
 		const event = options.event;
-		const nonce = this.generateRandomUUID(event);
+		const nonce = randomUUID();
 
 		if (!this.values.has(event)) {
 			this.values.set(event, []);
@@ -104,6 +99,7 @@ export class Collectors {
 			? ResolveEventRunParams<T>
 			: Awaited<Parameters<CallbackEventHandler[ParseClientEventName<T>]>[0]>,
 		client: UsingClient,
+		onError?: (error: unknown) => Awaitable<unknown>,
 	) {
 		const event = normalizeCollectorEventName(name);
 		const collectors = this.values.get(event);
@@ -111,8 +107,12 @@ export class Collectors {
 
 		const data = (await resolveRawEventData(name, client, raw)) ?? raw;
 
+		// One failing collector must not starve the others. Each failure goes to onError when given,
+		// otherwise they are rethrown once every collector has run.
+		const errors: unknown[] = [];
 		for (const i of [...collectors]) {
-			if (await i.options.filter(data as never)) {
+			try {
+				if (!(await i.options.filter(data as never))) continue;
 				i.idle?.refresh();
 				const stop = (reason = 'unknown') => {
 					return this.delete(i.options.event, i.nonce, reason);
@@ -122,7 +122,12 @@ export class Collectors {
 				} catch (e) {
 					await i.options.onRunError?.(data as never, e, stop);
 				}
+			} catch (error) {
+				if (onError) await onError(error);
+				else errors.push(error);
 			}
 		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length) throw new AggregateError(errors, `${errors.length} collectors failed for "${event}"`);
 	}
 }

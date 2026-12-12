@@ -281,12 +281,32 @@ function ready(sequence = 1, sessionId = 'session-b') {
 
 describe('gateway reconnect lifecycle', () => {
 	let LifecycleShard: typeof Shard;
+	let LifecycleShardManager: typeof ShardManager;
 
 	beforeAll(async () => {
 		vi.resetModules();
 		vi.doMock('../src/websocket/discord/basesocket', () => ({ BaseSocket: FakeBaseSocket }));
 		({ Shard: LifecycleShard } = await import('../src/websocket/discord/shard'));
+		({ ShardManager: LifecycleShardManager } = await import('../src/websocket/discord/sharder'));
 	});
+
+	function createManager(
+		shards: number,
+		maxConcurrency: number,
+		handlePayload: ConstructorParameters<typeof ShardManager>[0]['handlePayload'] = vi.fn(),
+	) {
+		return new LifecycleShardManager({
+			token: 'token',
+			intents: 0,
+			info: {
+				url: 'wss://gateway.discord.gg',
+				shards,
+				session_start_limit: { total: 1000, remaining: 1000, reset_after: 0, max_concurrency: maxConcurrency },
+			},
+			handlePayload,
+			resharding: { getInfo: vi.fn(), interval: 0, percentage: 0 },
+		});
+	}
 
 	afterEach(() => {
 		vi.clearAllTimers();
@@ -749,6 +769,134 @@ describe('gateway reconnect lifecycle', () => {
 		expect(shard.pendingGuilds).toEqual(new Set(['guild']));
 		expect(shard.websocket).toBe(socket);
 		expect(shard.isOpen).toBe(true);
+	});
+
+	test('a rejected dispatch handler is logged instead of crashing the process', async () => {
+		// setImmediate stays real so the unhandled-rejection check runs after Node reports pending rejections.
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+		vi.spyOn(Math, 'random').mockReturnValue(0.5);
+		const failure = new Error('onDispatch failed');
+		const unhandled = vi.fn();
+		process.on('unhandledRejection', unhandled);
+		const manager = createManager(1, 1, async (_shardId, packet) => {
+			if (packet.t === GatewayDispatchEvents.MessageCreate) throw failure;
+		});
+		try {
+			await manager.spawnShards();
+			const logError = vi.spyOn(manager.get(0)!.logger, 'error').mockImplementation(() => undefined);
+			const socket = FakeBaseSocket.instances[0]!;
+			socket.open();
+			socket.message(hello());
+			await socket.waitForSent(1);
+			socket.message(ready(1));
+			socket.message({
+				op: GatewayOpcodes.Dispatch,
+				t: GatewayDispatchEvents.MessageCreate,
+				s: 2,
+				d: {
+					id: '1300000000000000001',
+					channel_id: '1300000000000000002',
+					author: { id: '1300000000000000003', username: 'user', discriminator: '0', global_name: null, avatar: null },
+					content: 'hello',
+					timestamp: '2026-12-08T00:00:00.000000+00:00',
+					edited_timestamp: null,
+					tts: false,
+					mention_everyone: false,
+					mentions: [],
+					mention_roles: [],
+					attachments: [],
+					embeds: [],
+					pinned: false,
+					type: 0,
+				},
+			});
+			await new Promise(resolve => setImmediate(resolve));
+
+			expect(logError).toHaveBeenCalledWith(`Failed to handle ${GatewayDispatchEvents.MessageCreate}`, failure);
+			expect(unhandled).not.toHaveBeenCalled();
+			expect(manager.get(0)!.isOpen).toBe(true);
+		} finally {
+			process.off('unhandledRejection', unhandled);
+			manager.disconnectAll();
+		}
+	});
+
+	test('manager-owned shards re-identify through the shared max_concurrency queue', async () => {
+		vi.useFakeTimers();
+		vi.spyOn(Math, 'random').mockReturnValue(0.5);
+		const manager = createManager(2, 1);
+		await manager.spawnShards();
+		expect(FakeBaseSocket.instances).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(5.5e3);
+		expect(FakeBaseSocket.instances).toHaveLength(2);
+
+		const [first, second] = FakeBaseSocket.instances as [FakeBaseSocket, FakeBaseSocket];
+		for (const [index, socket] of [first, second].entries()) {
+			socket.open();
+			socket.message(hello());
+			await socket.waitForSent(1);
+			socket.message(ready(1, `session-${index}`));
+		}
+		// Let the startup Identify window close so only the re-identifies compete for it.
+		await vi.advanceTimersByTimeAsync(10e3);
+
+		// A resumed session does not identify, so it never waits for an Identify slot.
+		first.message(gatewayPacket(GatewayOpcodes.Reconnect));
+		second.message(gatewayPacket(GatewayOpcodes.Reconnect));
+		await FakeBaseSocket.waitForInstances(4);
+		const [, , firstResume, secondResume] = FakeBaseSocket.instances as FakeBaseSocket[];
+		for (const socket of [firstResume!, secondResume!]) {
+			socket.open();
+			socket.message(hello());
+			await socket.waitForSent(1);
+			expect(socket.sent).toEqual([expect.objectContaining({ op: GatewayOpcodes.Resume })]);
+			socket.message({ op: GatewayOpcodes.Dispatch, t: GatewayDispatchEvents.Resumed, s: 2, d: {} });
+		}
+
+		// Both sessions are lost together, as after an outage longer than Discord keeps them.
+		firstResume!.message(gatewayPacket(GatewayOpcodes.InvalidSession, false));
+		secondResume!.message(gatewayPacket(GatewayOpcodes.InvalidSession, false));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeBaseSocket.instances).toHaveLength(5);
+
+		await vi.advanceTimersByTimeAsync(5.5e3 - 1);
+		expect(FakeBaseSocket.instances).toHaveLength(5);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(FakeBaseSocket.instances).toHaveLength(6);
+
+		for (const socket of FakeBaseSocket.instances.slice(4)) {
+			socket.open();
+			socket.message(hello());
+			await socket.waitForSent(1);
+			expect(socket.sent).toEqual([expect.objectContaining({ op: GatewayOpcodes.Identify })]);
+		}
+		manager.disconnectAll();
+	});
+
+	test('an op 7 Reconnect before READY waits for the manager Identify slot', async () => {
+		vi.useFakeTimers();
+		vi.spyOn(Math, 'random').mockReturnValue(0.5);
+		const manager = createManager(1, 1);
+		await manager.spawnShards();
+		const first = FakeBaseSocket.instances[0]!;
+		first.open();
+		first.message(hello());
+		await first.waitForSent(1);
+		expect(first.sent).toEqual([expect.objectContaining({ op: GatewayOpcodes.Identify })]);
+
+		// No READY yet, so the replacement must identify again inside the same bucket.
+		first.message(gatewayPacket(GatewayOpcodes.Reconnect));
+		await vi.advanceTimersByTimeAsync(5.5e3 - 1);
+		expect(FakeBaseSocket.instances).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(FakeBaseSocket.instances).toHaveLength(2);
+
+		const second = FakeBaseSocket.instances[1]!;
+		second.open();
+		second.message(hello());
+		await second.waitForSent(1);
+		expect(second.sent).toEqual([expect.objectContaining({ op: GatewayOpcodes.Identify })]);
+		manager.disconnectAll();
 	});
 
 	test('a failed resharding check is logged instead of crashing the process', async () => {

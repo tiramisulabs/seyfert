@@ -112,6 +112,96 @@ describe('Discord REST rate limits', () => {
 		}
 	});
 
+	test('keeps interaction follow-ups for different tokens in separate learned buckets', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_700_000_000_000);
+		const fetchMock = vi.fn<typeof fetch>(
+			async () =>
+				new Response('{}', {
+					headers: {
+						'content-type': 'application/json',
+						'x-ratelimit-bucket': 'followup-hash',
+						'x-ratelimit-limit': '1',
+						'x-ratelimit-remaining': '0',
+						'x-ratelimit-reset-after': '1',
+					},
+				}),
+		);
+		vi.stubGlobal('fetch', fetchMock);
+		const api = createApi();
+		const applicationId = '100000000000000001';
+		const tokenA = `aW50ZXJhY3Rpb246${'a'.repeat(70)}`;
+		const tokenB = `aW50ZXJhY3Rpb246${'b'.repeat(70)}`;
+		const followUp = (token: string) =>
+			api.request('POST', `/webhooks/${applicationId}/${token}`, { auth: false, body: { content: 'follow-up' } });
+
+		await followUp(tokenA);
+		const otherInteraction = followUp(tokenB);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await expect(otherInteraction).resolves.toEqual({});
+		const bucketA = api.ratelimits.get(`followup-hash:webhooks:${applicationId}:${tokenA}`);
+		const bucketB = api.ratelimits.get(`followup-hash:webhooks:${applicationId}:${tokenB}`);
+		expect(bucketA).toBeDefined();
+		expect(bucketB).toBeDefined();
+		expect(bucketA).not.toBe(bucketB);
+
+		const sameInteraction = followUp(tokenA);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(1_001);
+		await expect(sameInteraction).resolves.toEqual({});
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
+
+	test('keeps an exhausted bucket serial when requests queue while a response is still settling', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_700_000_000_000);
+		const fetchMock = vi.fn<typeof fetch>(async () => {
+			await new Promise(resolve => setTimeout(resolve, 10));
+			return new Response('{}', {
+				headers: {
+					'content-type': 'application/json',
+					'x-ratelimit-limit': '1',
+					'x-ratelimit-remaining': '0',
+					'x-ratelimit-reset-after': '0.2',
+				},
+			});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const api = createApi();
+		let releaseObserver: (() => void) | undefined;
+		api.observe({
+			onSuccess: () =>
+				fetchMock.mock.calls.length === 1
+					? new Promise<void>(resolve => {
+							releaseObserver = resolve;
+						})
+					: undefined,
+		});
+		const url = '/channels/100000000000000001/messages' as const;
+
+		const first = api.request('POST', url, { body: { content: '1' } });
+		await vi.advanceTimersByTimeAsync(10);
+		expect(releaseObserver).toBeDefined();
+		const queued = [
+			api.request('POST', url, { body: { content: '2' } }),
+			api.request('POST', url, { body: { content: '3' } }),
+		];
+		releaseObserver?.();
+		await expect(first).resolves.toEqual({});
+
+		await vi.advanceTimersByTimeAsync(201);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		await expect(Promise.all(queued)).resolves.toEqual([{}, {}]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	test('uses Retry-After when a 429 body is not JSON', async () => {
 		vi.useFakeTimers();
 		const fetchMock = vi
@@ -346,6 +436,27 @@ describe('Discord REST rate limits', () => {
 		}
 	});
 
+	test.each([false, true])(
+		'a malformed 429 keeps the webhook token out of diagnostics (bucket hash: %s)',
+		async hash => {
+			const api = createApi();
+			const log = vi.fn();
+			api.debugger = { debug: log, warn: log, info: log } as never;
+			const token = 'w'.repeat(80);
+			const headers = new Headers();
+			if (hash) headers.set('x-ratelimit-bucket', 'shared');
+			vi.stubGlobal('fetch', async () => new Response('rate limited', { status: 429, headers }));
+
+			await expect(api.request('POST', `/webhooks/100000000000000001/${token}`, { auth: false })).rejects.toMatchObject(
+				{
+					code: 'INVALID_RETRY_AFTER',
+					metadata: { route: '/webhooks/100000000000000001/:token' },
+				},
+			);
+			expect(JSON.stringify(log.mock.calls)).not.toContain(token);
+		},
+	);
+
 	test('keeps queued requests throttled when bucket counts are malformed', async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(1_700_000_000_000);
@@ -465,5 +576,253 @@ describe('Discord REST rate limits', () => {
 			Number.NaN,
 		);
 		expect(bucket.reset).toBe(now + 2_147_483_646);
+	});
+});
+
+const snowflake = (index: number) => `1${String(index).padStart(17, '0')}`;
+const interactionToken = (index: number) => `aW50ZXJhY3Rpb246${String(index).padStart(4, '0')}${'x'.repeat(80)}`;
+
+function deferredFetch(headers: Record<string, string> = {}) {
+	const pending: (() => void)[] = [];
+	const fetchMock = vi.fn<typeof fetch>(
+		() =>
+			new Promise(resolve => {
+				pending.push(() =>
+					resolve(new Response('{}', { headers: { 'content-type': 'application/json', ...headers } })),
+				);
+			}),
+	);
+	vi.stubGlobal('fetch', fetchMock);
+	return { fetchMock, pending };
+}
+
+describe('REST bucket keying and retention', () => {
+	test('sends interaction callbacks for different interactions concurrently and keeps no bucket for them', async () => {
+		const { fetchMock, pending } = deferredFetch({
+			'x-ratelimit-bucket': 'callback-hash',
+			'x-ratelimit-limit': '5',
+			'x-ratelimit-remaining': '4',
+			'x-ratelimit-reset-after': '1',
+		});
+		const api = createApi();
+
+		const acks = [0, 1, 2].map(index =>
+			api.request('POST', `/interactions/${snowflake(index)}/${interactionToken(index)}/callback`, {
+				auth: false,
+				body: { type: 5 },
+			}),
+		);
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		for (const settle of pending) settle();
+
+		await expect(Promise.all(acks)).resolves.toEqual([{}, {}, {}]);
+		expect(api.ratelimits.size).toBe(0);
+	});
+
+	test('retries a burst callback after a 429 and a 503 without bucket state', async () => {
+		vi.spyOn(Math, 'random').mockReturnValue(0);
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ retry_after: 0.001, global: false }), {
+					status: 429,
+					headers: { 'content-type': 'application/json', 'x-ratelimit-scope': 'shared' },
+				}),
+			)
+			.mockResolvedValueOnce(new Response('unavailable', { status: 503, statusText: 'Service Unavailable' }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		vi.stubGlobal('fetch', fetchMock);
+		const api = new ApiHandler({ token: 'bot-token', domain: 'https://discord.example', debug: true });
+		api.debugger = { debug() {}, info() {}, warn() {}, error() {} } as never;
+
+		await expect(
+			api.request('POST', `/interactions/${snowflake(1)}/${interactionToken(1)}/callback`, {
+				auth: false,
+				body: { type: 5 },
+			}),
+		).resolves.toBeUndefined();
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(api.ratelimits.size).toBe(0);
+	});
+
+	test('does not serialize GET guild channels across guilds before or after learning a bucket hash', async () => {
+		const { fetchMock, pending } = deferredFetch({
+			'x-ratelimit-bucket': 'guild-channels',
+			'x-ratelimit-limit': '10',
+			'x-ratelimit-remaining': '9',
+			'x-ratelimit-reset-after': '10',
+		});
+		const api = createApi();
+		const fetchBoth = () => [1, 2].map(guild => api.request('GET', `/guilds/${snowflake(guild)}/channels`));
+
+		const first = fetchBoth();
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		for (const settle of pending.splice(0)) settle();
+		await Promise.all(first);
+
+		const second = fetchBoth();
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+		for (const settle of pending.splice(0)) settle();
+		await Promise.all(second);
+		expect(api.ratelimits.get(`guild-channels:guilds:${snowflake(1)}`)).toBeDefined();
+		expect(api.ratelimits.get(`guild-channels:guilds:${snowflake(1)}`)).not.toBe(
+			api.ratelimits.get(`guild-channels:guilds:${snowflake(2)}`),
+		);
+	});
+
+	test('sweeps idle buckets and their aliases after reset, and a later request on that route still works', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_700_000_000_000);
+		const fetchMock = vi.fn<typeof fetch>(
+			async () =>
+				new Response('{}', {
+					headers: {
+						'content-type': 'application/json',
+						'x-ratelimit-bucket': 'followup',
+						'x-ratelimit-limit': '5',
+						'x-ratelimit-remaining': '4',
+						'x-ratelimit-reset-after': '1',
+					},
+				}),
+		);
+		vi.stubGlobal('fetch', fetchMock);
+		const api = createApi();
+		const followUp = (index: number) =>
+			api.request('PATCH', `/webhooks/${snowflake(0)}/${interactionToken(index)}/messages/@original`, {
+				auth: false,
+				body: {},
+			});
+		const aliases = () => [...(api as unknown as { bucketAliases: Map<string, string> }).bucketAliases.keys()];
+
+		for (let index = 0; index < 20; index++) await followUp(index);
+		expect(api.ratelimits.size).toBe(40);
+		expect(aliases()).toHaveLength(20);
+
+		await vi.advanceTimersByTimeAsync(130_000);
+		await followUp(999);
+		expect([...api.ratelimits.keys()].every(key => key.includes(interactionToken(999)))).toBe(true);
+		expect(aliases().every(key => key.includes(interactionToken(999)))).toBe(true);
+
+		await expect(followUp(0)).resolves.toEqual({});
+		expect(api.ratelimits.has(`followup:webhooks:${snowflake(0)}:${interactionToken(0)}`)).toBe(true);
+	});
+
+	test('a sweep keeps buckets with parked, queued, or in-flight work', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_700_000_000_000);
+		let releaseInFlight: (() => void) | undefined;
+		const fetchMock = vi.fn<typeof fetch>(async input => {
+			if (new URL(String(input)).pathname.includes(snowflake(3))) {
+				await new Promise<void>(resolve => {
+					releaseInFlight = resolve;
+				});
+				return new Response('{}', { headers: { 'content-type': 'application/json' } });
+			}
+			return new Response('{}', {
+				headers: {
+					'content-type': 'application/json',
+					'x-ratelimit-bucket': 'slow',
+					'x-ratelimit-limit': '1',
+					'x-ratelimit-remaining': '0',
+					'x-ratelimit-reset-after': '200',
+				},
+			});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const api = new ApiHandler({ token: 'bot-token', domain: 'https://discord.example', timeout: 0 });
+		const parkedUrl = `/channels/${snowflake(1)}/messages` as const;
+
+		await api.request('POST', parkedUrl, { body: {} });
+		const queued = api.request('POST', parkedUrl, { body: {} });
+		const inFlight = api.request('GET', `/channels/${snowflake(3)}/messages`);
+		await vi.advanceTimersByTimeAsync(130_000);
+		await api.request('GET', `/channels/${snowflake(2)}/messages`);
+
+		expect(api.ratelimits.has(`slow:channels:${snowflake(1)}`)).toBe(true);
+		expect(api.ratelimits.has(`GET:/channels/${snowflake(3)}/messages:channels:${snowflake(3)}`)).toBe(true);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+
+		releaseInFlight?.();
+		await expect(inFlight).resolves.toEqual({});
+		await vi.advanceTimersByTimeAsync(71_000);
+		await expect(queued).resolves.toEqual({});
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+	});
+
+	test('bucketSweepInterval: 0 keeps idle buckets', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_700_000_000_000);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn<typeof fetch>(async () => new Response('{}', { headers: { 'content-type': 'application/json' } })),
+		);
+		const api = new ApiHandler({ token: 'bot-token', domain: 'https://discord.example', bucketSweepInterval: 0 });
+
+		await api.request('GET', `/channels/${snowflake(1)}/messages`);
+		await vi.advanceTimersByTimeAsync(600_000);
+		await api.request('GET', `/channels/${snowflake(2)}/messages`);
+
+		expect(api.ratelimits.has(`GET:/channels/${snowflake(1)}/messages:channels:${snowflake(1)}`)).toBe(true);
+	});
+
+	test('a cancelled entry behind an in-flight request does not wedge its bucket', () => {
+		vi.useFakeTimers();
+		const bucket = new Bucket(10);
+		const sent: string[] = [];
+		let releaseA: (() => void) | undefined;
+		bucket.push({
+			next: (next: () => void) => {
+				sent.push('A');
+				releaseA = next;
+			},
+			resolve: vi.fn(),
+			reject: vi.fn(),
+		});
+		const cancelled: Bucket['queue'][number] = {
+			next: (next: () => void) => {
+				sent.push('B');
+				next();
+			},
+			resolve: vi.fn(),
+			reject: vi.fn(),
+		};
+		bucket.push(cancelled);
+		cancelled.cancelled = true;
+
+		releaseA?.();
+		bucket.push({
+			next: (next: () => void) => {
+				sent.push('C');
+				next();
+			},
+			resolve: vi.fn(),
+			reject: vi.fn(),
+		});
+
+		expect(sent).toEqual(['A', 'C']);
+		expect(bucket.remaining).toBe(8);
+		expect(bucket.processing).toBe(false);
+	});
+
+	test('aborting a queued request rejects it, never sends it, and keeps the bucket moving', async () => {
+		const { fetchMock, pending } = deferredFetch();
+		const api = createApi();
+		const url = `/channels/${snowflake(1)}/messages` as const;
+		const controller = new AbortController();
+		const reason = new Error('caller gave up');
+
+		const first = api.request('POST', url, { body: { content: 'A' } });
+		const cancelled = api.request('POST', url, { body: { content: 'B' }, signal: controller.signal });
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+		controller.abort(reason);
+		await expect(cancelled).rejects.toBe(reason);
+
+		pending.shift()!();
+		await expect(first).resolves.toEqual({});
+		const later = api.request('POST', url, { body: { content: 'C' } });
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		pending.shift()!();
+		await expect(later).resolves.toEqual({});
+		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).content)).toEqual(['A', 'C']);
 	});
 });

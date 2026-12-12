@@ -179,8 +179,9 @@ export class BaseNoEditableChannel<T extends ChannelType> extends DiscordBase<AP
 				ctx.client.guilds.channels.fetch(ctx.guildId, id, force),
 			create: <T extends GuildChannelTypes = GuildChannelTypes>(
 				body: RESTPostAPIGuildChannelJSONBody & { type: T },
+				reason?: string,
 			): Promise<SeyfertChannelMap[T]> =>
-				ctx.client.guilds.channels.create(ctx.guildId, body as never) as Promise<SeyfertChannelMap[T]>,
+				ctx.client.guilds.channels.create(ctx.guildId, body as never, reason) as Promise<SeyfertChannelMap[T]>,
 			delete: (id: string, reason?: string): Promise<AllChannels> =>
 				ctx.client.guilds.channels.delete(ctx.guildId, id, reason),
 			edit: (id: string, body: RESTPatchAPIChannelJSONBody, reason?: string): Promise<AllChannels> =>
@@ -550,8 +551,8 @@ export class VoiceChannelMethods extends DiscordBase {
 		return this.edit({ video_quality_mode: VideoQualityMode[quality] }, reason);
 	}
 
-	setVoiceStatus(status: string | null = null) {
-		return this.client.channels.setVoiceStatus(this.id, status);
+	setVoiceStatus(status: string | null = null, reason?: string) {
+		return this.client.channels.setVoiceStatus(this.id, status, reason);
 	}
 
 	states(): ReturnCache<VoiceStateStructure[]> {
@@ -592,8 +593,8 @@ export class WebhookChannelMethods extends DiscordBase {
 	static channel(ctx: MethodContext<{ channelId: string }>) {
 		return {
 			list: (): Promise<WebhookStructure[]> => ctx.client.webhooks.listFromChannel(ctx.channelId),
-			create: (body: RESTPostAPIChannelWebhookJSONBody): Promise<WebhookStructure> =>
-				ctx.client.webhooks.create(ctx.channelId, body),
+			create: (body: RESTPostAPIChannelWebhookJSONBody, reason?: string): Promise<WebhookStructure> =>
+				ctx.client.webhooks.create(ctx.channelId, body, reason),
 		};
 	}
 }

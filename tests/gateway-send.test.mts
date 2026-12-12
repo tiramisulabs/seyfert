@@ -141,6 +141,40 @@ describe('gateway send chokepoints', () => {
 		}
 	});
 
+	test('an exhausted send window whose refill is overdue keeps sending without blocking the event loop', async () => {
+		vi.useFakeTimers();
+		const shard = createShardManager().create(0);
+		const socketSend = vi.fn();
+		shard.websocket = { readyState: 1, send: socketSend } as never;
+		const heartbeat = { op: GatewayOpcodes.Heartbeat, d: null } as const;
+		const limit = shard.bucket.options.limit;
+		let clockReads = 0;
+		try {
+			for (let i = 0; i < limit; i++) await shard.send(false, heartbeat);
+			expect(socketSend).toHaveBeenCalledTimes(limit);
+
+			// The window's deadline passes while its refill timer is still waiting for a turn, such as behind a
+			// slow packet handler. Moving only the clock leaves that timer pending.
+			vi.setSystemTime(Date.now() + 60_000);
+			const readClock = Date.now;
+			vi.spyOn(Date, 'now').mockImplementation(() => {
+				// A limiter that loops without yielding reads the clock forever; fail instead of hanging the run.
+				if (++clockReads > 1_000) throw new Error('send limiter looped without yielding');
+				return readClock();
+			});
+
+			const overdue = shard.send(false, heartbeat);
+			for (let i = 0; i < 10; i++) await Promise.resolve();
+
+			expect(socketSend).toHaveBeenCalledTimes(limit + 1);
+			await overdue;
+		} finally {
+			vi.restoreAllMocks();
+			vi.clearAllTimers();
+			vi.useRealTimers();
+		}
+	});
+
 	test('ShardManager.send rejects missing shards and applies payload transform or veto hooks', async () => {
 		const sent: GatewaySendPayload[] = [];
 		const manager = createShardManager({

@@ -113,8 +113,13 @@ function guildWriteTarget(event: GatewayDispatchPayload) {
 		case 'RAW_GUILD_CREATE':
 		case 'RAW_GUILD_DELETE':
 			return event.d.id;
+		// Every member snapshot is queued, or one could land before a join that arrived earlier. Members carried by
+		// other events (messages, interactions, voice, thread members) are patched unqueued: a queued snapshot that
+		// lands over such a patch is followed by the queued GUILD_MEMBER_UPDATE of any change it missed.
 		case 'GUILD_MEMBER_ADD':
 		case 'GUILD_MEMBER_REMOVE':
+		case 'GUILD_MEMBER_UPDATE':
+		case 'GUILD_MEMBERS_CHUNK':
 			return event.d.guild_id;
 		default:
 			return;

@@ -31,15 +31,18 @@ export class EmojiShorter extends BaseShorter {
 	 * Creates a new emoji in the guild.
 	 * @param guildId The ID of the guild.
 	 * @param body The data for creating the emoji.
+	 * @param reason The reason for creating the emoji.
 	 * @returns A Promise that resolves to the created emoji.
 	 */
 	async create(
 		guildId: string,
 		body: OmitInsert<RESTPostAPIGuildEmojiJSONBody, 'image', { image: ImageResolvable }>,
+		reason?: string,
 	): Promise<GuildEmojiStructure> {
 		const bodyResolved = { ...body, image: await resolveImage(body.image) };
 		const emoji = await this.client.proxy.guilds(guildId).emojis.post({
 			body: bodyResolved,
+			reason,
 		});
 
 		await this.client.cache.emojis?.setIfNI(CacheFrom.Rest, 'GuildExpressions', emoji.id!, guildId, emoji);
