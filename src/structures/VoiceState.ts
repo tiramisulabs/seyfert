@@ -9,45 +9,19 @@ import type {
 import type { VoiceStateResource } from '../cache/resources/voice-states';
 import { type GuildMemberStructure, Transformers } from '../client/transformers';
 import { createValidationMetadata, type ObjectToLower, SeyfertError } from '../common';
-import type { APIGuildMember, APIVoiceState } from '../types';
+import type { APIVoiceState } from '../types';
 import { Base } from './extra/Base';
-
-const RAW_VOICE_MEMBER = Symbol('seyfert.rawVoiceMember');
-const BUILT_VOICE_MEMBER = Symbol('seyfert.builtVoiceMember');
-type VoiceStateInternal = VoiceState & {
-	[RAW_VOICE_MEMBER]?: APIGuildMember;
-	[BUILT_VOICE_MEMBER]?: GuildMemberStructure;
-};
 
 export interface VoiceState extends Base, ObjectToLower<Omit<VoiceStateResource, 'member'>> {}
 
 export class VoiceState extends Base {
+	protected withMember?: GuildMemberStructure;
 	constructor(client: UsingClient, data: APIVoiceState) {
 		super(client);
-		if ('member' in data) {
-			const { member, ...rest } = data;
-			this.__patchThis(rest);
-			if (member?.user && data.guild_id) (this as VoiceStateInternal)[RAW_VOICE_MEMBER] = member;
-		} else {
-			this.__patchThis(data);
-		}
-	}
-
-	protected get withMember(): GuildMemberStructure | undefined {
-		const self = this as VoiceStateInternal;
-		if (self[BUILT_VOICE_MEMBER] !== undefined) return self[BUILT_VOICE_MEMBER];
-		const raw = self[RAW_VOICE_MEMBER];
-		if (!raw?.user) return undefined;
-		const built = Transformers.GuildMember(this.client, raw, raw.user, this.guildId);
-		self[BUILT_VOICE_MEMBER] = built;
-		self[RAW_VOICE_MEMBER] = undefined;
-		return built;
-	}
-
-	protected set withMember(value: GuildMemberStructure | undefined) {
-		const self = this as VoiceStateInternal;
-		self[BUILT_VOICE_MEMBER] = value;
-		self[RAW_VOICE_MEMBER] = undefined;
+		const { member, ...rest } = data;
+		this.__patchThis(rest);
+		if (member?.user && data.guild_id)
+			this.withMember = Transformers.GuildMember(client, member, member.user, data.guild_id);
 	}
 
 	get isMuted() {

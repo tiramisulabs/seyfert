@@ -64,6 +64,7 @@ import {
 	type Timestamp,
 	TimestampStyle,
 	type TopLevelComponents,
+	VoiceState,
 	type WorkerClient,
 	type WorkerClientOptions,
 	type WorkerData,
@@ -314,6 +315,10 @@ root.RequestMethod;
 
 type SameType<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 declare function assertSame<T extends true>(): void;
+type ClientCacheOptions = NonNullable<Parameters<SeyfertRoot.Client['setServices']>[0]['cache']>;
+assertSame<SameType<ClientCacheOptions['structures'], SeyfertRoot.CacheStructuresOptions | undefined>>();
+assertSame<SameType<SeyfertRoot.CacheStructureResource, 'guilds' | 'channels' | 'roles' | 'overwrites'>>();
+
 // A cache resource's filter receives the same payload type the resource stores.
 assertSame<SameType<Parameters<NonNullable<Cache['roles']>['filter']>[0], APIRole>>();
 assertSame<SameType<Parameters<NonNullable<Cache['messages']>['filter']>[0], MessageData>>();
@@ -324,4 +329,9 @@ export class BotlessUsers extends BaseResource<APIUser, APIUser> {
 	override filter(data: APIUser) {
 		return !data.bot;
 	}
+}
+
+// Subclasses can still declare the embedded member as a field.
+export class CustomVoiceState extends VoiceState {
+	protected override withMember: SeyfertRoot.GuildMemberStructure | undefined = undefined;
 }

@@ -39,7 +39,7 @@ describe('VoiceState.requestSpeak', () => {
 		expect(voiceState.requestToSpeakTimestamp).toBe('2026-01-02T03:04:05.000Z');
 	});
 
-	test('lazily materializes embedded member on fetch without shadowing the member() method', async () => {
+	test('fetch uses the embedded member even on a frozen voice state', async () => {
 		const voice = vi.fn().mockResolvedValue('fetched-state');
 		const voiceState = new VoiceState(
 			{ members: { voice } } as never,
@@ -59,6 +59,7 @@ describe('VoiceState.requestSpeak', () => {
 			} as never,
 		);
 
+		Object.freeze(voiceState);
 		expect(typeof voiceState.member).toBe('function');
 		await expect(voiceState.fetch()).resolves.toBe('fetched-state');
 		expect(voice).toHaveBeenCalledWith('100000000000000001', '100000000000000002', false);
