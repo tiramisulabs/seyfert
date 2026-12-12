@@ -152,8 +152,9 @@ export class BaseGuildMember extends DiscordBase {
 				client.members.edit(guildId, id, body, reason),
 			add: (id: string, body: RESTPutAPIGuildMemberJSONBody): Promise<GuildMemberStructure | undefined> =>
 				client.members.add(guildId, id, body),
-			addRole: (memberId: string, id: string) => client.members.addRole(guildId, memberId, id),
-			removeRole: (memberId: string, id: string) => client.members.removeRole(guildId, memberId, id),
+			addRole: (memberId: string, id: string, reason?: string) => client.members.addRole(guildId, memberId, id, reason),
+			removeRole: (memberId: string, id: string, reason?: string) =>
+				client.members.removeRole(guildId, memberId, id, reason),
 			fetch: (memberId: string, force = false): Promise<GuildMemberStructure> =>
 				client.members.fetch(guildId, memberId, force),
 			/** @param options Force REST or override the client cache query policy. A boolean means force. */
@@ -177,8 +178,8 @@ function memberRoles(member: BaseGuildMember, roles: string[]) {
 	const rolesApi = {
 		keys,
 		list: (force = false): Promise<GuildRoleStructure[]> => rawRoles(force).then(roles => roles.map(build)),
-		add: (id: string) => member.client.members.addRole(member.guildId, member.id, id),
-		remove: (id: string) => member.client.members.removeRole(member.guildId, member.id, id),
+		add: (id: string, reason?: string) => member.client.members.addRole(member.guildId, member.id, id, reason),
+		remove: (id: string, reason?: string) => member.client.members.removeRole(member.guildId, member.id, id, reason),
 		permissions: (force = false) =>
 			rawRoles(force).then(roles => {
 				let bits = 0n;

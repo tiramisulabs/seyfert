@@ -168,20 +168,15 @@ afterEach(async () => {
 });
 
 describe('plugin api v3', () => {
-	test('expands imports before importers and dedupes the same instance', () => {
+	test('resolves plugin imports before importers, dedupes instances, and rejects duplicate names', () => {
 		const storage = createPlugin({ name: 'storage' });
 		const economy = createPlugin({ name: 'economy', imports: [storage] });
 		const client = createBaseClient([economy, storage]);
 
 		expect(client.plugins.map(plugin => plugin.name)).toEqual(['storage', 'economy']);
 		expect(client.plugins.resolved.map(plugin => plugin.name)).toEqual(['storage', 'economy']);
-	});
 
-	test('throws when different plugin instances share a name', () => {
-		const first = createPlugin({ name: 'same' });
-		const second = createPlugin({ name: 'same' });
-
-		expect(() => createBaseClient([first, second])).toThrow(/same/);
+		expect(() => createBaseClient([createPlugin({ name: 'same' }), createPlugin({ name: 'same' })])).toThrow(/same/);
 	});
 
 	test('runs register in resolved order before setup and applies option fragments', async () => {
@@ -267,17 +262,22 @@ describe('plugin api v3', () => {
 		expect(client.pluginRegistry.pluginDefaults).toHaveLength(0);
 	});
 
-	test('treats false as a terminal veto for only the current plugin command', async () => {
+	test('runs handler transforms for veto, compatible replacement, and incompatible kind rejection', async () => {
 		const firstTransformer: string[] = [];
 		const secondTransformer: string[] = [];
+		const replacement = new HandlerInstanceCommand();
+		let original: object | undefined;
+		const preservedInstances: boolean[] = [];
+		const observed: Command[] = [];
 		const plugin = createPlugin({
-			name: 'command-veto',
+			name: 'command-transform',
 			register(api) {
 				api.commands.add(PluginPing, HandlerCommand);
 				api.handlers.transform(
 					command => {
 						firstTransformer.push(command.name);
 						if (command.name === 'plugin-ping') return false;
+						original = command;
 						return undefined;
 					},
 					{ kinds: ['command'] },
@@ -285,40 +285,6 @@ describe('plugin api v3', () => {
 				api.handlers.transform(
 					command => {
 						secondTransformer.push(command.name);
-					},
-					{ kinds: ['command'] },
-				);
-			},
-		});
-		const client = createBaseClient([plugin]);
-		client.loadCommands = async () => {
-			client.commands.values = [];
-		};
-
-		await client.start();
-
-		expect(firstTransformer).toEqual(['plugin-ping', 'handler-command']);
-		expect(secondTransformer).toEqual(['handler-command']);
-		expect(client.commands.values.map(command => command.name)).toEqual(['handler-command']);
-	});
-
-	test('keeps undefined results and continues with compatible replacements', async () => {
-		const replacement = new HandlerInstanceCommand();
-		let original: object | undefined;
-		const preservedInstances: boolean[] = [];
-		const observed: Command[] = [];
-		const plugin = createPlugin({
-			name: 'command-replacement',
-			register(api) {
-				api.commands.add(PluginPing);
-				api.handlers.transform(
-					command => {
-						original = command;
-					},
-					{ kinds: ['command'] },
-				);
-				api.handlers.transform(
-					command => {
 						preservedInstances.push(command === original);
 						return replacement;
 					},
@@ -336,12 +302,26 @@ describe('plugin api v3', () => {
 		client.loadCommands = async () => {
 			client.commands.values = [];
 		};
-
 		await client.start();
 
+		expect(firstTransformer).toEqual(['plugin-ping', 'handler-command']);
+		expect(secondTransformer).toEqual(['handler-command']);
 		expect(preservedInstances).toEqual([true]);
 		expect(observed).toEqual([replacement]);
 		expect(client.commands.values).toEqual([replacement]);
+
+		const incompatible = createPlugin({
+			name: 'incompatible-replacement',
+			register(api) {
+				api.commands.add(PluginPing);
+				api.handlers.transform(() => new PluginButton(), { kinds: ['command', 'component'] });
+			},
+		});
+		const badClient = createBaseClient([incompatible]);
+		badClient.loadCommands = async () => {
+			badClient.commands.values = [];
+		};
+		await expect(badClient.start()).rejects.toThrow(/incompatible with handler kind "command"/);
 	});
 
 	test('omits vetoed plugin components and modals', async () => {
@@ -361,23 +341,7 @@ describe('plugin api v3', () => {
 		expect(client.components.commands).toEqual([]);
 	});
 
-	test('rejects replacements incompatible with the current handler kind', async () => {
-		const plugin = createPlugin({
-			name: 'incompatible-replacement',
-			register(api) {
-				api.commands.add(PluginPing);
-				api.handlers.transform(() => new PluginButton(), { kinds: ['command', 'component'] });
-			},
-		});
-		const client = createBaseClient([plugin]);
-		client.loadCommands = async () => {
-			client.commands.values = [];
-		};
-
-		await expect(client.start()).rejects.toThrow(/incompatible with handler kind "command"/);
-	});
-
-	test('allows global and guild-scoped command variants with the same name', async () => {
+	test('allows global and guild-scoped variants with the same name and rejects command conflicts', async () => {
 		const plugin = createPlugin({
 			name: 'command-scope-identity',
 			register(api) {
@@ -394,6 +358,20 @@ describe('plugin api v3', () => {
 
 		expect(client.commands.values.filter(command => command.name === 'plugin-ping')).toHaveLength(2);
 		expect(client.commands.values.map(command => command.guildId)).toContainEqual(['guild-1']);
+
+		const first = createPlugin({
+			name: 'first',
+			register(api) {
+				api.commands.add(PluginPing);
+			},
+		});
+		const second = createPlugin({
+			name: 'second',
+			register(api) {
+				api.commands.add(DuplicatePing);
+			},
+		});
+		await expect(createBaseClient([first, second]).start()).rejects.toThrow(/second.*commands|commands.*second/);
 	});
 
 	test('uploads plugin guild-scoped commands separately from global commands', async () => {
@@ -437,37 +415,7 @@ describe('plugin api v3', () => {
 		]);
 	});
 
-	test('clears stale guild commands from the upload cache', async () => {
-		const client = createBaseClient();
-		const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-upload-'));
-		tempDirs.push(dir);
-		const cachePath = join(dir, 'commands.json');
-		await writeFile(
-			cachePath,
-			JSON.stringify([{ name: 'old-guild-command', description: 'old', type: 1, guild_id: ['guild-1'] }]),
-		);
-		const uploaded: unknown[] = [];
-		client.rest = {
-			proxy: {
-				applications: (applicationId: string) => ({
-					commands: {
-						put: (data: unknown) => uploaded.push({ applicationId, data, scope: 'global' }),
-					},
-					guilds: (guildId: string) => ({
-						commands: {
-							put: (data: unknown) => uploaded.push({ applicationId, data, guildId, scope: 'guild' }),
-						},
-					}),
-				}),
-			},
-		} as never;
-
-		await client.uploadCommands({ applicationId: 'app', cachePath });
-
-		expect(uploaded).toEqual([{ applicationId: 'app', data: { body: [] }, guildId: 'guild-1', scope: 'guild' }]);
-	});
-
-	test('uploads commands without guildId to the requested guild and leaves the global scope alone', async () => {
+	test('uploads commands without guildId to the requested guild and rejects empty guild lists', async () => {
 		const client = createBaseClient();
 		const { uploaded } = captureCommandUploads(client);
 		const scopedPing = new DuplicatePing();
@@ -480,6 +428,14 @@ describe('plugin api v3', () => {
 		(client as unknown as { events: unknown }).events = {
 			runCustom: (_name: string, metadata: unknown) => events.push(metadata),
 		};
+
+		for (const guildId of [[], [''], '']) {
+			await expect(client.uploadCommands({ applicationId: 'app', guildId })).rejects.toMatchObject({
+				code: 'BAD_OPTION',
+				metadata: { received: guildId },
+			});
+		}
+		expect(uploaded).toEqual([]);
 
 		await client.uploadCommands({ applicationId: 'app', guildId: 'dev-guild' });
 
@@ -509,53 +465,43 @@ describe('plugin api v3', () => {
 		]);
 	});
 
-	test('remembers a requested guild when a later scope fails to upload', async () => {
-		const client = createBaseClient();
-		const { uploaded } = captureCommandUploads(client);
-		const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-upload-'));
-		tempDirs.push(dir);
-		const cachePath = join(dir, 'commands.json');
-		const other = new GuildOnly();
-		other.guildId = ['guild-1'];
-		client.commands.values = [new PluginPing(), other];
-		const proxy = client.rest.proxy;
-		client.rest = {
-			proxy: {
-				applications: (applicationId: string) => ({
-					...proxy.applications(applicationId),
-					guilds: (guildId: string) =>
-						guildId === 'guild-1'
-							? { commands: { put: () => Promise.reject(new Error('rejected')) } }
-							: proxy.applications(applicationId).guilds(guildId),
-				}),
-			},
-		} as never;
+	test('tracks redirected guild uploads in the upload cache including partial failures', async () => {
+		{
+			const client = createBaseClient();
+			const { uploaded } = captureCommandUploads(client);
+			const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-upload-'));
+			tempDirs.push(dir);
+			const cachePath = join(dir, 'commands.json');
+			const other = new GuildOnly();
+			other.guildId = ['guild-1'];
+			client.commands.values = [new PluginPing(), other];
+			const proxy = client.rest.proxy;
+			client.rest = {
+				proxy: {
+					applications: (applicationId: string) => ({
+						...proxy.applications(applicationId),
+						guilds: (guildId: string) =>
+							guildId === 'guild-1'
+								? { commands: { put: () => Promise.reject(new Error('rejected')) } }
+								: proxy.applications(applicationId).guilds(guildId),
+					}),
+				},
+			} as never;
 
-		await expect(client.uploadCommands({ applicationId: 'app', cachePath, guildId: 'dev-guild' })).rejects.toThrow(
-			'rejected',
-		);
-		client.rest = { proxy } as never;
-		uploaded.length = 0;
-		await client.uploadCommands({ applicationId: 'app', cachePath });
-
-		expect(uploaded).toContainEqual({ applicationId: 'app', data: { body: [] }, guildId: 'dev-guild', scope: 'guild' });
-	});
-
-	test('rejects an empty guild list instead of uploading globally', async () => {
-		const client = createBaseClient();
-		const { uploaded } = captureCommandUploads(client);
-		client.commands.values = [new PluginPing()];
-
-		for (const guildId of [[], [''], '']) {
-			await expect(client.uploadCommands({ applicationId: 'app', guildId })).rejects.toMatchObject({
-				code: 'BAD_OPTION',
-				metadata: { received: guildId },
+			await expect(client.uploadCommands({ applicationId: 'app', cachePath, guildId: 'dev-guild' })).rejects.toThrow(
+				'rejected',
+			);
+			client.rest = { proxy } as never;
+			uploaded.length = 0;
+			await client.uploadCommands({ applicationId: 'app', cachePath });
+			expect(uploaded).toContainEqual({
+				applicationId: 'app',
+				data: { body: [] },
+				guildId: 'dev-guild',
+				scope: 'guild',
 			});
 		}
-		expect(uploaded).toEqual([]);
-	});
 
-	test('tracks commands uploaded to a requested guild in the upload cache', async () => {
 		const client = createBaseClient();
 		const { uploaded } = captureCommandUploads(client);
 		const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-upload-'));
@@ -576,7 +522,6 @@ describe('plugin api v3', () => {
 		expect(await upload(['dev-guild'])).toEqual([{ ...devGuild, data: ping }]);
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(await upload(['dev-guild'])).toEqual([]);
-		// Global cache stayed intact during redirected uploads, so only the guild is cleared.
 		expect(await upload()).toEqual([{ ...devGuild, data: { body: [] } }]);
 
 		expect(await upload(['dev-guild'])).toEqual([{ ...devGuild, data: ping }]);
@@ -587,7 +532,7 @@ describe('plugin api v3', () => {
 		]);
 	});
 
-	test('keeps component and modal customId identity separate', async () => {
+	test('separates component and modal customId identity and rejects mismatched handler classes', async () => {
 		class SharedButton extends ComponentCommand {
 			componentType = 'Button' as const;
 			customId = 'shared-id';
@@ -606,13 +551,9 @@ describe('plugin api v3', () => {
 		});
 		const client = createBaseClient([plugin]);
 		client.loadComponents = async () => {};
-
 		await client.start();
-
 		expect(client.components.commands.filter(component => component.customId === 'shared-id')).toHaveLength(2);
-	});
 
-	test('rejects wrong component and modal classes registered through plugin APIs', async () => {
 		const componentPlugin = createPlugin({
 			name: 'wrong-component',
 			register(api) {
@@ -625,59 +566,8 @@ describe('plugin api v3', () => {
 				api.modals.add(PluginButton as never);
 			},
 		});
-
 		await expect(createBaseClient([componentPlugin]).start()).rejects.toThrow(/ComponentCommand/);
 		await expect(createBaseClient([modalPlugin]).start()).rejects.toThrow(/ModalCommand/);
-	});
-
-	test('omits vetoed file-loaded events without affecting later events', async () => {
-		const transformed: string[] = [];
-		const laterTransformer: string[] = [];
-		const vetoedEvent = { data: { name: 'messageCreate' }, run() {} };
-		const keptEvent = { data: { name: 'messageUpdate' }, run() {} };
-		const plugin = createPlugin({
-			name: 'event-veto',
-			register(api) {
-				api.handlers.transform(
-					event => {
-						const name = 'data' in event ? (event as typeof vetoedEvent).data.name : 'unknown';
-						transformed.push(name);
-						if (name === 'messageCreate') return false;
-						return undefined;
-					},
-					{ kinds: ['event'] },
-				);
-				api.handlers.transform(
-					event => {
-						if ('data' in event) laterTransformer.push((event as typeof keptEvent).data.name);
-					},
-					{ kinds: ['event'] },
-				);
-			},
-		});
-		const client = createGatewayClient([plugin]);
-		vi.spyOn(client.events as unknown as { getFiles: () => Promise<string[]> }, 'getFiles').mockResolvedValue([
-			'/events/events.js',
-		]);
-		vi.spyOn(
-			client.events as unknown as {
-				loadFilesK: () => Promise<{ name: string; path: string; file: { default: unknown[] } }[]>;
-			},
-			'loadFilesK',
-		).mockResolvedValue([
-			{
-				name: 'events.js',
-				path: '/events/events.js',
-				file: { default: [vetoedEvent, keptEvent] },
-			},
-		]);
-
-		await client.events.load('/events');
-
-		expect(transformed).toEqual(['messageCreate', 'messageUpdate']);
-		expect(laterTransformer).toEqual(['messageUpdate']);
-		expect(client.events.values.MESSAGE_CREATE).toBeUndefined();
-		expect(client.events.values.MESSAGE_UPDATE?.run).toBe(keptEvent.run);
 	});
 
 	test('removes every vetoed command, component, and modal during bulk reload', async () => {
@@ -758,50 +648,99 @@ describe('plugin api v3', () => {
 		expect(client.components.commands).toEqual([]);
 	});
 
-	test('reloads each event export independently when transforms veto or replace siblings', async () => {
+	test('omits vetoed file-loaded events without affecting later events', async () => {
 		const transformed: string[] = [];
+		const laterTransformer: string[] = [];
+		const vetoedEvent = { data: { name: 'messageCreate' }, run() {} };
+		const keptEvent = { data: { name: 'messageUpdate' }, run() {} };
 		const plugin = createPlugin({
-			name: 'event-reload-veto',
+			name: 'event-veto',
 			register(api) {
 				api.handlers.transform(
 					event => {
-						transformed.push(typeof event);
-						if (typeof event === 'function') {
-							return { data: { name: 'messageUpdate', once: false }, run() {} };
-						}
-						return (event as { data?: { name?: string } }).data?.name === 'messageCreate' ? false : undefined;
+						const name = 'data' in event ? (event as typeof vetoedEvent).data.name : 'unknown';
+						transformed.push(name);
+						if (name === 'messageCreate') return false;
+						return undefined;
+					},
+					{ kinds: ['event'] },
+				);
+				api.handlers.transform(
+					event => {
+						if ('data' in event) laterTransformer.push((event as typeof keptEvent).data.name);
 					},
 					{ kinds: ['event'] },
 				);
 			},
 		});
 		const client = createGatewayClient([plugin]);
-		const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-event-reload-'));
-		tempDirs.push(dir);
-		const eventPath = join(dir, 'event.cjs');
-		await writeFile(
-			eventPath,
-			"module.exports = [{ data: { name: 'messageCreate', once: false }, run() {} }, class InjectableEvent { run() {} }];\n",
-		);
-		client.events.values.MESSAGE_CREATE = {
-			data: { name: 'messageCreate', once: false },
-			run() {},
-			__filePath: eventPath,
-		};
-		client.events.values.MESSAGE_UPDATE = {
-			data: { name: 'messageUpdate', once: false },
-			run() {},
-			__filePath: eventPath,
-		};
+		vi.spyOn(client.events as unknown as { getFiles: () => Promise<string[]> }, 'getFiles').mockResolvedValue([
+			'/events/events.js',
+		]);
+		vi.spyOn(
+			client.events as unknown as {
+				loadFilesK: () => Promise<{ name: string; path: string; file: { default: unknown[] } }[]>;
+			},
+			'loadFilesK',
+		).mockResolvedValue([
+			{
+				name: 'events.js',
+				path: '/events/events.js',
+				file: { default: [vetoedEvent, keptEvent] },
+			},
+		]);
 
-		await expect(client.events.reloadAll()).resolves.toBeUndefined();
+		await client.events.load('/events');
 
-		expect(transformed.sort()).toEqual(['function', 'object']);
+		expect(transformed).toEqual(['messageCreate', 'messageUpdate']);
+		expect(laterTransformer).toEqual(['messageUpdate']);
 		expect(client.events.values.MESSAGE_CREATE).toBeUndefined();
-		expect(client.events.values.MESSAGE_UPDATE?.data.name).toBe('messageUpdate');
+		expect(client.events.values.MESSAGE_UPDATE?.run).toBe(keptEvent.run);
 	});
 
-	test('keeps an event export slot across successive transformed names', async () => {
+	test('reloads transformed event exports across veto, replacement, and renamed slots', async () => {
+		{
+			const transformed: string[] = [];
+			const plugin = createPlugin({
+				name: 'event-reload-veto',
+				register(api) {
+					api.handlers.transform(
+						event => {
+							transformed.push(typeof event);
+							if (typeof event === 'function') {
+								return { data: { name: 'messageUpdate', once: false }, run() {} };
+							}
+							return (event as { data?: { name?: string } }).data?.name === 'messageCreate' ? false : undefined;
+						},
+						{ kinds: ['event'] },
+					);
+				},
+			});
+			const client = createGatewayClient([plugin]);
+			const dir = await mkdtemp(join(tmpdir(), 'seyfert-plugin-event-reload-'));
+			tempDirs.push(dir);
+			const eventPath = join(dir, 'event.cjs');
+			await writeFile(
+				eventPath,
+				"module.exports = [{ data: { name: 'messageCreate', once: false }, run() {} }, class InjectableEvent { run() {} }];\n",
+			);
+			client.events.values.MESSAGE_CREATE = {
+				data: { name: 'messageCreate', once: false },
+				run() {},
+				__filePath: eventPath,
+			};
+			client.events.values.MESSAGE_UPDATE = {
+				data: { name: 'messageUpdate', once: false },
+				run() {},
+				__filePath: eventPath,
+			};
+
+			await expect(client.events.reloadAll()).resolves.toBeUndefined();
+			expect(transformed.sort()).toEqual(['function', 'object']);
+			expect(client.events.values.MESSAGE_CREATE).toBeUndefined();
+			expect(client.events.values.MESSAGE_UPDATE?.data.name).toBe('messageUpdate');
+		}
+
 		let nextName: 'guildCreate' | 'guildUpdate' = 'guildCreate';
 		const plugin = createPlugin({
 			name: 'event-reload-slot',
@@ -829,7 +768,6 @@ describe('plugin api v3', () => {
 
 		await expect(client.events.reload('MESSAGE_CREATE')).resolves.toMatchObject({ data: { name: 'guildCreate' } });
 		await expect(client.events.reload('GUILD_CREATE')).resolves.toMatchObject({ data: { name: 'guildUpdate' } });
-
 		expect(client.events.values.MESSAGE_CREATE).toBeUndefined();
 		expect(client.events.values.GUILD_CREATE).toBeUndefined();
 		expect(client.events.values.GUILD_UPDATE?.data.name).toBe('guildUpdate');
@@ -871,150 +809,47 @@ describe('plugin api v3', () => {
 		expect(client.langs.values.en).toEqual({ root: 'reloaded', plugin: { message: 'overlay' } });
 	});
 
-	test('throws attributed command conflicts', async () => {
-		const first = createPlugin({
-			name: 'first',
-			register(api) {
-				api.commands.add(PluginPing);
-			},
-		});
-		const second = createPlugin({
-			name: 'second',
-			register(api) {
-				api.commands.add(DuplicatePing);
-			},
-		});
-		const client = createBaseClient([first, second]);
-
-		await expect(client.start()).rejects.toThrow(/second.*commands|commands.*second/);
-	});
-
-	test('retries once custom events after their run fails', async () => {
-		const failures: unknown[] = [];
-		let attempts = 0;
-		const client = createGatewayClient();
-		client.events.onFail = async (_name, error) => failures.push(error);
-		client.events.set([
-			{
-				data: { name: 'commandsLoaded', once: true },
-				run() {
-					attempts++;
-					if (attempts === 1) throw new Error('custom boom');
+	test('retries failed once custom and gateway events and reserves them while unresolved', async () => {
+		for (const kind of ['custom', 'gateway'] as const) {
+			const failures: unknown[] = [];
+			let attempts = 0;
+			const holdRun = Promise.withResolvers<void>();
+			const client = createGatewayClient();
+			client.events.onFail = async (_name, error) => failures.push(error);
+			client.events.set([
+				{
+					data: { name: kind === 'custom' ? 'commandsLoaded' : 'botReady', once: true },
+					run() {
+						attempts++;
+						if (attempts === 1) throw new Error(`${kind} boom`);
+						return holdRun.promise;
+					},
 				},
-			},
-		]);
+			]);
+			const fire = () =>
+				kind === 'custom'
+					? client.events.runCustom('commandsLoaded', {
+							kind: 'commands',
+							total: 0,
+							items: [],
+							plugin: { total: 0, sources: {} },
+						})
+					: client.events.runEvent('BOT_READY' as never, client, {} as never, -1, false);
 
-		await client.events.runCustom('commandsLoaded', {
-			kind: 'commands',
-			total: 0,
-			items: [],
-			plugin: { total: 0, sources: {} },
-		});
-		await client.events.runCustom('commandsLoaded', {
-			kind: 'commands',
-			total: 0,
-			items: [],
-			plugin: { total: 0, sources: {} },
-		});
+			await fire();
+			expect(attempts).toBe(1);
+			expect(failures).toHaveLength(1);
 
-		expect(attempts).toBe(2);
-		expect(failures).toHaveLength(1);
-	});
+			const second = fire();
+			const third = fire();
+			await flushMicrotasks();
+			expect(attempts).toBe(2);
 
-	test('reserves once custom events while their run is unresolved', async () => {
-		const failures: unknown[] = [];
-		let attempts = 0;
-		let release!: () => void;
-		const holdRun = new Promise<void>(resolve => {
-			release = resolve;
-		});
-		const client = createGatewayClient();
-		client.events.onFail = async (_name, error) => failures.push(error);
-		client.events.set([
-			{
-				data: { name: 'commandsLoaded', once: true },
-				run() {
-					attempts++;
-					return holdRun;
-				},
-			},
-		]);
-
-		const firstDispatch = client.events.runCustom('commandsLoaded', {
-			kind: 'commands',
-			total: 0,
-			items: [],
-			plugin: { total: 0, sources: {} },
-		});
-		const secondDispatch = client.events.runCustom('commandsLoaded', {
-			kind: 'commands',
-			total: 0,
-			items: [],
-			plugin: { total: 0, sources: {} },
-		});
-
-		await flushMicrotasks();
-		expect(attempts).toBe(1);
-
-		release();
-		await Promise.all([firstDispatch, secondDispatch]);
-
-		expect(attempts).toBe(1);
-		expect(failures).toHaveLength(0);
-	});
-
-	test('retries once gateway events after their run fails', async () => {
-		const failures: unknown[] = [];
-		let attempts = 0;
-		const client = createGatewayClient();
-		client.events.onFail = async (_name, error) => failures.push(error);
-		client.events.set([
-			{
-				data: { name: 'botReady', once: true },
-				run() {
-					attempts++;
-					if (attempts === 1) throw new Error('gateway boom');
-				},
-			},
-		]);
-
-		await client.events.runEvent('BOT_READY' as never, client, {} as never, -1, false);
-		await client.events.runEvent('BOT_READY' as never, client, {} as never, -1, false);
-
-		expect(attempts).toBe(2);
-		expect(failures).toHaveLength(1);
-	});
-
-	test('reserves once gateway events while their run is unresolved', async () => {
-		const failures: unknown[] = [];
-		let attempts = 0;
-		let release!: () => void;
-		const holdRun = new Promise<void>(resolve => {
-			release = resolve;
-		});
-		const client = createGatewayClient();
-		client.events.onFail = async (_name, error) => failures.push(error);
-		client.events.set([
-			{
-				data: { name: 'botReady', once: true },
-				run() {
-					attempts++;
-					return holdRun;
-				},
-			},
-		]);
-
-		const firstDispatch = client.events.runEvent('BOT_READY' as never, client, {} as never, -1, false);
-		const secondDispatch = client.events.runEvent('BOT_READY' as never, client, {} as never, -1, false);
-
-		await flushMicrotasks();
-		expect(attempts).toBe(1);
-
-		release();
-		await Promise.all([firstDispatch, secondDispatch]);
-
-		expect(attempts).toBe(1);
-		expect(failures).toHaveLength(0);
+			holdRun.resolve();
+			await Promise.all([second, third]);
+			expect(attempts).toBe(2);
+			expect(failures).toHaveLength(1);
+		}
 	});
 
 	test('orders exact and any plugin event listeners together', async () => {
@@ -1063,14 +898,20 @@ describe('plugin api v3', () => {
 		expect(result).toEqual({});
 	});
 
-	test('returns middleware denial metadata for stopped global and command middleware', async () => {
+	test('returns middleware denial metadata for stop(reason) and treats empty stop as pass', async () => {
 		const stopGlobal = createMiddleware<void>(({ stop }) => stop('global denied'));
 		const stopCommand = createMiddleware<void>(({ stop }) => stop('command denied'));
+		const passNoArg = createMiddleware<void>(({ stop }) => stop());
+		const passNull = createMiddleware<void>(({ stop }) => stop(null));
+		const passUndefined = createMiddleware<void>(({ stop }) => stop(undefined));
 		const context = {
 			client: Object.assign(createBaseClient(), {
 				middlewares: {
 					stopCommand,
 					stopGlobal,
+					passNoArg,
+					passNull,
+					passUndefined,
 				},
 				logger: { warn: vi.fn() },
 			}),
@@ -1087,171 +928,71 @@ describe('plugin api v3', () => {
 			error: 'command denied',
 			metadata: { middleware: 'stopCommand', scope: 'command', stage: 'afterOptions' },
 		});
-	});
-
-	test('treats stop() / stop(null) / stop(undefined) as pass', async () => {
-		const passNoArg = createMiddleware<void>(({ stop }) => stop());
-		const passNull = createMiddleware<void>(({ stop }) => stop(null));
-		const passUndefined = createMiddleware<void>(({ stop }) => stop(undefined));
-		const context = {
-			client: Object.assign(createBaseClient(), {
-				middlewares: { passNoArg, passNull, passUndefined },
-				logger: { warn: vi.fn() },
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
-
-		await expect(BaseCommand.__runMiddlewares(context, ['passNoArg' as never], false)).resolves.toEqual({
-			pass: true,
-		});
-		await expect(BaseCommand.__runMiddlewares(context, ['passNull' as never], false)).resolves.toEqual({
-			pass: true,
-		});
-		await expect(BaseCommand.__runMiddlewares(context, ['passUndefined' as never], false)).resolves.toEqual({
-			pass: true,
-		});
-	});
-
-	test('rejects the runner promise when an async middleware rejects', async () => {
-		const error = new Error('async denied');
-		const asyncReject = createMiddleware<void>(() => Promise.reject(error));
-		const wrapper = createPlugin({
-			name: 'rejection-wrapper',
-			register(api) {
-				api.middlewares.wrap(async (invocation, run) => {
-					await run(invocation);
-				});
-			},
-		});
-		const logger = { error: vi.fn(), warn: vi.fn() };
-		const context = {
-			client: Object.assign(createBaseClient([wrapper]), {
-				middlewares: {
-					asyncReject,
-				},
-				logger,
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
-
-		// An exception (async rejection) is an internal error, not a denial: it rejects the
-		// runner so it lands on onInternalError, identical to a synchronous throw.
-		await expect(BaseCommand.__runMiddlewares(context, ['asyncReject' as never], false)).rejects.toBe(error);
-		expect(logger.error).not.toHaveBeenCalled();
-	});
-
-	test('keeps synchronous middleware throws as rejected runner promises', async () => {
-		const syncThrow = createMiddleware<void>(() => {
-			throw new Error('sync failed');
-		});
-		const logger = { error: vi.fn(), warn: vi.fn() };
-		const context = {
-			client: Object.assign(createBaseClient(), {
-				middlewares: {
-					syncThrow,
-				},
-				logger,
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
-
-		await expect(BaseCommand.__runMiddlewares(context, ['syncThrow' as never], false)).rejects.toThrow('sync failed');
-		expect(logger.error).not.toHaveBeenCalled();
-	});
-
-	test('keeps synchronous throws from middleware invoked after async next as rejected runner promises', async () => {
-		const asyncNext = createMiddleware<void>(async ({ next }) => {
-			await Promise.resolve();
-			next();
-		});
-		const syncThrow = createMiddleware<void>(() => {
-			throw new Error('sync failed after async next');
-		});
-		const logger = { error: vi.fn(), warn: vi.fn() };
-		const context = {
-			client: Object.assign(createBaseClient(), {
-				middlewares: {
-					asyncNext,
-					syncThrow,
-				},
-				logger,
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
-
-		await expect(
-			BaseCommand.__runMiddlewares(context, ['asyncNext' as never, 'syncThrow' as never], false),
-		).rejects.toThrow('sync failed after async next');
-		expect(logger.error).not.toHaveBeenCalled();
-	});
-
-	test('keeps synchronous throws from callback-scheduled next as rejected runner promises', async () => {
-		const callbackNext = createMiddleware<void>(({ next }) => {
-			setTimeout(next, 0);
-		});
-		const syncThrow = createMiddleware<void>(() => {
-			throw new Error('sync failed after callback next');
-		});
-		const logger = { error: vi.fn(), warn: vi.fn() };
-		const context = {
-			client: Object.assign(createBaseClient(), {
-				middlewares: {
-					callbackNext,
-					syncThrow,
-				},
-				logger,
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
-
-		await expect(
-			BaseCommand.__runMiddlewares(context, ['callbackNext' as never, 'syncThrow' as never], false),
-		).rejects.toThrow('sync failed after callback next');
-		expect(logger.error).not.toHaveBeenCalled();
-	});
-
-	test('rejects with the async error even after next has advanced', async () => {
-		const error = new Error('auth failed late');
-		let rejectAuth!: (error: Error) => void;
-		const auth = createMiddleware<void>(({ next }) => {
-			next();
-			return new Promise((_resolve, reject) => {
-				rejectAuth = reject;
+		for (const name of ['passNoArg', 'passNull', 'passUndefined']) {
+			await expect(BaseCommand.__runMiddlewares(context, [name as never], false)).resolves.toEqual({
+				pass: true,
 			});
-		});
-		const audit = createMiddleware<void>(() => undefined);
-		const logger = { error: vi.fn(), warn: vi.fn() };
-		const context = {
-			client: Object.assign(createBaseClient(), {
-				middlewares: {
-					auth,
-					audit,
-				},
-				logger,
-			}),
-			command: { name: 'secure' },
-			globalMetadata: {},
-			metadata: {},
-		} as never;
-
-		const result = BaseCommand.__runMiddlewares(context, ['auth' as never, 'audit' as never], false);
-		rejectAuth(error);
-
-		// Even though `auth` already called next(), its later rejection still rejects the runner
-		// (the chain had not resolved) and surfaces the original error to onInternalError.
-		await expect(result).rejects.toBe(error);
-		expect(logger.error).not.toHaveBeenCalled();
+		}
 	});
+
+	test.each([
+		['without', false],
+		['with', true],
+	] as const)(
+		'rejects the runner promise without logging for sync, async, and late post-next middleware failures %s a plugin wrapper',
+		async (_label, wrapped) => {
+			const asyncError = new Error('async denied');
+			const lateError = new Error('auth failed late');
+			const lateAuth = Promise.withResolvers<void>();
+			const asyncReject = createMiddleware<void>(() => Promise.reject(asyncError));
+			const syncThrow = createMiddleware<void>(() => {
+				throw new Error('sync failed');
+			});
+			const asyncNext = createMiddleware<void>(async ({ next }) => {
+				await Promise.resolve();
+				next();
+			});
+			const auth = createMiddleware<void>(({ next }) => {
+				next();
+				return lateAuth.promise;
+			});
+			const callbackNext = createMiddleware<void>(({ next }) => {
+				setTimeout(next, 0);
+			});
+			const audit = createMiddleware<void>(() => undefined);
+			const wrapper = createPlugin({
+				name: 'rejection-wrapper',
+				register(api) {
+					api.middlewares.wrap(async (invocation, run) => {
+						await run(invocation);
+					});
+				},
+			});
+			const logger = { error: vi.fn(), warn: vi.fn() };
+			const context = {
+				client: Object.assign(createBaseClient(wrapped ? [wrapper] : []), {
+					middlewares: { asyncReject, syncThrow, asyncNext, callbackNext, auth, audit },
+					logger,
+				}),
+				command: { name: 'secure' },
+				globalMetadata: {},
+				metadata: {},
+			} as never;
+
+			await expect(BaseCommand.__runMiddlewares(context, ['asyncReject' as never], false)).rejects.toBe(asyncError);
+			await expect(BaseCommand.__runMiddlewares(context, ['syncThrow' as never], false)).rejects.toThrow('sync failed');
+			await expect(
+				BaseCommand.__runMiddlewares(context, ['asyncNext' as never, 'syncThrow' as never], false),
+			).rejects.toThrow('sync failed');
+			await expect(
+				BaseCommand.__runMiddlewares(context, ['callbackNext' as never, 'syncThrow' as never], false),
+			).rejects.toThrow('sync failed');
+			const lateResult = BaseCommand.__runMiddlewares(context, ['auth' as never, 'audit' as never], false);
+			lateAuth.reject(lateError);
+			await expect(lateResult).rejects.toBe(lateError);
+			expect(logger.error).not.toHaveBeenCalled();
+		},
+	);
 
 	test('wraps bot and plugin middleware calls in order across contribution reloads', async () => {
 		const calls: string[] = [];
@@ -1375,7 +1116,7 @@ describe('plugin api v3', () => {
 		expect(logger.error).toHaveBeenCalledOnce();
 	});
 
-	test('checks plugin requirements and records optional dependency warnings', () => {
+	test('checks plugin requirements, records optional warnings, and rejects missing required dependencies', () => {
 		const storage = createPlugin({ name: 'storage' });
 		const economy = createPlugin({
 			name: 'economy',
@@ -1404,15 +1145,9 @@ describe('plugin api v3', () => {
 				],
 			}),
 		]);
-	});
 
-	test('throws attributed errors for missing required plugin dependencies', () => {
-		const plugin = createPlugin({
-			name: 'needs-storage',
-			requires: ['plugin:storage'],
-		});
-
-		expect(() => createBaseClient([plugin])).toThrow(/needs-storage.*requires|requires.*needs-storage/);
+		const missing = createPlugin({ name: 'needs-storage', requires: ['plugin:storage'] });
+		expect(() => createBaseClient([missing])).toThrow(/needs-storage.*requires|requires.*needs-storage/);
 	});
 
 	test('does not authorize overrides through optional unsatisfied requirements', async () => {
@@ -1515,22 +1250,24 @@ describe('plugin api v3', () => {
 		expect(sent).toEqual([{ op: GatewayOpcodes.Heartbeat, d: 'wrapped' }]);
 	});
 
-	test('resolves the current worker shard after asynchronous gateway wrappers finish', async () => {
-		let releaseWrapper!: () => void;
-		const wrapperBlocked = new Promise<void>(resolve => {
-			releaseWrapper = resolve;
-		});
+	test('resolves the current worker shard across async gateway wrappers and manager-requested sends', async () => {
+		const wrapperBlocked = Promise.withResolvers<void>();
 		const plugin = createPlugin({
 			name: 'worker-gateway-async-wrapper',
 			register(api) {
 				api.gateway.wrapSendPayload(async ({ payload }) => {
-					await wrapperBlocked;
-					return payload;
+					await wrapperBlocked.promise;
+					return { ...payload, d: 'wrapped' as never };
 				});
 			},
 		});
-		const client = new WorkerClient({ getRC: runtimeConfig, plugins: [plugin], postMessage: () => {} });
-		setWorkerData(client);
+		const messages: unknown[] = [];
+		const client = new WorkerClient({
+			getRC: runtimeConfig,
+			plugins: [plugin],
+			postMessage: message => messages.push(message),
+		});
+		setWorkerData(client, 9);
 		const oldSend = vi.fn(async () => {});
 		const currentSend = vi.fn(async () => {});
 		client.shards.set(0, { send: oldSend } as never);
@@ -1538,33 +1275,16 @@ describe('plugin api v3', () => {
 		const sending = client.sendGatewayPayload(0, { op: GatewayOpcodes.Heartbeat, d: null });
 		await flushMicrotasks();
 		client.shards.set(0, { send: currentSend } as never);
-		releaseWrapper();
+		wrapperBlocked.resolve();
 
 		await expect(sending).resolves.toBe(true);
 		expect(oldSend).not.toHaveBeenCalled();
 		expect(currentSend).toHaveBeenCalledExactlyOnceWith(false, {
 			op: GatewayOpcodes.Heartbeat,
-			d: null,
+			d: 'wrapped',
 		});
-	});
 
-	test('wraps manager-requested worker sends before forcing the current shard', async () => {
-		const messages: unknown[] = [];
-		const plugin = createPlugin({
-			name: 'worker-manager-gateway-wrapper',
-			register(api) {
-				api.gateway.wrapSendPayload(({ payload }) => ({ ...payload, d: 'wrapped' as never }));
-			},
-		});
-		const client = new WorkerClient({
-			getRC: runtimeConfig,
-			plugins: [plugin],
-			postMessage: message => messages.push(message),
-		});
-		setWorkerData(client, 9);
-		const sent = vi.fn(async () => {});
-		client.shards.set(0, { send: sent } as never);
-
+		currentSend.mockClear();
 		await client.handleManagerMessages({
 			type: 'SEND_PAYLOAD',
 			shardId: 0,
@@ -1572,8 +1292,7 @@ describe('plugin api v3', () => {
 			op: GatewayOpcodes.Heartbeat,
 			d: null,
 		});
-
-		expect(sent).toHaveBeenCalledExactlyOnceWith(true, {
+		expect(currentSend).toHaveBeenCalledExactlyOnceWith(true, {
 			op: GatewayOpcodes.Heartbeat,
 			d: 'wrapped',
 		});
@@ -1616,7 +1335,7 @@ describe('plugin api v3', () => {
 		expect(availableWrapper).toHaveBeenCalledOnce();
 	});
 
-	test('runs gateway dispatch interceptors before cache and events', async () => {
+	test('runs gateway dispatch interceptors before cache and events and attributes failures', async () => {
 		const calls: string[] = [];
 		const packets: GatewayDispatchPayload[] = [];
 		const events: unknown[] = [];
@@ -1666,53 +1385,44 @@ describe('plugin api v3', () => {
 		]);
 		expect(events).toEqual([{ data: { value: 'middle:after' }, shardId: 7 }]);
 		expect(client.plugins.diagnostics[0]?.gatewayDispatchInterceptors).toBe(2);
-	});
 
-	test('lets gateway dispatch interceptors veto inbound packets', async () => {
-		const packets: GatewayDispatchPayload[] = [];
-		const events: string[] = [];
-		const plugin = createPlugin({
-			name: 'gateway-veto',
+		const first = createPlugin({
+			name: 'first-gateway-dispatch',
 			register(api) {
-				api.cache.resource('pluginDispatchVetoResource', PluginCacheResource, {
-					onPacket(event) {
-						packets.push(event);
-					},
-				});
-				api.events.onAny(name => {
-					events.push(name);
-				});
-				api.gateway.onDispatch(() => null);
+				api.gateway.onDispatch((_packet, next) => next());
 			},
 		});
-		const client = createGatewayClient([plugin]);
-
-		await runGatewayPacket(
-			client,
-			{ op: GatewayOpcodes.Dispatch, t: 'PLUGIN_TEST_EVENT', s: 1, d: { value: 'start' } } as never,
-			7,
-		);
-
-		expect(packets).toEqual([]);
-		expect(events).toEqual([]);
-		expect(client.plugins.diagnostics[0]?.messages).toContainEqual(
-			expect.objectContaining({
-				phase: 'gateway.onDispatch',
-				code: 'gateway-dispatch-veto',
-				data: { shardId: 7, op: GatewayOpcodes.Dispatch, event: 'PLUGIN_TEST_EVENT' },
-			}),
-		);
+		const bad = createPlugin({
+			name: 'bad-gateway-dispatch',
+			register(api) {
+				api.gateway.onDispatch(() => {
+					throw new Error('dispatch boom');
+				});
+			},
+		});
+		await expect(
+			runGatewayPacket(
+				createGatewayClient([first, bad]),
+				{ op: GatewayOpcodes.Dispatch, t: 'PLUGIN_TEST_EVENT', s: 1, d: { value: 'start' } } as never,
+				7,
+			),
+		).rejects.toMatchObject({
+			plugin: 'bad-gateway-dispatch',
+			phase: 'gateway.onDispatch',
+		});
 	});
 
-	test.each(['pass', 'replace', 'veto', 'throw'] as const)(
-		'keeps guild write order across an async dispatch interceptor that does %s',
-		async mode => {
+	test('keeps guild write order across async, vetoed, and throwing dispatch interceptors', async () => {
+		for (const mode of ['pass', 'replace', 'veto', 'throw'] as const) {
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
 			const plugin = createPlugin({
 				name: 'slow-member-removal',
 				register(api) {
 					api.gateway.onDispatch(async (packet, next) => {
 						if (packet.t !== 'GUILD_MEMBER_REMOVE') return next(packet);
-						await new Promise(resolve => setTimeout(resolve, 5));
+						entered.resolve();
+						await gate.promise;
 						if (mode === 'veto') return null;
 						if (mode === 'throw') throw new Error('interceptor failed');
 						return next(mode === 'replace' ? { ...packet, d: { ...packet.d } } : packet);
@@ -1736,114 +1446,19 @@ describe('plugin api v3', () => {
 				s: 2,
 				d: { user: { id: 'user-1', username: 'user' }, guild_id: 'guild-1' },
 			} as never);
+			await entered.promise;
 			// This snapshot comes after the removal, so it already leaves the member out.
 			const snapshot = runGatewayPacket(client, guild(9));
+			gate.resolve();
 
 			if (mode === 'throw') await expect(removal).rejects.toThrow();
 			else await removal;
 			await snapshot;
 
 			expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(9);
-		},
-	);
+		}
 
-	test.each(
-		(['client', 'worker', 'resharded worker'] as const).flatMap(kind =>
-			[false, true].map(tracking => ({ kind, tracking })),
-		),
-	)(
-		'keeps payload hooks and guild order through forwarding overrides in $kind ingress (tracking: $tracking)',
-		async ({ kind, tracking }) => {
-			let payloadCalls = 0;
-			const options = {
-				getRC: runtimeConfig,
-				postMessage: () => {},
-				async handlePayload(_shardId: number, packet: GatewayDispatchPayload) {
-					payloadCalls++;
-					if (packet.t !== 'GUILD_MEMBER_REMOVE') return;
-					await new Promise(resolve => setTimeout(resolve, 5));
-					packet.d = { ...packet.d };
-				},
-			};
-			class ForwardingClient extends Client {
-				protected override async onPacket(shardId: number, packet: GatewayDispatchPayload) {
-					await Promise.resolve();
-					return super.onPacket(shardId, packet);
-				}
-			}
-			class ForwardingWorker extends WorkerClient {
-				protected override async onPacket(packet: GatewayDispatchPayload, shardId: number) {
-					await Promise.resolve();
-					return super.onPacket(packet, shardId);
-				}
-			}
-			class ForwardingEvents extends EventHandler {
-				override async execute(
-					raw: GatewayDispatchPayload,
-					client: Client<true> | WorkerClient<true>,
-					shardId: number,
-				) {
-					await Promise.resolve();
-					return super.execute(raw, client, shardId);
-				}
-				override async runEvent(
-					name: Parameters<EventHandler['runEvent']>[0],
-					client: Client | WorkerClient,
-					packet: unknown,
-					shardId: number,
-					runCache = true,
-				) {
-					await Promise.resolve();
-					return super.runEvent(name, client, packet, shardId, runCache);
-				}
-			}
-			const client = kind === 'client' ? new ForwardingClient(options) : new ForwardingWorker(options);
-			client.events = new ForwardingEvents(client);
-			client.setServices({ cache: { trackMemberCount: tracking } });
-			let dispatch: (packet: GatewayDispatchPayload) => unknown;
-			if (client instanceof WorkerClient) {
-				setWorkerData(client);
-				const shard = client.createShard(0, { info: gatewayInfo(), compress: false, properties: {} as never });
-				if (kind === 'resharded worker') {
-					client.resharding.set(0, shard);
-					await client.handleManagerMessages({ type: 'CONNECT_ALL_SHARDS_RESHARDING', totalShards: 1 });
-				}
-				dispatch = packet => shard.options.handlePayload(0, packet);
-			} else {
-				const request = vi.spyOn(client.rest, 'request').mockResolvedValue(gatewayInfo());
-				try {
-					await client.start({}, false);
-				} finally {
-					request.mockRestore();
-				}
-				dispatch = packet => client.gateway.options.handlePayload(0, packet);
-			}
-			const guild = (count: number) =>
-				({
-					op: GatewayOpcodes.Dispatch,
-					t: 'GUILD_CREATE',
-					s: 1,
-					d: { id: 'guild-1', name: 'guild', joined_at: new Date().toISOString(), member_count: count },
-				}) as never;
-			await dispatch(guild(10));
-
-			const removal = dispatch({
-				op: GatewayOpcodes.Dispatch,
-				t: 'GUILD_MEMBER_REMOVE',
-				s: 2,
-				d: { user: { id: 'user-1', username: 'user' }, guild_id: 'guild-1' },
-			} as never);
-			// This snapshot comes after the removal, so it already leaves the member out.
-			await Promise.all([removal, dispatch(guild(9))]);
-
-			expect(payloadCalls).toBe(3);
-			expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(9);
-		},
-	);
-
-	test.each(['veto', 'throw'] as const)(
-		'a dispatch that exits through %s keeps a later snapshot behind the preceding cache write',
-		async mode => {
+		for (const mode of ['veto', 'throw'] as const) {
 			const plugin = createPlugin({
 				name: 'early-dispatch-exit',
 				register(api) {
@@ -1888,10 +1503,111 @@ describe('plugin api v3', () => {
 				spy.mockRestore();
 			}
 			expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(20);
-		},
-	);
+		}
+	});
 
-	test('releases the guild cache phase before a listener dispatches another packet for that guild', async () => {
+	test('keeps payload hooks and guild order through forwarding overrides in client and worker ingress', async () => {
+		for (const [kind, tracking] of (['client', 'worker', 'resharded worker'] as const).flatMap(kind =>
+			[false, true].map(tracking => [kind, tracking] as const),
+		)) {
+			let payloadCalls = 0;
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const options = {
+				getRC: runtimeConfig,
+				postMessage: () => {},
+				async handlePayload(_shardId: number, packet: GatewayDispatchPayload) {
+					payloadCalls++;
+					if (packet.t !== 'GUILD_MEMBER_REMOVE') return;
+					entered.resolve();
+					await gate.promise;
+					packet.d = { ...packet.d };
+				},
+			};
+			class ForwardingClient extends Client {
+				protected override async onPacket(shardId: number, packet: GatewayDispatchPayload) {
+					await Promise.resolve();
+					return super.onPacket(shardId, packet);
+				}
+			}
+			class ForwardingWorker extends WorkerClient {
+				protected override async onPacket(packet: GatewayDispatchPayload, shardId: number) {
+					await Promise.resolve();
+					return super.onPacket(packet, shardId);
+				}
+			}
+			class ForwardingEvents extends EventHandler {
+				override async execute(
+					raw: GatewayDispatchPayload,
+					client: Client<true> | WorkerClient<true>,
+					shardId: number,
+				) {
+					await Promise.resolve();
+					return super.execute(raw, client, shardId);
+				}
+				override async runEvent(
+					name: Parameters<EventHandler['runEvent']>[0],
+					client: Client | WorkerClient,
+					packet: unknown,
+					shardId: number,
+					runCache = true,
+				) {
+					await Promise.resolve();
+					return super.runEvent(name, client, packet, shardId, runCache);
+				}
+			}
+			const client = kind === 'client' ? new ForwardingClient(options) : new ForwardingWorker(options);
+			client.events = new ForwardingEvents(client);
+			client.setServices({ cache: { trackMemberCount: tracking } });
+			let dispatch: (packet: GatewayDispatchPayload) => unknown;
+			if (client instanceof WorkerClient) {
+				setWorkerData(client);
+				const shard = client.createShard(0, { info: gatewayInfo(), compress: false, properties: {} as never });
+				if (kind === 'resharded worker') {
+					client.resharding.set(0, shard);
+					await client.handleManagerMessages({
+						type: 'CONNECT_ALL_SHARDS_RESHARDING',
+						totalShards: 1,
+						totalWorkers: 1,
+					});
+				}
+				dispatch = packet => shard.options.handlePayload(0, packet);
+			} else {
+				const request = vi.spyOn(client.rest, 'request').mockResolvedValue(gatewayInfo());
+				try {
+					await client.start({}, false);
+				} finally {
+					request.mockRestore();
+				}
+				dispatch = packet => client.gateway.options.handlePayload(0, packet);
+			}
+			const guild = (count: number) =>
+				({
+					op: GatewayOpcodes.Dispatch,
+					t: 'GUILD_CREATE',
+					s: 1,
+					d: { id: 'guild-1', name: 'guild', joined_at: new Date().toISOString(), member_count: count },
+				}) as never;
+			await dispatch(guild(10));
+
+			const removal = dispatch({
+				op: GatewayOpcodes.Dispatch,
+				t: 'GUILD_MEMBER_REMOVE',
+				s: 2,
+				d: { user: { id: 'user-1', username: 'user' }, guild_id: 'guild-1' },
+			} as never);
+			await entered.promise;
+			// This snapshot comes after the removal, so it already leaves the member out.
+			const snapshot = dispatch(guild(9));
+			gate.resolve();
+			await Promise.all([removal, snapshot]);
+
+			expect(payloadCalls).toBe(3);
+			expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(9);
+		}
+	});
+
+	test('releases guild write place before listener re-entry and on pre-cache execution failure', async () => {
 		let client: Client;
 		const plugin = createPlugin({
 			name: 'member-listener-cache-write',
@@ -1918,9 +1634,23 @@ describe('plugin api v3', () => {
 			member_count: 11,
 			name: 'updated by listener',
 		});
+
+		const execute = vi.spyOn(client.events, 'execute').mockRejectedValueOnce(new Error('component stop failed'));
+		await expect(
+			runGatewayPacket(client, { op: GatewayOpcodes.Dispatch, t: 'GUILD_DELETE', s: 2, d: { id: 'guild-1' } } as never),
+		).rejects.toThrow('component stop failed');
+		execute.mockRestore();
+
+		await runGatewayPacket(client, {
+			op: GatewayOpcodes.Dispatch,
+			t: 'GUILD_UPDATE',
+			s: 3,
+			d: { id: 'guild-1', name: 'still writable' },
+		} as never);
+		expect(await client.cache.guilds?.raw('guild-1')).toMatchObject({ name: 'still writable' });
 	});
 
-	test('orders a packet changed from typing into a member removal before a later snapshot', async () => {
+	test('recomputes guild write ordering when a dispatch interceptor changes packet type or target guild', async () => {
 		const entered = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<undefined>();
 		const plugin = createPlugin({
@@ -1938,10 +1668,15 @@ describe('plugin api v3', () => {
 		client.setServices({ cache: { trackMemberCount: true } });
 		const guild = (member_count: number) => ({ t: 'GUILD_CREATE', d: { id: 'guild-1', member_count } }) as never;
 		await runGatewayPacket(client, guild(10));
-		const get = vi.spyOn(client.cache.members!, 'get').mockImplementation(() => {
-			entered.resolve();
-			return gate.promise as never;
-		});
+		// Holding the redirected removal's cache write must keep the later snapshot behind it.
+		const increment = client.cache.guilds!.incrementMemberCount.bind(client.cache.guilds);
+		const incrementSpy = vi
+			.spyOn(client.cache.guilds!, 'incrementMemberCount')
+			.mockImplementation(async (from, id, delta) => {
+				entered.resolve();
+				await gate.promise;
+				return increment(from, id, delta);
+			});
 		const removal = runGatewayPacket(client, { t: 'TYPING_START', d: { guild_id: 'guild-1' } } as never);
 		let snapshot: ReturnType<typeof runGatewayPacket> | undefined;
 		try {
@@ -1952,14 +1687,12 @@ describe('plugin api v3', () => {
 		} finally {
 			gate.resolve(undefined);
 			await Promise.all([removal, snapshot]);
-			get.mockRestore();
+			incrementSpy.mockRestore();
 		}
 		expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(9);
-	});
 
-	test('releases a member packet changed into typing before its listener writes the same guild', async () => {
-		let client: Client;
-		const plugin = createPlugin({
+		let releaseClient!: Client;
+		const downgrade = createPlugin({
 			name: 'member-removal-to-typing',
 			register(api) {
 				api.gateway.onDispatch((packet, next) =>
@@ -1972,78 +1705,61 @@ describe('plugin api v3', () => {
 						: next(packet),
 				);
 				api.events.on('typingStart', async () => {
-					await runGatewayPacket(client, { t: 'GUILD_UPDATE', d: { id: 'guild-1', name: 'from listener' } } as never);
+					await runGatewayPacket(releaseClient, {
+						t: 'GUILD_UPDATE',
+						d: { id: 'guild-1', name: 'from listener' },
+					} as never);
 				});
 			},
 		});
-		client = createGatewayClient([plugin]);
-		client.setServices({ cache: { trackMemberCount: true } });
-		await runGatewayPacket(client, { t: 'GUILD_CREATE', d: { id: 'guild-1', member_count: 10 } } as never);
-		await runGatewayPacket(client, {
+		releaseClient = createGatewayClient([downgrade]);
+		releaseClient.setServices({ cache: { trackMemberCount: true } });
+		await runGatewayPacket(releaseClient, { t: 'GUILD_CREATE', d: { id: 'guild-1', member_count: 10 } } as never);
+		await runGatewayPacket(releaseClient, {
 			t: 'GUILD_MEMBER_REMOVE',
 			d: { guild_id: 'guild-1', user: { id: 'user-1' } },
 		} as never);
-		expect(await client.cache.guilds?.raw('guild-1')).toMatchObject({ member_count: 10, name: 'from listener' });
-	});
+		expect(await releaseClient.cache.guilds?.raw('guild-1')).toMatchObject({ member_count: 10, name: 'from listener' });
 
-	test('moves the guild write place when a dispatch interceptor redirects a packet to another guild', async () => {
-		const plugin = createPlugin({
+		const redirectEntered = Promise.withResolvers<void>();
+		const redirectGate = Promise.withResolvers<void>();
+		const redirectPlugin = createPlugin({
 			name: 'redirect-member-removal',
 			register(api) {
 				api.gateway.onDispatch(async (packet, next) => {
 					if (packet.t !== 'GUILD_MEMBER_REMOVE') return next(packet);
-					await new Promise(resolve => setTimeout(resolve, 5));
+					redirectEntered.resolve();
+					await redirectGate.promise;
 					return next({ ...packet, d: { ...packet.d, guild_id: 'guild-2' } });
 				});
 			},
 		});
-		const client = createGatewayClient([plugin]);
-		client.setServices({ cache: { trackMemberCount: true } });
-		const guild = (id: string, count: number) =>
+		const redirectClient = createGatewayClient([redirectPlugin]);
+		redirectClient.setServices({ cache: { trackMemberCount: true } });
+		const redirectGuild = (id: string, count: number) =>
 			({
 				op: GatewayOpcodes.Dispatch,
 				t: 'GUILD_CREATE',
 				s: 1,
 				d: { id, name: id, joined_at: new Date().toISOString(), member_count: count },
 			}) as never;
-		await runGatewayPacket(client, guild('guild-1', 10));
-		await runGatewayPacket(client, guild('guild-2', 20));
-
-		await runGatewayPacket(client, {
+		await runGatewayPacket(redirectClient, redirectGuild('guild-1', 10));
+		await runGatewayPacket(redirectClient, redirectGuild('guild-2', 20));
+		const redirected = runGatewayPacket(redirectClient, {
 			op: GatewayOpcodes.Dispatch,
 			t: 'GUILD_MEMBER_REMOVE',
 			s: 2,
 			d: { user: { id: 'user-1', username: 'user' }, guild_id: 'guild-1' },
 		} as never);
-		await Promise.all([runGatewayPacket(client, guild('guild-1', 10)), runGatewayPacket(client, guild('guild-2', 19))]);
-
-		expect((await client.cache.guilds?.raw('guild-1'))?.member_count).toBe(10);
-		expect((await client.cache.guilds?.raw('guild-2'))?.member_count).toBe(19);
-	});
-
-	test('frees a guild packet place when handling fails before the cache sees it', async () => {
-		const client = createGatewayClient();
-		client.setServices({ cache: { trackMemberCount: true } });
-		await runGatewayPacket(client, {
-			op: GatewayOpcodes.Dispatch,
-			t: 'GUILD_CREATE',
-			s: 1,
-			d: { id: 'guild-1', name: 'guild', joined_at: new Date().toISOString(), member_count: 10 },
-		} as never);
-		const execute = vi.spyOn(client.events, 'execute').mockRejectedValueOnce(new Error('component stop failed'));
-
-		await expect(
-			runGatewayPacket(client, { op: GatewayOpcodes.Dispatch, t: 'GUILD_DELETE', s: 2, d: { id: 'guild-1' } } as never),
-		).rejects.toThrow('component stop failed');
-		execute.mockRestore();
-
-		await runGatewayPacket(client, {
-			op: GatewayOpcodes.Dispatch,
-			t: 'GUILD_UPDATE',
-			s: 3,
-			d: { id: 'guild-1', name: 'still writable' },
-		} as never);
-		expect(await client.cache.guilds?.raw('guild-1')).toMatchObject({ name: 'still writable' });
+		await redirectEntered.promise;
+		redirectGate.resolve();
+		await redirected;
+		await Promise.all([
+			runGatewayPacket(redirectClient, redirectGuild('guild-1', 10)),
+			runGatewayPacket(redirectClient, redirectGuild('guild-2', 19)),
+		]);
+		expect((await redirectClient.cache.guilds?.raw('guild-1'))?.member_count).toBe(10);
+		expect((await redirectClient.cache.guilds?.raw('guild-2'))?.member_count).toBe(19);
 	});
 
 	test('keeps downstream gateway dispatch veto sticky after await next', async () => {
@@ -2089,19 +1805,21 @@ describe('plugin api v3', () => {
 			expect.objectContaining({
 				phase: 'gateway.onDispatch',
 				code: 'gateway-dispatch-veto',
+				data: { shardId: 7, op: GatewayOpcodes.Dispatch, event: 'PLUGIN_TEST_EVENT' },
 			}),
 		]);
 	});
 
-	test('sends transformed worker gateway dispatch packets to the parent', async () => {
+	test('forwards transformed worker dispatch packets to parent and drops vetoed ones', async () => {
 		const messages: unknown[] = [];
 		const plugin = createPlugin({
 			name: 'worker-gateway-dispatch-transform',
 			register(api) {
-				api.gateway.onDispatch(packet => ({
-					...packet,
-					d: { value: 'worker' } as never,
-				}));
+				api.gateway.onDispatch(packet => {
+					const data = packet.d as { value?: string };
+					if (data.value === 'veto') return null;
+					return { ...packet, d: { value: 'worker' } as never };
+				});
 			},
 		});
 		const client = new WorkerClient({
@@ -2118,6 +1836,12 @@ describe('plugin api v3', () => {
 			t: 'PLUGIN_TEST_EVENT',
 			s: 1,
 			d: { value: 'start' },
+		} as never);
+		await shard.options.handlePayload(0, {
+			op: GatewayOpcodes.Dispatch,
+			t: 'PLUGIN_TEST_EVENT',
+			s: 2,
+			d: { value: 'veto' },
 		} as never);
 
 		expect(messages).toEqual([
@@ -2133,69 +1857,17 @@ describe('plugin api v3', () => {
 		]);
 	});
 
-	test('does not send vetoed worker gateway dispatch packets to the parent', async () => {
-		const messages: unknown[] = [];
-		const plugin = createPlugin({
-			name: 'worker-gateway-dispatch-veto',
-			register(api) {
-				api.gateway.onDispatch(() => null);
-			},
-		});
-		const client = new WorkerClient({
-			getRC: runtimeConfig,
-			plugins: [plugin],
-			postMessage: body => messages.push(body),
-			sendPayloadToParent: true,
-		});
-		setWorkerData(client, 9);
-		const shard = client.createShard(0, { info: gatewayInfo(), compress: false });
-
-		await shard.options.handlePayload(0, {
-			op: GatewayOpcodes.Dispatch,
-			t: 'PLUGIN_TEST_EVENT',
-			s: 1,
-			d: { value: 'start' },
-		} as never);
-
-		expect(messages).toEqual([]);
-	});
-
-	test('attributes gateway dispatch interceptor failures to the failing plugin', async () => {
-		const first = createPlugin({
-			name: 'first-gateway-dispatch',
-			register(api) {
-				api.gateway.onDispatch((_packet, next) => next());
-			},
-		});
-		const bad = createPlugin({
-			name: 'bad-gateway-dispatch',
-			register(api) {
-				api.gateway.onDispatch(() => {
-					throw new Error('dispatch boom');
-				});
-			},
-		});
-		const client = createGatewayClient([first, bad]);
-
-		await expect(
-			runGatewayPacket(
-				client,
-				{ op: GatewayOpcodes.Dispatch, t: 'PLUGIN_TEST_EVENT', s: 1, d: { value: 'start' } } as never,
-				7,
-			),
-		).rejects.toMatchObject({
-			plugin: 'bad-gateway-dispatch',
-			phase: 'gateway.onDispatch',
-		});
-	});
-
-	test('restores setup-scoped shared overrides on close', async () => {
+	test('resolves plugin shared values lazily and restores setup-scoped overrides on close', async () => {
+		const calls: string[] = [];
 		const disposed: string[] = [];
 		const key = createSharedKey<{ owner: string }>()('restore-shared');
 		const owner = createPlugin({
 			name: 'shared-owner',
 			register(api) {
-				api.shared.set(key, () => ({ owner: 'base' }));
+				api.shared.set(key, () => {
+					calls.push('create base');
+					return { owner: 'base' };
+				});
 			},
 		});
 		const override = createPlugin({
@@ -2214,32 +1886,38 @@ describe('plugin api v3', () => {
 		});
 		const client = createBaseClient([override]);
 
+		expect(client.shared.has(key)).toBe(true);
+		expect(calls).toEqual([]);
 		await client.start();
 		expect(client.shared.unwrap(key)).toEqual({ owner: 'override' });
+		expect(client.shared.get(key)).toBe(client.shared.get('restore-shared' as never));
 		await client.close();
 		expect(client.shared.unwrap(key)).toEqual({ owner: 'base' });
+		expect(calls).toEqual(['create base']);
 		expect(disposed).toEqual(['override']);
 	});
 
-	test.each([
-		'__proto__',
-		'queries',
-		'trackMemberCount',
-		'guildWrites',
-		'withGuildWriteOrder',
-		'withoutGuildWriteOrder',
-		'adjustMemberCount',
-	])('rejects unsafe cache resource key %s and ctx keys', name => {
-		expect(() =>
-			createBaseClient([
-				createPlugin({
-					name: 'bad-cache-key',
-					register(api) {
-						api.cache.resource(name, PluginCacheResource);
-					},
-				}),
-			]),
-		).toThrow(/unsafe|reserved/);
+	test('rejects unsafe or reserved cache resource and ctx keys', () => {
+		for (const name of [
+			'__proto__',
+			'queries',
+			'trackMemberCount',
+			'guildWrites',
+			'withGuildWriteOrder',
+			'withoutGuildWriteOrder',
+			'adjustMemberCount',
+		]) {
+			expect(() =>
+				createBaseClient([
+					createPlugin({
+						name: 'bad-cache-key',
+						register(api) {
+							api.cache.resource(name, PluginCacheResource);
+						},
+					}),
+				]),
+			).toThrow(/unsafe|reserved/);
+		}
 
 		expect(() =>
 			createBaseClient([
@@ -2251,7 +1929,7 @@ describe('plugin api v3', () => {
 		).toThrow(/unsafe|reserved/);
 	});
 
-	test('isolates plugin cache resource packet handler failures', async () => {
+	test('isolates plugin cache resource packet failures and keeps disabled cache state on refresh', async () => {
 		const calls: string[] = [];
 		const logger = { error: vi.fn() };
 		const bad = createPlugin({
@@ -2276,7 +1954,13 @@ describe('plugin api v3', () => {
 		});
 		const client = createBaseClient([bad, good]);
 		client.logger = logger as never;
+		client.setServices({ cache: { disabledCache: { users: true } } });
 		client.refreshPluginContributions();
+
+		expect(client.cache.users).toBeUndefined();
+		expect((client.cache as Cache & { goodPacket?: PluginCacheResource }).goodPacket).toBeInstanceOf(
+			PluginCacheResource,
+		);
 
 		await client.cache.onPacket({ t: 'RESUMED', op: GatewayOpcodes.Dispatch, s: 1, d: {} } as never);
 
@@ -2287,25 +1971,7 @@ describe('plugin api v3', () => {
 		);
 	});
 
-	test('keeps disabled cache state when refreshing plugin cache resources', () => {
-		const plugin = createPlugin({
-			name: 'cache-plugin',
-			register(api) {
-				api.cache.resource('pluginResource', PluginCacheResource);
-			},
-		});
-		const client = createBaseClient([plugin]);
-
-		client.setServices({ cache: { disabledCache: { users: true } } });
-		client.refreshPluginContributions();
-
-		expect(client.cache.users).toBeUndefined();
-		expect((client.cache as Cache & { pluginResource?: PluginCacheResource }).pluginResource).toBeInstanceOf(
-			PluginCacheResource,
-		);
-	});
-
-	test('notifies REST observers with readonly request payloads and isolates observer failures', async () => {
+	test('runs plugin and direct REST observers with readonly payloads in order and isolates failures', async () => {
 		const calls: unknown[] = [];
 		const warn = vi.fn();
 		const fetch = vi.fn(async () => new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'json' } }));
@@ -2346,43 +2012,6 @@ describe('plugin api v3', () => {
 		});
 		const client = createBaseClient([bad, good]);
 		client.rest.debugger = { debug: vi.fn(), warn } as never;
-
-		await client.rest.request('GET', '/users/@me', { auth: false, query: { limit: 1 } });
-
-		expect(calls).toEqual([
-			{
-				client,
-				frozen: true,
-				method: 'GET',
-				requestFrozen: true,
-				queryFrozen: true,
-				url: '/users/@me?limit=1',
-			},
-			{ body: '{"ok":true}', status: 200 },
-		]);
-		expect(warn).toHaveBeenCalledOnce();
-	});
-
-	test('runs direct REST observers after plugins before legacy callbacks', async () => {
-		const calls: string[] = [];
-		const warn = vi.fn();
-		const fetch = vi.fn(async () => new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'json' } }));
-		vi.stubGlobal('fetch', fetch);
-		const plugin = createPlugin({
-			name: 'plugin-rest',
-			register(api) {
-				api.rest.observe({
-					onRequest(payload) {
-						calls.push(`plugin-request:${Object.isFrozen(payload)}`);
-					},
-					onSuccess() {
-						calls.push('plugin-success');
-					},
-				});
-			},
-		});
-		const client = createBaseClient([plugin]);
-		client.rest.debugger = { debug: vi.fn(), warn } as never;
 		client.rest.onSuccessRequest = () => {
 			calls.push('legacy-success');
 		};
@@ -2411,14 +2040,21 @@ describe('plugin api v3', () => {
 		await client.rest.request('GET', '/users/@me', { auth: false, query: { limit: 1 } });
 
 		expect(calls).toEqual([
-			'plugin-request:true',
+			{
+				client,
+				frozen: true,
+				method: 'GET',
+				requestFrozen: true,
+				queryFrozen: true,
+				url: '/users/@me?limit=1',
+			},
 			'direct-request:true:true',
-			'plugin-success',
+			{ body: '{"ok":true}', status: 200 },
 			'direct-success',
 			'direct-bad',
 			'legacy-success',
 		]);
-		expect(warn).toHaveBeenCalledOnce();
+		expect(warn).toHaveBeenCalledTimes(2);
 	});
 
 	test('runs hooks in order, supports disposers, and reports hook failures without skipping siblings', async () => {
@@ -2515,26 +2151,5 @@ describe('plugin api v3', () => {
 			],
 			name: 'SeyfertPluginAggregateError',
 		});
-	});
-
-	test('registers plugin shared values and resolves them lazily through unwrap', () => {
-		const calls: string[] = [];
-		const ledgerKey = createSharedKey<{ readBalance(userId: string): number }>()('runtime-ledger');
-		const plugin = createPlugin({
-			name: 'shared',
-			register(api) {
-				api.shared.set(ledgerKey, () => {
-					calls.push('create shared');
-					return { readBalance: () => 100 };
-				});
-			},
-		});
-		const client = createBaseClient([plugin]);
-
-		expect(client.shared.has(ledgerKey)).toBe(true);
-		expect(calls).toEqual([]);
-		expect(client.shared.unwrap(ledgerKey).readBalance('user')).toBe(100);
-		expect(client.shared.get(ledgerKey)).toBe(client.shared.get('runtime-ledger' as never));
-		expect(calls).toEqual(['create shared']);
 	});
 });

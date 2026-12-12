@@ -1,10 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPropertyAccessExpression, type Node, ScriptTarget, type SourceFile } from 'typescript/ast';
 import { API, type Checker, ModuleKind, ModuleResolutionKind, type Type, TypeFlags } from 'typescript/async';
 import { createFileSystemLayer } from 'typescript/fs';
-import { describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 
 type TypeSnapshot = {
 	readonly isAny: boolean;
@@ -13,196 +12,51 @@ type TypeSnapshot = {
 
 const isAnyType = (type: Type) => (type.flags & TypeFlags.Any) !== 0;
 
-const writeConsumerFixture = (root: string) => {
-	mkdirSync(join(root, 'src'), { recursive: true });
-	mkdirSync(join(root, 'node_modules'), { recursive: true });
-	symlinkSync(process.cwd(), join(root, 'node_modules', 'seyfert'), 'junction');
-
-	writeFileSync(join(root, 'src', 'index.ts'), 'export * from "./start";\n');
-	writeFileSync(join(root, 'src', 'middlewares.ts'), 'export const middlewares = {};\n');
-	writeFileSync(
-		join(root, 'src', 'start.ts'),
-		`import { Client, type ParseClient } from "seyfert";
-import { middlewares } from "./middlewares";
-
-export let client: Client<true>;
-declare const typedClient: Client<true>;
-const parsedClient: ParseClient<Client<true>> = typedClient;
-void parsedClient;
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: ParseClient<Client<true>>;
-		middlewares: typeof middlewares;
-	}
-}
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'client-utils.ts'),
-		`import type { AutocompleteInteraction } from "seyfert";
-import { client } from "./index";
-
-export async function campaignAutocomplete(ctx: AutocompleteInteraction) {
-	await client.messages.write("123", { content: "ok" });
-	return ctx.respond([]);
-}
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'command.ts'),
-		`import { createStringOption, type AutocompleteInteraction, type GuildCommandContext } from "seyfert";
-import { campaignAutocomplete } from "./client-utils";
-
-const options = {
-	campaign: createStringOption({
-		autocomplete: async (interaction: AutocompleteInteraction) => campaignAutocomplete(interaction),
-		description: "Campaign",
-		required: true,
-	}),
+const sharedCompilerOptions = {
+	esModuleInterop: true,
+	module: ModuleKind.CommonJS,
+	moduleResolution: ModuleResolutionKind.Node10,
+	noEmit: true,
+	paths: {
+		seyfert: [join(process.cwd(), 'lib', 'index.d.ts')],
+		'seyfert/*': [join(process.cwd(), '*')],
+	},
+	skipLibCheck: true,
+	strict: true,
+	target: ScriptTarget.ESNext,
+	types: ['node'],
 };
 
-declare const ctx: GuildCommandContext<typeof options>;
-ctx.client.messages.write(ctx.channelId, { content: "ok" });
-`,
-	);
+const getPropertyTypesBeforeDiagnostics = async (
+	sourceFile: SourceFile,
+	checker: Checker,
+	property: 'client' | 't',
+): Promise<TypeSnapshot[]> => {
+	const nodes: Node[] = [];
+
+	const visit = (node: Node) => {
+		if (isPropertyAccessExpression(node) && node.name.text === property) nodes.push(node);
+		node.forEachChild(visit);
+	};
+
+	visit(sourceFile);
+	const types = await checker.getTypeAtLocation(nodes);
+	return Promise.all(types.map(async type => ({ isAny: isAnyType(type), text: await checker.typeToString(type) })));
 };
 
-const writeInvalidClientFixture = (root: string) => {
-	mkdirSync(join(root, 'src'), { recursive: true });
-	mkdirSync(join(root, 'node_modules'), { recursive: true });
-	symlinkSync(process.cwd(), join(root, 'node_modules', 'seyfert'), 'junction');
+describe('command context client and registry inference', () => {
+	let api: API;
+	let sharedSnapshot: Awaited<ReturnType<API['createSnapshot']>>;
+	let programs: NonNullable<Awaited<ReturnType<API['createSnapshot']>>['operation']['createdPrograms']>;
+	const root = join(tmpdir(), 'seyfert-context-inference');
+	const file = (relative: string) => join(root, relative);
 
-	writeFileSync(
-		join(root, 'src', 'start.ts'),
-		`import type { BaseClient } from "seyfert/lib/client/base";
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: Pick<BaseClient, "messages" | "rest" | "logger"> & { fake: 1 };
-	}
-}
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'command.ts'),
-		`import "./start";
-import type { CommandContext } from "seyfert";
-
-declare const ctx: CommandContext;
-ctx.client.messages.write("123", { content: "ok" });
-ctx.client.fake;
-`,
-	);
-};
-
-const writeDirectClientFixture = (root: string) => {
-	mkdirSync(join(root, 'src'), { recursive: true });
-	mkdirSync(join(root, 'node_modules'), { recursive: true });
-	symlinkSync(process.cwd(), join(root, 'node_modules', 'seyfert'), 'junction');
-
-	writeFileSync(
-		join(root, 'src', 'start.ts'),
-		`import type { Client } from "seyfert";
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: Client<true>;
-	}
-}
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'command.ts'),
-		`import "./start";
-import type { CommandContext } from "seyfert";
-
-declare const ctx: CommandContext;
-ctx.client.gateway.values();
-ctx.client.events.load("events");
-ctx.client.messages.write("123", { content: "ok" });
-`,
-	);
-};
-
-const writeDocumentedClientVariantFixture = (root: string) => {
-	mkdirSync(join(root, 'src'), { recursive: true });
-	mkdirSync(join(root, 'node_modules'), { recursive: true });
-	symlinkSync(process.cwd(), join(root, 'node_modules', 'seyfert'), 'junction');
-
-	writeFileSync(
-		join(root, 'src', 'gateway.ts'),
-		`import type { Client, CommandContext, ParseClient } from "seyfert";
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: ParseClient<Client<true>>;
-	}
-}
-
-declare const ctx: CommandContext;
-ctx.client.gateway.values();
-ctx.client.events.load("events");
-ctx.client.messages.write("123", { content: "ok" });
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'http.ts'),
-		`import type { CommandContext, HttpClient, ParseClient } from "seyfert";
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: ParseClient<HttpClient>;
-	}
-}
-
-declare const ctx: CommandContext;
-ctx.client.messages.write("123", { content: "ok" });
-ctx.client.rest;
-ctx.client.logger;
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'worker.ts'),
-		`import type { CommandContext, ParseClient, WorkerClient } from "seyfert";
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: ParseClient<WorkerClient<true>>;
-	}
-}
-
-declare const ctx: CommandContext;
-ctx.client.events.load("events");
-ctx.client.messages.write("123", { content: "ok" });
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'extended.ts'),
-		`import type { Client, CommandContext, ParseClient } from "seyfert";
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: { custom: number } & ParseClient<Client<true>>;
-	}
-}
-
-declare const ctx: CommandContext;
-ctx.client.custom;
-ctx.client.gateway.values();
-ctx.client.messages.write("123", { content: "ok" });
-`,
-	);
-};
-
-const createMiddlewareContextProgram = (api: API, guild = false) => {
-	const root = join(tmpdir(), 'seyfert-middleware-context');
-	const commandFile = join(root, 'src', 'command.ts');
-	const completionsFile = join(root, 'src', 'completions.ts');
-	const sources = new Map([
-		[
-			join(root, 'src', 'middlewares.ts'),
-			`import {
+	beforeAll(async () => {
+		api = new API();
+		const middlewareFiles = (guild: boolean) => {
+			const dir = guild ? 'mw-guild' : 'mw-base';
+			return {
+				[`${dir}/middlewares.ts`]: `import {
 	createMiddleware,
 	createStringOption,
 	type ${guild ? 'GuildCommandContext as CommandContext' : 'CommandContext'},
@@ -255,10 +109,7 @@ const entryPointOnly = createMiddleware<{ entryPoint: true }, EntryPointContext>
 
 export const middlewares = { teamOnly, menuOnly, componentOnly, modalOnly, entryPointOnly };
 `,
-		],
-		[
-			join(root, 'src', 'start.ts'),
-			`import { middlewares } from "./middlewares";
+				[`${dir}/start.ts`]: `import { middlewares } from "./middlewares";
 
 declare module "seyfert" {
 	interface SeyfertRegistry {
@@ -266,10 +117,7 @@ declare module "seyfert" {
 	}
 }
 `,
-		],
-		[
-			commandFile,
-			`import "./start";
+				[`${dir}/command.ts`]: `import "./start";
 import type {
 	CommandContext, CommandMetadata, ComponentContext, EntryPointContext, MenuCommandContext, ModalContext,
 	GuildCommandContext, GuildComponentContext, GuildEntryPointContext, GuildMenuCommandContext, GuildModalContext,
@@ -309,10 +157,7 @@ void modal;
 void entryPoint;
 void metadataTeamId;
 `,
-		],
-		[
-			completionsFile,
-			`import "./start";
+				[`${dir}/completions.ts`]: `import "./start";
 import { Client, Middlewares, middlewares as collectMiddlewares, type CommandContext, type CommandMetadata } from "seyfert";
 import { middlewares as registeredMiddlewares } from "./middlewares";
 
@@ -326,173 +171,236 @@ new Client().setServices({
 type ContextCompletion = CommandContext<{}, /* context */ "">;
 type MetadataCompletion = CommandMetadata</* metadata */ "">;
 `,
-		],
-	]);
-	const compilerOptions = {
-		esModuleInterop: true,
-		module: ModuleKind.CommonJS,
-		moduleResolution: ModuleResolutionKind.Node10,
-		noEmit: true,
-		paths: { seyfert: [join(process.cwd(), 'lib', 'index.d.ts')] },
-		skipLibCheck: true,
-		strict: true,
-		target: ScriptTarget.ESNext,
-		types: ['node'],
-	};
-	return api.createSnapshot({
-		fileSystem: createFileSystemLayer([...sources]),
-		createPrograms: [
-			{ rootFiles: [commandFile], compilerOptions },
-			{ rootFiles: [completionsFile], compilerOptions },
-		],
+			};
+		};
+
+		const files: Record<string, string> = {
+			// Mirrors a real consumer entrypoint: a single SeyfertRegistry augmentation registering
+			// self-referential client + langs resolved through a circular module graph.
+			'circular/index.ts': 'export * from "./start";\n',
+			'circular/middlewares.ts': 'export const middlewares = {};\n',
+			'circular/langs/en.ts': `export default {
+	commands: {
+		ping: { content: "Pong" },
+	},
+	greeting: (name: string) => "Hi " + name,
+};
+`,
+			'circular/start.ts': `import { Client, type ParseClient, type ParseLocales } from "seyfert";
+import { middlewares } from "./middlewares";
+
+export let client: Client<true>;
+declare const typedClient: Client<true>;
+const parsedClient: ParseClient<Client<true>> = typedClient;
+void parsedClient;
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<Client<true>>;
+		middlewares: typeof middlewares;
+		langs: ParseLocales<typeof import("./langs/en")["default"]>;
+	}
+}
+`,
+			'circular/client-utils.ts': `import type { AutocompleteInteraction } from "seyfert";
+import { client } from "./index";
+
+export async function campaignAutocomplete(ctx: AutocompleteInteraction) {
+	await client.messages.write("123", { content: "ok" });
+	return ctx.respond([]);
+}
+`,
+			'circular/command.ts': `import { createStringOption, type AutocompleteInteraction, type GuildCommandContext } from "seyfert";
+import { campaignAutocomplete } from "./client-utils";
+
+const options = {
+	campaign: createStringOption({
+		autocomplete: async (interaction: AutocompleteInteraction) => campaignAutocomplete(interaction),
+		description: "Campaign",
+		required: true,
+	}),
+};
+
+declare const ctx: GuildCommandContext<typeof options>;
+ctx.client.messages.write(ctx.channelId, { content: "ok" });
+const reply = ctx.t.commands.ping.content.get();
+const greeting = ctx.t.greeting("world").get();
+void reply;
+void greeting;
+`,
+			// Only reads ctx.t, so the locale type is resolved before anything touches ctx.client.
+			'circular/locale.ts': `import type { CommandContext } from "seyfert";
+import { campaignAutocomplete } from "./client-utils";
+
+void campaignAutocomplete;
+declare const ctx: CommandContext;
+const reply = ctx.t.commands.ping.content.get();
+const greeting = ctx.t.greeting("world").get();
+void reply;
+void greeting;
+`,
+			'invalid/start.ts': `import type { BaseClient } from "seyfert/lib/client/base";
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: Pick<BaseClient, "messages" | "rest" | "logger"> & { fake: 1 };
+	}
+}
+`,
+			'invalid/command.ts': `import "./start";
+import type { CommandContext } from "seyfert";
+
+declare const ctx: CommandContext;
+ctx.client.messages.write("123", { content: "ok" });
+ctx.client.fake;
+`,
+			'variants/direct.ts': `import type { Client, CommandContext } from "seyfert";
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: Client<true>;
+	}
+}
+
+declare const ctx: CommandContext;
+ctx.client.gateway.values();
+ctx.client.events.load("events");
+ctx.client.messages.write("123", { content: "ok" });
+`,
+			'variants/gateway.ts': `import type { Client, CommandContext, ParseClient } from "seyfert";
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<Client<true>>;
+	}
+}
+
+declare const ctx: CommandContext;
+ctx.client.gateway.values();
+ctx.client.events.load("events");
+ctx.client.messages.write("123", { content: "ok" });
+`,
+			'variants/http.ts': `import type { CommandContext, HttpClient, ParseClient } from "seyfert";
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<HttpClient>;
+	}
+}
+
+declare const ctx: CommandContext;
+ctx.client.messages.write("123", { content: "ok" });
+ctx.client.rest;
+ctx.client.logger;
+`,
+			'variants/worker.ts': `import type { CommandContext, ParseClient, WorkerClient } from "seyfert";
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<WorkerClient<true>>;
+	}
+}
+
+declare const ctx: CommandContext;
+ctx.client.events.load("events");
+ctx.client.messages.write("123", { content: "ok" });
+`,
+			'variants/extended.ts': `import type { Client, CommandContext, ParseClient } from "seyfert";
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: { custom: number } & ParseClient<Client<true>>;
+	}
+}
+
+declare const ctx: CommandContext;
+ctx.client.custom;
+ctx.client.gateway.values();
+ctx.client.messages.write("123", { content: "ok" });
+`,
+			...middlewareFiles(false),
+			...middlewareFiles(true),
+		};
+
+		const entries = [
+			'circular/command.ts',
+			'invalid/command.ts',
+			'variants/direct.ts',
+			'variants/gateway.ts',
+			'variants/http.ts',
+			'variants/worker.ts',
+			'variants/extended.ts',
+			'mw-base/command.ts',
+			'mw-base/completions.ts',
+			'mw-guild/command.ts',
+			'circular/locale.ts',
+		];
+
+		sharedSnapshot = await api.createSnapshot({
+			fileSystem: createFileSystemLayer(Object.entries(files).map(([relative, content]) => [file(relative), content])),
+			createPrograms: entries.map(relative => ({
+				rootFiles: [file(relative)],
+				compilerOptions: sharedCompilerOptions,
+			})),
+		});
+		if (!sharedSnapshot.operation.createdPrograms) throw new Error('Snapshot programs were not created');
+		programs = sharedSnapshot.operation.createdPrograms;
 	});
-};
 
-const getPropertyTypesBeforeDiagnostics = async (
-	sourceFile: SourceFile,
-	checker: Checker,
-	property: 'client' | 't',
-): Promise<TypeSnapshot[]> => {
-	const nodes: Node[] = [];
+	afterAll(async () => {
+		await sharedSnapshot?.[Symbol.asyncDispose]();
+		await api?.[Symbol.asyncDispose]();
+	});
 
-	const visit = (node: Node) => {
-		if (isPropertyAccessExpression(node) && node.name.text === property) nodes.push(node);
-		node.forEachChild(visit);
-	};
-
-	visit(sourceFile);
-	const types = await checker.getTypeAtLocation(nodes);
-	return Promise.all(types.map(async type => ({ isAny: isAnyType(type), text: await checker.typeToString(type) })));
-};
-
-describe('command context client type', () => {
 	test('keeps ctx.client typed while resolving circular consumer module augmentation', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'seyfert-context-client-'));
+		const program = programs[0];
+		const checker = program.getProject().checker;
+		const sourceFile = await program.getSourceFile(file('circular/command.ts'));
+		if (!sourceFile) throw new Error('Fixture command source was not loaded');
 
-		try {
-			writeConsumerFixture(root);
-			await using api = new API();
+		const clientTypes = await getPropertyTypesBeforeDiagnostics(sourceFile, checker, 'client');
+		expect(clientTypes).toHaveLength(1);
+		expect(clientTypes[0]?.text).toBe('UsingClient');
+		expect(clientTypes[0]?.isAny).toBe(false);
 
-			const commandFile = join(root, 'src', 'command.ts');
-			await using program = await api.createProgram([commandFile], {
-				esModuleInterop: true,
-				module: ModuleKind.CommonJS,
-				moduleResolution: ModuleResolutionKind.Node10,
-				noEmit: true,
-				skipLibCheck: true,
-				strict: true,
-				target: ScriptTarget.ESNext,
-				types: ['node'],
-			});
-			const checker = program.getProject().checker;
-			const sourceFile = await program.getSourceFile(commandFile);
+		expect(await program.getSemanticDiagnostics()).toHaveLength(0);
+	});
 
-			if (!sourceFile) throw new Error('Fixture command source was not loaded');
+	test('keeps ctx.t typed while resolving circular consumer module augmentation', async () => {
+		const program = programs[10];
+		const checker = program.getProject().checker;
+		const sourceFile = await program.getSourceFile(file('circular/locale.ts'));
+		if (!sourceFile) throw new Error('Fixture locale source was not loaded');
 
-			const clientTypes = await getPropertyTypesBeforeDiagnostics(sourceFile, checker, 'client');
-
-			expect(clientTypes).toHaveLength(1);
-			expect(clientTypes[0]?.text).toBe('UsingClient');
-			expect(clientTypes[0]?.isAny).toBe(false);
-			expect(await program.getSemanticDiagnostics()).toHaveLength(0);
-		} finally {
-			rmSync(root, { force: true, recursive: true });
+		// ctx.t must resolve to the registered locale proxy, not collapse to `{}` (untyped).
+		const localeTypes = await getPropertyTypesBeforeDiagnostics(sourceFile, checker, 't');
+		expect(localeTypes.length).toBeGreaterThanOrEqual(1);
+		for (const localeType of localeTypes) {
+			expect(localeType.isAny).toBe(false);
+			expect(localeType.text).not.toBe('{}');
 		}
+
+		expect(await program.getSemanticDiagnostics()).toHaveLength(0);
 	});
 
 	test('ignores arbitrary client registry types not created with ParseClient', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'seyfert-invalid-client-'));
-
-		try {
-			writeInvalidClientFixture(root);
-			await using api = new API();
-
-			const commandFile = join(root, 'src', 'command.ts');
-			await using program = await api.createProgram([commandFile], {
-				esModuleInterop: true,
-				module: ModuleKind.CommonJS,
-				moduleResolution: ModuleResolutionKind.Node10,
-				noEmit: true,
-				skipLibCheck: true,
-				strict: true,
-				target: ScriptTarget.ESNext,
-				types: ['node'],
-			});
-			const diagnostics = await program.getSemanticDiagnostics();
-
-			expect(diagnostics.some(diagnostic => diagnostic.code === 2339 && diagnostic.text.includes('fake'))).toBe(true);
-		} finally {
-			rmSync(root, { force: true, recursive: true });
-		}
+		const diagnostics = await programs[1].getSemanticDiagnostics();
+		expect(diagnostics.some(diagnostic => diagnostic.code === 2339 && diagnostic.text.includes('fake'))).toBe(true);
 	});
 
-	test('keeps direct Client registry types compatible', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'seyfert-direct-client-'));
-
-		try {
-			writeDirectClientFixture(root);
-			await using api = new API();
-
-			const commandFile = join(root, 'src', 'command.ts');
-			await using program = await api.createProgram([commandFile], {
-				esModuleInterop: true,
-				module: ModuleKind.CommonJS,
-				moduleResolution: ModuleResolutionKind.Node10,
-				noEmit: true,
-				skipLibCheck: true,
-				strict: true,
-				target: ScriptTarget.ESNext,
-				types: ['node'],
-			});
-
+	test('keeps direct Client and documented ParseClient variants compatible', async () => {
+		for (const program of programs.slice(2, 7)) {
 			expect(await program.getSemanticDiagnostics()).toHaveLength(0);
-		} finally {
-			rmSync(root, { force: true, recursive: true });
 		}
 	});
 
-	test('keeps documented ParseClient variants compatible', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'seyfert-client-variants-'));
+	test('registers base middleware contexts without circular inference and keeps public completions', async () => {
+		const [commandProgram, completionsProgram] = programs.slice(7, 9);
 
-		try {
-			writeDocumentedClientVariantFixture(root);
-			await using api = new API();
+		expect((await commandProgram.getSemanticDiagnostics()).map(diagnostic => diagnostic.text)).toEqual([]);
 
-			for (const filename of ['gateway.ts', 'http.ts', 'worker.ts', 'extended.ts']) {
-				await using program = await api.createProgram([join(root, 'src', filename)], {
-					esModuleInterop: true,
-					module: ModuleKind.CommonJS,
-					moduleResolution: ModuleResolutionKind.Node10,
-					noEmit: true,
-					skipLibCheck: true,
-					strict: true,
-					target: ScriptTarget.ESNext,
-					types: ['node'],
-				});
-
-				expect(await program.getSemanticDiagnostics()).toHaveLength(0);
-			}
-		} finally {
-			rmSync(root, { force: true, recursive: true });
-		}
-	});
-
-	test.each([false, true])(
-		'registers existing middleware contexts without circular inference (guild: %s)',
-		async guild => {
-			await using api = new API();
-			await using snapshot = await createMiddlewareContextProgram(api, guild);
-			const program = snapshot.operation.createdPrograms[0];
-
-			expect((await program.getSemanticDiagnostics()).map(diagnostic => diagnostic.text)).toEqual([]);
-		},
-	);
-
-	test('keeps registered middleware completions on public configuration surfaces', async () => {
-		await using api = new API();
-		await using snapshot = await createMiddlewareContextProgram(api);
-		const project = snapshot.operation.createdPrograms[1].getProject();
-		const completionsFile = join(tmpdir(), 'seyfert-middleware-context', 'src', 'completions.ts');
+		const project = completionsProgram.getProject();
+		const completionsFile = file('mw-base/completions.ts');
 		const completionsSource = (await project.program.getSourceFile(completionsFile))!.text;
 		const languageService = project.languageService;
 		const expected = ['componentOnly', 'entryPointOnly', 'menuOnly', 'modalOnly', 'teamOnly'];
@@ -509,106 +417,9 @@ describe('command context client type', () => {
 			expect(middlewareNames, marker).toEqual(expected);
 		}
 	});
-});
 
-const writeLocaleFixture = (root: string) => {
-	mkdirSync(join(root, 'src', 'langs'), { recursive: true });
-	mkdirSync(join(root, 'node_modules'), { recursive: true });
-	symlinkSync(process.cwd(), join(root, 'node_modules', 'seyfert'), 'junction');
-
-	writeFileSync(join(root, 'src', 'index.ts'), 'export * from "./start";\n');
-	writeFileSync(join(root, 'src', 'middlewares.ts'), 'export const middlewares = {};\n');
-	writeFileSync(
-		join(root, 'src', 'langs', 'en.ts'),
-		`export default {
-	commands: {
-		ping: { content: "Pong" },
-	},
-	greeting: (name: string) => "Hi " + name,
-};
-`,
-	);
-	// Mirrors a real consumer entrypoint: a single SeyfertRegistry augmentation that registers a
-	// self-referential client AND langs, resolved through a circular module graph (index -> start,
-	// client-utils -> index, command -> client-utils). The self-referential client field is what
-	// previously made the constrained `infer L extends Record<string, any>` in DefaultLocale collapse
-	// to `{}`, leaving `ctx.t` untyped.
-	writeFileSync(
-		join(root, 'src', 'start.ts'),
-		`import { Client, type ParseClient, type ParseLocales } from "seyfert";
-import { middlewares } from "./middlewares";
-
-export let client: Client<true>;
-
-declare module "seyfert" {
-	interface SeyfertRegistry {
-		client: ParseClient<Client<true>>;
-		middlewares: typeof middlewares;
-		langs: ParseLocales<typeof import("./langs/en")["default"]>;
-	}
-}
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'client-utils.ts'),
-		`import { client } from "./index";
-
-export async function helper() {
-	await client.messages.write("123", { content: "ok" });
-}
-`,
-	);
-	writeFileSync(
-		join(root, 'src', 'command.ts'),
-		`import type { CommandContext } from "seyfert";
-import { helper } from "./client-utils";
-
-void helper;
-declare const ctx: CommandContext;
-const reply = ctx.t.commands.ping.content.get();
-const greeting = ctx.t.greeting("world").get();
-void reply;
-void greeting;
-`,
-	);
-};
-
-describe('command context locale type', () => {
-	test('keeps ctx.t typed while resolving circular consumer module augmentation', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'seyfert-context-locale-'));
-
-		try {
-			writeLocaleFixture(root);
-			await using api = new API();
-
-			const commandFile = join(root, 'src', 'command.ts');
-			await using program = await api.createProgram([commandFile], {
-				esModuleInterop: true,
-				module: ModuleKind.CommonJS,
-				moduleResolution: ModuleResolutionKind.Node10,
-				noEmit: true,
-				skipLibCheck: true,
-				strict: true,
-				target: ScriptTarget.ESNext,
-				types: ['node'],
-			});
-			const checker = program.getProject().checker;
-			const sourceFile = await program.getSourceFile(commandFile);
-
-			if (!sourceFile) throw new Error('Fixture command source was not loaded');
-
-			const localeTypes = await getPropertyTypesBeforeDiagnostics(sourceFile, checker, 't');
-
-			// ctx.t must resolve to the registered locale proxy, not collapse to `{}` (untyped).
-			expect(localeTypes.length).toBeGreaterThanOrEqual(1);
-			for (const localeType of localeTypes) {
-				expect(localeType.isAny).toBe(false);
-				expect(localeType.text).not.toBe('{}');
-			}
-			// Accessing ctx.t.commands.ping.content.get() and ctx.t.greeting(...).get() must typecheck.
-			expect(await program.getSemanticDiagnostics()).toHaveLength(0);
-		} finally {
-			rmSync(root, { force: true, recursive: true });
-		}
+	test('registers guild middleware contexts without circular inference', async () => {
+		const program = programs[9];
+		expect((await program.getSemanticDiagnostics()).map(diagnostic => diagnostic.text)).toEqual([]);
 	});
 });

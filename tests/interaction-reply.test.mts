@@ -30,12 +30,11 @@ function createInteraction(client: unknown, __reply?: __InternalReplyFunction) {
 }
 
 describe('interaction reply state', () => {
-	test.each(['reply', 'defer'] as const)(
-		'preserves allowed mention defaults and per-message overrides after %s',
-		async initialResponse => {
-			const world = mockWorld();
-			const user = world.registerUser();
+	test('preserves allowed mention defaults, explicit null, and per-message overrides after reply or defer', async () => {
+		const world = mockWorld();
+		const user = world.registerUser();
 
+		for (const initialResponse of ['reply', 'defer'] as const) {
 			@Declare({ name: 'mention-policy', description: 'Edit an interaction response' })
 			class MentionPolicyCommand extends Command {
 				async run(ctx: CommandContext) {
@@ -62,91 +61,57 @@ describe('interaction reply state', () => {
 				{ users: [user.id] },
 				{ parse: [] },
 			]);
-		},
-	);
+		}
 
-	test('preserves explicit null in nullable message edit bodies', () => {
 		const body = BaseInteraction.transformBody<{ allowed_mentions: null }>({ allowed_mentions: null }, undefined, {
 			options: { allowedMentions: { parse: [] } },
 		} as never);
-
 		expect(body.allowed_mentions).toBeNull();
 	});
 
-	test('keeps REST replies private while editOrReply waits to edit the original response', async () => {
-		const pendingReply = createDeferred<undefined>();
-		const editedMessage = { id: '100000000000000006' };
-		const reply = vi.fn(() => pendingReply.promise);
-		const editMessage = vi.fn(() => Promise.resolve(editedMessage));
-		const interaction = createInteraction({
-			options: {},
-			interactions: {
-				reply,
-				editMessage,
-			},
-		});
-
-		const initialReply = interaction.write({ content: 'initial' });
-
-		expect(reply).toHaveBeenCalledTimes(1);
-		expect(interaction.replied).toBeUndefined();
-
-		const edit = interaction.editOrReply({ content: 'edited' }, true);
-
-		await Promise.resolve();
-
-		expect(editMessage).not.toHaveBeenCalled();
-		expect(reply).toHaveBeenCalledTimes(1);
-
-		pendingReply.resolve(undefined);
-
-		await expect(initialReply).resolves.toBeUndefined();
-		await expect(edit).resolves.toBe(editedMessage);
-		expect(interaction.replied).toBe(true);
-		expect(reply).toHaveBeenCalledTimes(1);
-		expect(editMessage).toHaveBeenCalledTimes(1);
-		expect(editMessage).toHaveBeenCalledWith(
-			interaction.token,
-			'@original',
-			expect.objectContaining({ content: 'edited' }),
-		);
-	});
-
-	test('keeps constructor replies private while editOrReply waits to edit the original response', async () => {
-		const pendingReply = createDeferred<void>();
-		const editedMessage = { id: '100000000000000007' };
-		const restReply = vi.fn();
-		const editMessage = vi.fn(() => Promise.resolve(editedMessage));
-		const __reply = vi.fn(() => pendingReply.promise);
-		const interaction = createInteraction(
-			{
-				options: {},
-				interactions: {
-					reply: restReply,
-					editMessage,
+	test('keeps in-flight REST and constructor replies private while editOrReply waits to edit', async () => {
+		for (const useConstructorReply of [false, true]) {
+			const pendingReply = createDeferred<undefined>();
+			const editedMessage = { id: '100000000000000006' };
+			const restReply = vi.fn(() => pendingReply.promise);
+			const editMessage = vi.fn(() => Promise.resolve(editedMessage));
+			const __reply = useConstructorReply ? vi.fn(() => pendingReply.promise) : undefined;
+			const interaction = createInteraction(
+				{
+					options: {},
+					interactions: {
+						reply: restReply,
+						editMessage,
+					},
 				},
-			},
-			__reply,
-		);
+				__reply,
+			);
 
-		const initialReply = interaction.write({ content: 'initial' });
+			const initialReply = interaction.write({ content: 'initial' });
+			const activeReply = useConstructorReply ? __reply : restReply;
 
-		expect(__reply).toHaveBeenCalledTimes(1);
-		expect(restReply).not.toHaveBeenCalled();
-		expect(interaction.replied).toBeUndefined();
+			expect(activeReply).toHaveBeenCalledTimes(1);
+			if (useConstructorReply) expect(restReply).not.toHaveBeenCalled();
+			expect(interaction.replied).toBeUndefined();
 
-		const edit = interaction.editOrReply({ content: 'edited' }, true);
+			const edit = interaction.editOrReply({ content: 'edited' }, true);
+			await Promise.resolve();
+			expect(editMessage).not.toHaveBeenCalled();
+			expect(activeReply).toHaveBeenCalledTimes(1);
 
-		await Promise.resolve();
+			pendingReply.resolve(undefined);
 
-		expect(editMessage).not.toHaveBeenCalled();
-
-		pendingReply.resolve();
-
-		await expect(initialReply).resolves.toBeUndefined();
-		await expect(edit).resolves.toBe(editedMessage);
-		expect(interaction.replied).toBe(true);
-		expect(restReply).not.toHaveBeenCalled();
-		expect(editMessage).toHaveBeenCalledTimes(1);
+			await expect(initialReply).resolves.toBeUndefined();
+			await expect(edit).resolves.toBe(editedMessage);
+			expect(interaction.replied).toBe(true);
+			expect(activeReply).toHaveBeenCalledTimes(1);
+			if (useConstructorReply) expect(restReply).not.toHaveBeenCalled();
+			expect(editMessage).toHaveBeenCalledTimes(1);
+			expect(editMessage).toHaveBeenCalledWith(
+				interaction.token,
+				'@original',
+				expect.objectContaining({ content: 'edited' }),
+			);
+		}
 	});
 });

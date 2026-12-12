@@ -2,6 +2,7 @@ import type { CommandContext, Message } from '..';
 import {
 	type Awaitable,
 	type DeepPartial,
+	isPromiseLike,
 	lazyLoadPackage,
 	type PickPartial,
 	SeyfertError,
@@ -49,6 +50,7 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 	presenceUpdateHandler = new PresenceUpdateHandler();
 	collectors = new Collectors();
 	events = new EventHandler(this);
+	private botReadyEmitted = false;
 
 	constructor(options?: ClientOptions) {
 		super(options);
@@ -129,9 +131,14 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 		if (worker_threads?.workerData?.__USING_WATCHER__) {
 			parentPort?.on('message', (data: WatcherPayload | WatcherSendToShard) => {
 				switch (data.type) {
-					case 'PAYLOAD':
-						this.gateway.options.handlePayload(data.shardId, data.payload);
+					case 'PAYLOAD': {
+						const { shardId, payload } = data;
+						const result = this.gateway.options.handlePayload(shardId, payload);
+						// Fire-and-forget like Shard dispatch; an unobserved rejection would crash the watcher process.
+						if (isPromiseLike(result))
+							void result.then(undefined, error => this.logger.error(`Failed to handle ${payload.t}`, error));
 						break;
+					}
 					case 'SEND_TO_SHARD':
 						void this.gateway.send(data.shardId, data.payload).catch(error => {
 							this.logger.fatal('Watcher failed to send payload to shard', error);
@@ -216,7 +223,7 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 		void this.cache.withoutGuildWriteOrder(() =>
 			Promise.allSettled([
 				this.events.runEvent('RAW', this, packet, shardId, false),
-				this.collectors.run('RAW', packet, this),
+				this.events.runGatewayCollectors('RAW', packet),
 			]),
 		);
 		switch (packet.t) {
@@ -249,11 +256,12 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 				break;
 			}
 			case GatewayDispatchEvents.GuildsReady:
+			case GatewayDispatchEvents.Resumed:
 				{
+					// Claimed before awaiting listeners, so two shards that finish together cannot both emit it.
+					const botReady = this.claimBotReady(packet.t === GatewayDispatchEvents.Resumed);
 					await this.events.execute(packet, this as Client<true>, shardId);
-					if ([...this.gateway.values()].every(shard => shard.isReady)) {
-						await this.events.runEvent('BOT_READY', this, this.me, -1);
-					}
+					if (botReady) await this.events.runEvent('BOT_READY', this, this.me, -1);
 				}
 				break;
 			default:
@@ -261,6 +269,20 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 				break;
 		}
 		return packet;
+	}
+
+	/**
+	 * `botReady` runs once per process, the first time every shard is ready; a shard that re-identifies later emits
+	 * `ready` and `guildsReady` again instead. A resume re-evaluates it too, since a shard that was resuming while
+	 * the last one loaded its guilds never sends GUILDS_READY.
+	 */
+	private claimBotReady(resumed: boolean) {
+		if (this.botReadyEmitted) return false;
+		// A shard resumed from a session handed in from elsewhere has no bot user to report yet.
+		if (resumed && !this.me) return false;
+		if (![...this.gateway.values()].every(shard => shard.isReady)) return false;
+		this.botReadyEmitted = true;
+		return true;
 	}
 
 	private async handleGatewaySendPayload(

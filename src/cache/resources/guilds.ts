@@ -163,7 +163,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 					}
 					if (
 						overwritesResource &&
-						channel.permission_overwrites?.length &&
+						channel.permission_overwrites &&
 						overwritesResource.filter(channel.permission_overwrites, channel.id, id, from)
 					) {
 						direct.writeEntry(
@@ -313,7 +313,7 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 
 		for (const channel of data.channels ?? []) {
 			bulkData.push([from, 'channels', channel, channel.id, id]);
-			if (channel.permission_overwrites?.length) {
+			if (channel.permission_overwrites) {
 				bulkData.push([from, 'overwrites', channel.permission_overwrites, channel.id, id]);
 			}
 		}

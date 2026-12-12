@@ -49,8 +49,8 @@ export class AutoModerationRule extends DiscordBase<APIAutoModerationRule> {
 	static methods({ client, guildId }: MethodContext<{ guildId: string }>) {
 		return {
 			list: (): Promise<AutoModerationRuleStructure[]> => client.guilds.moderation.list(guildId),
-			create: (body: RESTPostAPIAutoModerationRuleJSONBody): Promise<AutoModerationRuleStructure> =>
-				client.guilds.moderation.create(guildId, body),
+			create: (body: RESTPostAPIAutoModerationRuleJSONBody, reason?: string): Promise<AutoModerationRuleStructure> =>
+				client.guilds.moderation.create(guildId, body, reason),
 			delete: (ruleId: string, reason?: string) => client.guilds.moderation.delete(guildId, ruleId, reason),
 			fetch: (ruleId: string): Promise<AutoModerationRuleStructure> => client.guilds.moderation.fetch(guildId, ruleId),
 			edit: (

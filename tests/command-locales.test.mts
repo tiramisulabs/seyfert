@@ -91,7 +91,7 @@ describe('CommandHandler locale diagnostics', () => {
 		expect(command.options?.[0].choices?.[1].name_localizations?.['es-ES']).toBeUndefined();
 		expect(command.groups?.admin.name).toEqual([['es-ES', 'Admin']]);
 		expect(command.groups?.admin.description).toEqual([]);
-
+		expect(warn).toHaveBeenCalledTimes(4);
 		const warnings = warn.mock.calls.map(call => call.join(' '));
 		expect(warnings).toEqual(
 			expect.arrayContaining([

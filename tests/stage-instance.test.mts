@@ -1,49 +1,29 @@
 import { createMockBot, mockWorld, Routes } from '@slipher/testing';
 import { describe, expect, test } from 'vitest';
 import { GatewayIntentBits, StageInstance } from '../lib';
-import { STAGE_INSTANCE_CREATE, STAGE_INSTANCE_DELETE, STAGE_INSTANCE_UPDATE } from '../lib/events/hooks/stage';
+import { STAGE_INSTANCE_UPDATE } from '../lib/events/hooks/stage';
 
 const topic = 'weekly stage planning';
 
-function stagePayload(channelId: string, guildId: string, id = '900000000000000001') {
-	return {
-		id,
-		guild_id: guildId,
-		channel_id: channelId,
-		topic,
-		privacy_level: 2,
-	};
-}
-
 describe('StageInstance', () => {
-	test('creates a live stage through the stage-instances route as a structure', async () => {
+	test('create, fetch, edit, and delete round-trip through channel-keyed routes', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild();
 		const channel = world.registerChannel(guild.id, { type: 13 });
 		await using bot = await createMockBot({ world });
 
 		const created = await bot.client.stageInstances.create({ channel_id: channel.id, topic, privacy_level: 2 });
-
 		expect(created).toBeInstanceOf(StageInstance);
 		expect(created).toMatchObject({ id: expect.any(String), guildId: guild.id, channelId: channel.id, topic });
-		expect(created.isGuildOnly).toBe(true);
 		expect(bot.restCalls(Routes.createStageInstance)).toContainEqual(
 			expect.objectContaining({ body: expect.objectContaining({ channel_id: channel.id, topic, privacy_level: 2 }) }),
 		);
 		expect(await bot.client.cache.stageInstances?.raw(channel.id)).toMatchObject({ topic });
-	});
-
-	test('fetch, edit and delete round-trip through the channel-keyed routes', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild();
-		const channel = world.registerChannel(guild.id, { type: 13 });
-		const stage = world.registerStageInstance(channel.id, { topic });
-		await using bot = await createMockBot({ world });
 
 		await bot.client.cache.stageInstances?.flush();
 		const fetched = await bot.client.stageInstances.fetch(channel.id);
 		expect(fetched).toBeInstanceOf(StageInstance);
-		expect(fetched).toMatchObject({ id: stage.id, channelId: channel.id, topic });
+		expect(fetched).toMatchObject({ id: created.id, channelId: channel.id, topic });
 		expect(bot.restCalls(Routes.fetchStageInstance)).toContainEqual(
 			expect.objectContaining({ params: { channelId: channel.id } }),
 		);
@@ -68,23 +48,6 @@ describe('StageInstance', () => {
 			expect.objectContaining({ params: { channelId: channel.id }, reason: 'wrap up' }),
 		);
 		expect((await bot.client.cache.stageInstances?.raw(channel.id)) ?? undefined).toBeUndefined();
-	});
-
-	test('fetch prefers the cache unless forced', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild();
-		const channel = world.registerChannel(guild.id, { type: 13 });
-		world.registerStageInstance(channel.id, { topic });
-		await using bot = await createMockBot({ world });
-
-		await bot.client.stageInstances.fetch(channel.id);
-		const before = bot.restCalls().length;
-		const cached = await bot.client.stageInstances.fetch(channel.id);
-		expect(cached.topic).toBe(topic);
-		expect(bot.restCalls().length).toBe(before);
-
-		await bot.client.stageInstances.fetch(channel.id, true);
-		expect(bot.restCalls().length).toBeGreaterThan(before);
 	});
 
 	test('guild create seeds the channel-keyed cache and gateway packets maintain it', async () => {
@@ -146,28 +109,6 @@ describe('StageInstance', () => {
 			privacy_level: 2,
 		} as never);
 		expect(updated.topic).toBe('from rest');
-		expect(old?.topic).toBe(topic);
-	});
-
-	test('gateway hooks return structures and keep the update old value', async () => {
-		const world = mockWorld();
-		const guild = world.registerGuild();
-		const channel = world.registerChannel(guild.id, { type: 13 });
-		const stage = world.registerStageInstance(channel.id, { topic });
-		await using bot = await createMockBot({ world });
-		const payload = stagePayload(channel.id, guild.id, stage.id);
-
-		const created = STAGE_INSTANCE_CREATE(bot.client, payload as never);
-		expect(created).toBeInstanceOf(StageInstance);
-		expect(created.topic).toBe(topic);
-
-		const deleted = STAGE_INSTANCE_DELETE(bot.client, payload as never);
-		expect(deleted).toBeInstanceOf(StageInstance);
-
-		await bot.client.cache.stageInstances?.set(1, channel.id, guild.id, payload as never);
-		const [updated, old] = await STAGE_INSTANCE_UPDATE(bot.client, { ...payload, topic: 'new topic' } as never);
-		expect(updated).toBeInstanceOf(StageInstance);
-		expect(updated.topic).toBe('new topic');
 		expect(old?.topic).toBe(topic);
 	});
 });

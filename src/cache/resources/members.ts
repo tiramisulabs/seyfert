@@ -73,12 +73,15 @@ export class Members extends GuildBasedResource<any, APIGuildMember> {
 	}
 
 	override get(id: string, guild: string): ReturnCache<GuildMemberStructure | undefined> {
-		return mapRead(super.get(id, guild), member => {
-			if (!member) return undefined;
-			return mapRead(this.client.cache.users?.raw(id), user =>
-				user ? Transformers.GuildMember(this.client, member, user, guild) : undefined,
-			);
-		});
+		// Start both reads before the gateway hook yields to this packet's cache write.
+		const member = super.get(id, guild);
+		if (!member) return undefined;
+		const user = this.client.cache.users?.raw(id);
+		return mapRead(
+			member instanceof Promise || user instanceof Promise ? Promise.all([member, user]) : ([member, user] as const),
+			([rawMember, rawUser]) =>
+				rawMember && rawUser ? Transformers.GuildMember(this.client, rawMember, rawUser, guild) : undefined,
+		);
 	}
 
 	raw(id: string, guild: string): ReturnCache<APIGuildMember | undefined> {

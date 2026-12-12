@@ -25,7 +25,7 @@ describe('computed permission endpoints', () => {
 		expect(rolePermissions.bits).toBe(viewAndSend);
 	});
 
-	test('channel member and role permissions forward implicit masking', async () => {
+	test('channel member and role permissions forward implicit masking and decode bitfields', async () => {
 		const world = mockWorld();
 		const guild = world.registerGuild();
 		const channel = world.registerChannel(guild.id);
