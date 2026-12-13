@@ -298,28 +298,24 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 	}
 }
 
-type ClientPluginsOf<TPluginsOrReady extends readonly AnySeyfertPlugin[] | boolean> =
-	TPluginsOrReady extends readonly AnySeyfertPlugin[] ? TPluginsOrReady : RegisteredPlugins;
 type ClientReadyOf<
 	TPluginsOrReady extends readonly AnySeyfertPlugin[] | boolean,
 	Ready extends boolean,
 > = TPluginsOrReady extends boolean ? TPluginsOrReady : Ready;
-type ClientAmbientExtensionOf<TPluginsOrReady extends readonly AnySeyfertPlugin[] | boolean> =
-	TPluginsOrReady extends readonly AnySeyfertPlugin[] ? {} : RegisteredPluginExtension;
+type ClientPluginExtensionOf<TPluginsOrReady extends readonly AnySeyfertPlugin[] | boolean> = [
+	TPluginsOrReady,
+] extends [readonly AnySeyfertPlugin[]]
+	? ExtendOf<TPluginsOrReady>
+	: RegisteredPluginExtension;
 type ClientOptionsOf<TPluginsOrReady extends readonly AnySeyfertPlugin[] | boolean> =
 	TPluginsOrReady extends readonly AnySeyfertPlugin[]
 		? ClientOptions<TPluginsOrReady>
 		: ClientOptions<RegisteredPlugins>;
-type Materialize<T> = {
-	[K in keyof T]: T[K];
-};
 
 export type Client<
 	TPluginsOrReady extends readonly AnySeyfertPlugin[] | boolean = RegisteredPlugins,
 	Ready extends boolean = boolean,
-> = ClientBase<ClientReadyOf<TPluginsOrReady, Ready>> &
-	ClientAmbientExtensionOf<TPluginsOrReady> &
-	Materialize<ExtendOf<ClientPluginsOf<TPluginsOrReady>>>;
+> = ClientBase<ClientReadyOf<TPluginsOrReady, Ready>> & ClientPluginExtensionOf<TPluginsOrReady>;
 
 type ClientBaseStatics = Omit<typeof ClientBase, 'prototype'>;
 
