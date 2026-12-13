@@ -320,6 +320,185 @@ ctx.client.messages.write("123", { content: "ok" });
 `,
 			...middlewareFiles(false),
 			...middlewareFiles(true),
+			// Mirrors plugins like `@slipher/queues` whose client/ctx extension references `UsingClient`
+			// alongside a `createPlugin`-shaped sibling plugin.
+			'plugins-cycle/external.d.ts': `import type { SeyfertPlugin, UsingClient } from "seyfert";
+
+type QueueLifecycleArgs<TClient extends object | undefined> = undefined extends TClient
+	? [client?: TClient]
+	: [client: TClient];
+
+export declare class QueuesRegistry<TClient extends object | undefined = object | undefined> {
+	setup(...args: QueueLifecycleArgs<TClient>): Promise<void>;
+	get(name: "testJob"): { add(data: { id: string }): Promise<void> };
+}
+
+export interface QueuesPlugin
+	extends SeyfertPlugin<{ queues: QueuesRegistry<UsingClient> }, { queues: QueuesRegistry<UsingClient> }> {
+	name: "@slipher/queues";
+	registry: QueuesRegistry<UsingClient>;
+}
+
+export declare function queues(): QueuesPlugin;
+`,
+			'plugins-cycle/default.ts': `import {
+	Client,
+	createPlugin,
+	definePlugins,
+	type CommandContext,
+	type ParseClient,
+	type UsingClient,
+} from "seyfert";
+import { queues } from "./external";
+
+const sibling = createPlugin({
+	name: "sibling",
+	client: { sibling: () => ({ tag: "ok" as const }) },
+	ctx: { sibling: () => ({ tag: "ok" as const }) },
+});
+const plugins = definePlugins(queues(), sibling);
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<Client>;
+		plugins: typeof plugins;
+	}
+}
+
+declare function consume(client: UsingClient): void;
+const bot = new Client({ plugins });
+consume(bot);
+
+declare const ctx: CommandContext;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+type AssertFalse<T extends false> = T;
+type ClientNotAny = AssertFalse<IsAny<UsingClient>>;
+type QueuesNotAny = AssertFalse<IsAny<UsingClient["queues"]>>;
+type SiblingNotAny = AssertFalse<IsAny<UsingClient["sibling"]>>;
+ctx.client.queues.get("testJob").add({ id: "job-1" });
+// @ts-expect-error queue job payload keeps its string id requirement.
+ctx.client.queues.get("testJob").add({ id: 123 });
+ctx.queues.get("testJob").add({ id: "job-2" });
+const tag: "ok" = ctx.client.sibling.tag;
+ctx.client.gateway.values();
+void tag;
+`,
+			'plugins-cycle/ready.ts': `import { Client, createPlugin, definePlugins, type CommandContext, type ParseClient, type UsingClient } from "seyfert";
+import { queues } from "./external";
+
+const sibling = createPlugin({
+	name: "sibling",
+	client: { sibling: () => ({ tag: "ok" as const }) },
+});
+const plugins = definePlugins(queues(), sibling);
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<Client<true>>;
+		plugins: typeof plugins;
+	}
+}
+
+declare const c: UsingClient;
+declare const ctx: CommandContext;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+type AssertFalse<T extends false> = T;
+type ClientNotAny = AssertFalse<IsAny<UsingClient>>;
+type QueuesNotAny = AssertFalse<IsAny<UsingClient["queues"]>>;
+const appId: string = c.applicationId;
+c.queues.get("testJob").add({ id: appId });
+// @ts-expect-error queue job payload keeps its string id requirement.
+c.queues.get("testJob").add({ id: 123 });
+const tag: "ok" = ctx.client.sibling.tag;
+void tag;
+`,
+			'plugins-cycle/extended.ts': `import { Client, createPlugin, definePlugins, type ParseClient, type UsingClient } from "seyfert";
+import { queues } from "./external";
+
+const sibling = createPlugin({
+	name: "sibling",
+	client: { sibling: () => ({ tag: "ok" as const }) },
+});
+const plugins = definePlugins(queues(), sibling);
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: { custom: number } & ParseClient<Client>;
+		plugins: typeof plugins;
+	}
+}
+
+declare const c: UsingClient;
+const custom: number = c.custom;
+c.queues.get("testJob").add({ id: "job-3" });
+// @ts-expect-error queue job payload keeps its string id requirement.
+c.queues.get("testJob").add({ id: 123 });
+const tag: "ok" = c.sibling.tag;
+void custom;
+void tag;
+`,
+			'plugins-cycle/explicit.ts': `import { Client, createPlugin, definePlugins, type ParseClient, type UsingClient } from "seyfert";
+import { queues } from "./external";
+
+const sibling = createPlugin({
+	name: "sibling",
+	client: { sibling: () => ({ tag: "ok" as const }) },
+});
+const plugins = definePlugins(queues(), sibling);
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<Client<typeof plugins>>;
+		plugins: typeof plugins;
+	}
+}
+
+declare const c: UsingClient;
+c.queues.get("testJob").add({ id: "job-4" });
+// @ts-expect-error queue job payload keeps its string id requirement.
+c.queues.get("testJob").add({ id: 123 });
+const tag: "ok" = c.sibling.tag;
+void tag;
+`,
+			'plugins-cycle/context.ts': `import {
+	Client,
+	createPlugin,
+	definePlugins,
+	type CommandContext,
+	type ParseClient,
+	type SeyfertPlugin,
+	type UsingClient,
+} from "seyfert";
+
+interface ContextCyclePlugin
+	extends SeyfertPlugin<{ helper: (client: UsingClient) => void }, { runWithCtx: (ctx: CommandContext) => void }> {
+	name: "context-cycle";
+}
+declare function contextCycle(): ContextCyclePlugin;
+
+const sibling = createPlugin({
+	name: "sibling",
+	client: { sibling: () => ({ tag: "ok" as const }) },
+	ctx: { tag: () => "ok" as const },
+});
+const plugins = definePlugins(contextCycle(), sibling);
+
+declare module "seyfert" {
+	interface SeyfertRegistry {
+		client: ParseClient<Client<true>>;
+		plugins: typeof plugins;
+	}
+}
+
+declare const ctx: CommandContext;
+type IsAny<T> = 0 extends 1 & T ? true : false;
+type AssertFalse<T extends false> = T;
+type CtxNotAny = AssertFalse<IsAny<typeof ctx.runWithCtx>>;
+ctx.runWithCtx(ctx);
+ctx.client.helper(ctx.client);
+const tag: "ok" = ctx.tag;
+void tag;
+`,
 		};
 
 		const entries = [
@@ -334,6 +513,11 @@ ctx.client.messages.write("123", { content: "ok" });
 			'mw-base/completions.ts',
 			'mw-guild/command.ts',
 			'circular/locale.ts',
+			'plugins-cycle/default.ts',
+			'plugins-cycle/ready.ts',
+			'plugins-cycle/extended.ts',
+			'plugins-cycle/explicit.ts',
+			'plugins-cycle/context.ts',
 		];
 
 		sharedSnapshot = await api.createSnapshot({
@@ -421,5 +605,35 @@ ctx.client.messages.write("123", { content: "ok" });
 	test('registers guild middleware contexts without circular inference', async () => {
 		const program = programs[9];
 		expect((await program.getSemanticDiagnostics()).map(diagnostic => diagnostic.text)).toEqual([]);
+	});
+
+	test('resolves plugins referencing UsingClient or CommandContext without TS2615 cycles', async () => {
+		const cycleEntries = [
+			'plugins-cycle/default.ts',
+			'plugins-cycle/ready.ts',
+			'plugins-cycle/extended.ts',
+			'plugins-cycle/explicit.ts',
+			'plugins-cycle/context.ts',
+		];
+		for (const [index, entry] of cycleEntries.entries()) {
+			const program = programs[11 + index];
+			expect(
+				(await program.getSemanticDiagnostics()).map(diagnostic => diagnostic.text),
+				entry,
+			).toEqual([]);
+		}
+
+		const defaultProgram = programs[11];
+		const defaultSource = await defaultProgram.getSourceFile(file('plugins-cycle/default.ts'));
+		if (!defaultSource) throw new Error('Fixture default plugin cycle source was not loaded');
+		const clientTypes = await getPropertyTypesBeforeDiagnostics(
+			defaultSource,
+			defaultProgram.getProject().checker,
+			'client',
+		);
+		expect(clientTypes.length).toBeGreaterThanOrEqual(1);
+		for (const clientType of clientTypes) {
+			expect(clientType.isAny).toBe(false);
+		}
 	});
 });
