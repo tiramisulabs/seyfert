@@ -4,6 +4,7 @@ import type {
 	APIUnfurledMediaItem,
 	ApiHandler,
 	ApiHandlerOptions,
+	ApplicationEmojiStructure,
 	AttachmentFlags,
 	AuditLogEvent,
 	CacheListOptions,
@@ -63,6 +64,14 @@ declare const client: Client;
 declare function expectType<T>(value: T): void;
 
 expectType<Promise<GuildOnboardingStructure>>(client.guilds.onboarding.fetch('guild-id'));
+
+// Application emojis live under client.emojis.application and take no guild ID or audit log reason.
+expectType<Promise<ApplicationEmojiStructure[]>>(client.emojis.application.list(true));
+expectType<Promise<ApplicationEmojiStructure>>(client.emojis.application.fetch('emoji-id', true));
+expectType<Promise<ApplicationEmojiStructure>>(client.emojis.application.edit('emoji-id', { name: 'emoji' }));
+expectType<Promise<void>>(client.emojis.application.delete('emoji-id'));
+// @ts-expect-error Application emoji edits are not audit logged.
+void client.emojis.application.edit('emoji-id', { name: 'emoji' }, 'reason');
 expectType<Promise<GuildWelcomeScreenStructure>>(client.guilds.welcome.fetch('guild-id'));
 expectType<Promise<RESTGetAPIAuditLogResult>>(client.guilds.audit.fetch('guild-id', { limit: 50 }));
 expectType<Promise<RESTGetAPIAuditLogResult>>(client.guilds.audit.fetch('guild-id', { user_id: 'user-id' }));
