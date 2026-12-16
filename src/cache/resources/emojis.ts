@@ -27,7 +27,7 @@ export class Emojis extends GuildRelatedResource<any, APIEmoji | APIApplicationE
 		return mapRead(super.get(id), buildEmoji, this.client);
 	}
 
-	raw(id: string): ReturnCache<APIEmoji | undefined> {
+	raw(id: string): ReturnCache<CachedEmoji | undefined> {
 		return super.get(id);
 	}
 
