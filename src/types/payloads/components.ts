@@ -96,6 +96,22 @@ export enum ComponentType {
 	 * Single checkbox for yes/no choice
 	 */
 	Checkbox,
+	/**
+	 * Expandable group of components
+	 */
+	Collapsible,
+	/**
+	 * Button that opens a menu of additional actions
+	 */
+	OverflowMenu,
+	/**
+	 * Action item inside an Overflow Menu
+	 */
+	MenuActionItem,
+	/**
+	 * Color selection input
+	 */
+	ColorPicker = 28,
 }
 
 /**
@@ -466,7 +482,7 @@ export type APIActionRowComponentTypes = APIMessageActionRowComponent | APIModal
 /**
  * https://docs.discord.com/developers/interactions/message-components#message-components
  */
-export type APIMessageActionRowComponent = APIButtonComponent | APISelectMenuComponent;
+export type APIMessageActionRowComponent = APIButtonComponent | APISelectMenuComponent | APIOverflowMenuComponent;
 
 export type APIComponents =
 	| APIFileUploadComponent
@@ -478,7 +494,11 @@ export type APIComponents =
 	| APILabelComponent
 	| APIRadioGroupComponent
 	| APICheckboxGroupComponent
-	| APICheckboxComponent;
+	| APICheckboxComponent
+	| APICollapsibleComponent
+	| APIOverflowMenuComponent
+	| APIMenuActionItemComponent
+	| APIColorPickerComponent;
 
 // Modal components
 export type APIModalActionRowComponent = APITextInputComponent;
@@ -493,8 +513,8 @@ export interface APISectionComponent extends APIBaseComponent<ComponentType.Sect
 	id?: number;
 	/**	One to three text components */
 	components: APITextDisplayComponent[];
-	/** A thumbnail or a button component, with a future possibility of adding more compatible components */
-	accessory: APIButtonComponent | APIThumbnailComponent;
+	/** A button, thumbnail, or overflow menu component */
+	accessory: APIButtonComponent | APIThumbnailComponent | APIOverflowMenuComponent;
 }
 
 /**
@@ -525,6 +545,21 @@ export interface APIThumbnailComponent extends APIBaseComponent<ComponentType.Th
 	description?: string;
 	/** Whether the thumbnail should be a spoiler (or blurred out). Defaults to false */
 	spoiler?: boolean;
+	/** How large the thumbnail displays. Defaults to {@link ThumbnailSize.LargeResponsive} */
+	size?: ThumbnailSize;
+}
+
+/**
+ * https://docs.discord.com/developers/components/reference#thumbnail-thumbnail-sizes
+ *
+ * Responsive sizes switch to a smaller size when the message has less room to display, such as on mobile.
+ */
+export enum ThumbnailSize {
+	LargeResponsive,
+	Large,
+	MediumResponsive,
+	Medium,
+	Small,
 }
 
 /**
@@ -592,7 +627,8 @@ export type APIContainerComponents =
 	| APIMediaGalleryComponent
 	| APIFileComponent
 	| APISeparatorComponent
-	| APIThumbnailComponent;
+	| APIThumbnailComponent
+	| APICollapsibleComponent;
 
 /**
  * https://docs.discord.com/developers/components/reference#container
@@ -600,7 +636,7 @@ export type APIContainerComponents =
 export interface APIContainerComponent extends APIBaseComponent<ComponentType.Container> {
 	/** Optional identifier for component */
 	id?: number;
-	/** Up to 10 components of the type action row, text display, section, media gallery, separator, or file */
+	/** Child components: action rows, text displays, sections, media galleries, separators, files, or collapsibles */
 	components: APIContainerComponents[];
 	/** Color for the accent on the container as RGB from 0x000000 to 0xFFFFFF */
 	accent_color?: number;
@@ -614,7 +650,8 @@ export type APILabelComponents =
 	| APIFileUploadComponent
 	| APIRadioGroupComponent
 	| APICheckboxGroupComponent
-	| APICheckboxComponent;
+	| APICheckboxComponent
+	| APIColorPickerComponent;
 
 /**
  * https://docs.discord.com/developers/components/reference#label
@@ -726,6 +763,127 @@ export interface APICheckboxComponent extends APIBaseComponent<ComponentType.Che
 }
 
 /**
+ * https://docs.discord.com/developers/components/reference#collapsible-collapsible-item-child-components
+ */
+export type APICollapsibleItemComponents =
+	| APIActionRowComponent<APIMessageActionRowComponent>
+	| APISectionComponent
+	| APITextDisplayComponent
+	| APIMediaGalleryComponent
+	| APIFileComponent
+	| APISeparatorComponent;
+
+/**
+ * https://docs.discord.com/developers/components/reference#collapsible-collapsible-item-structure
+ */
+export interface APICollapsibleItem {
+	/** Text displayed for the item; 1-100 characters, plain text */
+	label: string;
+	/** Text displayed below the label; 1-100 characters, plain text */
+	description?: string;
+	/** Whether the item is expanded when the message is first displayed (defaults to false) */
+	expanded?: boolean;
+	/** Components shown when the item is expanded; at least 1 */
+	components: APICollapsibleItemComponents[];
+}
+
+/**
+ * https://docs.discord.com/developers/components/reference#collapsible
+ *
+ * Available in messages at the top level or inside a Container, but not inside another Collapsible.
+ * Expanding or collapsing an item happens on the user's client and does not send an interaction.
+ */
+export interface APICollapsibleComponent extends APIBaseComponent<ComponentType.Collapsible> {
+	/** Optional identifier for component */
+	id?: number;
+	/** 1 to 10 collapsible items */
+	items: APICollapsibleItem[];
+}
+
+/**
+ * https://docs.discord.com/developers/components/reference#menu-action-item-menu-action-item-styles
+ */
+export enum MenuActionItemStyle {
+	/** A standard action; requires `custom_id` */
+	Default = 1,
+	/** An action with irreversible consequences; requires `custom_id` */
+	Danger,
+	/** Navigates to a URL without sending an interaction; requires `url` */
+	Link,
+}
+
+/**
+ * https://docs.discord.com/developers/components/reference#menu-action-item-menu-action-item-structure
+ */
+export interface APIMenuActionItemComponentBase<Style extends MenuActionItemStyle>
+	extends APIBaseComponent<ComponentType.MenuActionItem> {
+	/** Optional identifier for component */
+	id?: number;
+	/** Text that appears on the item; 1-80 characters */
+	label: string;
+	/** Text that appears below the label; 1-100 characters */
+	description?: string;
+	/** The style of the item */
+	style?: Style;
+	/** The emoji displayed with the item */
+	emoji?: APIMessageComponentEmoji;
+	/** Whether the item is disabled (defaults to false) */
+	disabled?: boolean;
+}
+
+export interface APIMenuActionItemComponentWithCustomId
+	extends APIMenuActionItemComponentBase<MenuActionItemStyle.Default | MenuActionItemStyle.Danger> {
+	/** Developer-defined identifier sent in the interaction when clicked; 1-100 characters */
+	custom_id: string;
+}
+
+export interface APIMenuActionItemComponentWithURL extends APIMenuActionItemComponentBase<MenuActionItemStyle.Link> {
+	style: MenuActionItemStyle.Link;
+	/** URL opened when clicked; max 512 characters */
+	url: string;
+}
+
+export type APIMenuActionItemComponent = APIMenuActionItemComponentWithCustomId | APIMenuActionItemComponentWithURL;
+
+/**
+ * https://docs.discord.com/developers/components/reference#overflow-menu-overflow-menu-group-structure
+ */
+export interface APIOverflowMenuGroup {
+	/** Header text displayed above the group; 1-80 characters */
+	label?: string;
+	/** 1 to 8 Menu Action Items */
+	components: APIMenuActionItemComponent[];
+}
+
+/**
+ * https://docs.discord.com/developers/components/reference#overflow-menu
+ *
+ * Available in messages inside an Action Row (with Buttons and other Overflow Menus) or as a Section accessory.
+ */
+export interface APIOverflowMenuComponent extends APIBaseComponent<ComponentType.OverflowMenu> {
+	/** Optional identifier for component */
+	id?: number;
+	/** 1 to 8 groups; max 8 Menu Action Items across all groups */
+	groups: APIOverflowMenuGroup[];
+}
+
+/**
+ * https://docs.discord.com/developers/components/reference#color-picker
+ *
+ * Available in modals inside a Label. Colors are RGB integers from 0x000000 to 0xFFFFFF.
+ */
+export interface APIColorPickerComponent extends APIBaseComponent<ComponentType.ColorPicker> {
+	/** Optional identifier for component */
+	id?: number;
+	/** Developer-defined identifier for the input; 1-100 characters */
+	custom_id: string;
+	/** Whether a color is required to submit the modal (defaults to true) */
+	required?: boolean;
+	/** Color pre-selected when the modal opens, from 0x000000 to 0xFFFFFF */
+	default?: number;
+}
+
+/**
  * https://docs.discord.com/developers/components/reference#unfurled-media-item-structure
  *
  * Only `url` is set by apps; every other field is filled in by Discord on received components.
@@ -802,4 +960,5 @@ export type APITopLevelComponent =
 	| APISectionComponent
 	| APISeparatorComponent
 	| APITextDisplayComponent
-	| APILabelComponent;
+	| APILabelComponent
+	| APICollapsibleComponent;

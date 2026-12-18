@@ -3,11 +3,13 @@ import { MessageActionRowComponent } from './ActionRow';
 import { BaseComponent } from './BaseComponent';
 import { ButtonComponent, LinkButtonComponent, SKUButtonComponent } from './ButtonComponent';
 import { ChannelSelectMenuComponent } from './ChannelSelectMenuComponent';
+import { CollapsibleComponent } from './Collapsible';
 import { ContainerComponent } from './Container';
 import { FileComponent } from './File';
 import { LabelComponent } from './LabelComponent';
 import { MediaGalleryComponent } from './MediaGallery';
 import { MentionableSelectMenuComponent } from './MentionableSelectMenuComponent';
+import { MenuActionItemComponent, OverflowMenuComponent } from './OverflowMenu';
 import { RoleSelectMenuComponent } from './RoleSelectMenuComponent';
 import { SectionComponent } from './Section';
 import { SeparatorComponent } from './Separator';
@@ -26,6 +28,7 @@ export type MessageComponents =
 	| StringSelectMenuComponent
 	| ChannelSelectMenuComponent
 	| MentionableSelectMenuComponent
+	| OverflowMenuComponent
 	| TextInputComponent;
 
 export type ActionRowMessageComponents = Exclude<MessageComponents, TextInputComponent>;
@@ -47,6 +50,7 @@ export type TopLevelComponents =
 	| ContainerComponent
 	| FileComponent
 	| MediaGalleryComponent
+	| CollapsibleComponent
 	| BaseComponent<APITopLevelComponent['type']>;
 
 export type ContainerComponents =
@@ -55,7 +59,10 @@ export type ContainerComponents =
 	| MediaGalleryComponent
 	| SectionComponent
 	| SeparatorComponent
-	| FileComponent;
+	| FileComponent
+	| CollapsibleComponent;
+
+export type CollapsibleItemComponents = Exclude<ContainerComponents, CollapsibleComponent>;
 
 /**
  * Return a new component instance based on the component type.
@@ -104,6 +111,12 @@ export function componentFactory(component: APIComponents): AllComponents {
 			return new TextInputComponent(component);
 		case ComponentType.Label:
 			return new LabelComponent(component);
+		case ComponentType.Collapsible:
+			return new CollapsibleComponent(component);
+		case ComponentType.OverflowMenu:
+			return new OverflowMenuComponent(component);
+		case ComponentType.MenuActionItem:
+			return new MenuActionItemComponent(component);
 		default:
 			return new BaseComponent<ComponentType>(component);
 	}

@@ -7,12 +7,16 @@ import type { ActionRow } from './ActionRow';
 import type { Button } from './Button';
 import type { Checkbox } from './Checkbox';
 import type { CheckboxGroup } from './CheckboxGroup';
+import type { Collapsible } from './Collapsible';
+import type { ColorPicker } from './ColorPicker';
 import type { Container } from './Container';
 import type { File } from './File';
 import type { FileUpload } from './FileUpload';
 import type { Label } from './Label';
 import type { MediaGallery } from './MediaGallery';
+import type { MenuActionItem } from './MenuActionItem';
 import type { TextInput } from './Modal';
+import type { OverflowMenu } from './OverflowMenu';
 import type { RadioGroup } from './RadioGroup';
 import type { Section } from './Section';
 import type { BuilderSelectMenus } from './SelectMenu';
@@ -44,13 +48,13 @@ export type ButtonID = Omit<Button, 'setURL'>;
 
 export type MessageBuilderComponents = Exclude<TopLevelBuilders, Label>;
 export type ModalBuilderComponents = Label | TextDisplay;
-export type ActionBuilderComponents = Button | BuilderSelectMenus;
+export type ActionBuilderComponents = Button | BuilderSelectMenus | OverflowMenu;
 
 export type BuilderComponents =
 	| ActionRow
 	| BuilderSelectMenus
 	| Button
-	| Section<Button | Thumbnail>
+	| Section<Button | Thumbnail | OverflowMenu>
 	| Thumbnail
 	| TextDisplay
 	| Container
@@ -62,9 +66,16 @@ export type BuilderComponents =
 	| FileUpload
 	| RadioGroup
 	| Checkbox
-	| CheckboxGroup;
+	| CheckboxGroup
+	| Collapsible
+	| OverflowMenu
+	| MenuActionItem
+	| ColorPicker;
 
-export type TopLevelBuilders = Exclude<BuilderComponents, Thumbnail | TextInput | Button | BuilderSelectMenus>;
+export type TopLevelBuilders = Exclude<
+	BuilderComponents,
+	Thumbnail | TextInput | Button | BuilderSelectMenus | OverflowMenu | MenuActionItem | ColorPicker
+>;
 
 export type FixedComponents<T = Button> = T extends Button ? ButtonLink | ButtonID : T;
 export interface ListenerOptions {

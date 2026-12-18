@@ -17,4 +17,8 @@ export class ThumbnailComponent extends BaseComponent<ComponentType.Thumbnail> {
 	get spoiler() {
 		return this.data.spoiler;
 	}
+
+	get size() {
+		return this.data.size;
+	}
 }

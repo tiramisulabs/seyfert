@@ -2,6 +2,8 @@ import {
 	type ActionRow,
 	type Button,
 	type ChannelSelectMenu,
+	type Collapsible,
+	type ColorPicker,
 	type Container,
 	type File,
 	type FileUpload,
@@ -9,6 +11,8 @@ import {
 	type Label,
 	type MediaGallery,
 	type MentionableSelectMenu,
+	type MenuActionItem,
+	type OverflowMenu,
 	type RadioGroup,
 	type RoleSelectMenu,
 	type Section,
@@ -28,12 +32,16 @@ import type {
 	APIChannelSelectComponent,
 	APICheckboxComponent,
 	APICheckboxGroupComponent,
+	APICollapsibleComponent,
+	APIColorPickerComponent,
 	APIContainerComponent,
 	APIFileComponent,
 	APIFileUploadComponent,
 	APILabelComponent,
 	APIMediaGalleryComponent,
 	APIMentionableSelectComponent,
+	APIMenuActionItemComponent,
+	APIOverflowMenuComponent,
 	APIRadioGroupComponent,
 	APIRoleSelectComponent,
 	APISectionComponent,
@@ -82,6 +90,10 @@ export interface APIComponentsMap {
 	[ComponentType.RadioGroup]: APIRadioGroupComponent;
 	[ComponentType.CheckboxGroup]: APICheckboxGroupComponent;
 	[ComponentType.Checkbox]: APICheckboxComponent;
+	[ComponentType.Collapsible]: APICollapsibleComponent;
+	[ComponentType.OverflowMenu]: APIOverflowMenuComponent;
+	[ComponentType.MenuActionItem]: APIMenuActionItemComponent;
+	[ComponentType.ColorPicker]: APIColorPickerComponent;
 }
 
 export interface BuilderComponentsMap {
@@ -105,4 +117,8 @@ export interface BuilderComponentsMap {
 	[ComponentType.RadioGroup]: RadioGroup;
 	[ComponentType.CheckboxGroup]: CheckboxGroup;
 	[ComponentType.Checkbox]: Checkbox;
+	[ComponentType.Collapsible]: Collapsible;
+	[ComponentType.OverflowMenu]: OverflowMenu;
+	[ComponentType.MenuActionItem]: MenuActionItem;
+	[ComponentType.ColorPicker]: ColorPicker;
 }

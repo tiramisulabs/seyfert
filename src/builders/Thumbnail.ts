@@ -1,4 +1,4 @@
-import { ComponentType, type RESTAPIThumbnailComponent } from '../types';
+import { ComponentType, type RESTAPIThumbnailComponent, type ThumbnailSize } from '../types';
 import { BaseComponentBuilder } from './Base';
 
 /**
@@ -47,6 +47,16 @@ export class Thumbnail extends BaseComponentBuilder<RESTAPIThumbnailComponent> {
 	 */
 	setId(id: number) {
 		this.data.id = id;
+		return this;
+	}
+
+	/**
+	 * Sets how large the thumbnail displays.
+	 * @param size The thumbnail size. Responsive sizes shrink on narrower layouts, such as mobile.
+	 * @returns The updated Thumbnail instance.
+	 */
+	setSize(size: ThumbnailSize | undefined) {
+		this.data.size = size;
 		return this;
 	}
 

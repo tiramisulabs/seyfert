@@ -2,6 +2,7 @@ import { createValidationMetadata, SeyfertError } from '../common';
 import { type APILabelComponent, ComponentType } from '../types';
 import { type Checkbox, type CheckboxGroup, fromComponent, type RadioGroup } from '.';
 import { BaseComponentBuilder } from './Base';
+import type { ColorPicker } from './ColorPicker';
 import type { FileUpload } from './FileUpload';
 import type { TextInput } from './Modal';
 import type { BuilderSelectMenus } from './SelectMenu';
@@ -12,7 +13,8 @@ export type LabelBuilderComponents =
 	| FileUpload
 	| Checkbox
 	| CheckboxGroup
-	| RadioGroup;
+	| RadioGroup
+	| ColorPicker;
 
 export class Label extends BaseComponentBuilder<APILabelComponent> {
 	constructor({ component, ...data }: Partial<APILabelComponent> = {}) {

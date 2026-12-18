@@ -44,6 +44,10 @@ export class BaseContext {
 		return false;
 	}
 
+	isMenuActionItem(): this is ComponentContext<'MenuActionItem'> {
+		return false;
+	}
+
 	isChannelSelectMenu(): this is ComponentContext<'ChannelSelect'> {
 		return false;
 	}

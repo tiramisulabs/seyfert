@@ -41,7 +41,10 @@ export type APIMessageComponentSelectMenuInteraction = APIBaseInteraction<
 		>
 	>;
 
-export type APIMessageComponentInteractionData = APIMessageButtonInteractionData | APIMessageSelectMenuInteractionData;
+export type APIMessageComponentInteractionData =
+	| APIMessageButtonInteractionData
+	| APIMessageMenuActionItemInteractionData
+	| APIMessageSelectMenuInteractionData;
 
 export interface APIMessageComponentBaseInteractionData<CType extends ComponentType> {
 	/**
@@ -55,6 +58,12 @@ export interface APIMessageComponentBaseInteractionData<CType extends ComponentT
 }
 
 export type APIMessageButtonInteractionData = APIMessageComponentBaseInteractionData<ComponentType.Button>;
+
+/**
+ * https://docs.discord.com/developers/components/reference#menu-action-item
+ */
+export type APIMessageMenuActionItemInteractionData =
+	APIMessageComponentBaseInteractionData<ComponentType.MenuActionItem>;
 
 export interface APIMessageStringSelectInteractionData
 	extends APIMessageComponentBaseInteractionData<ComponentType.StringSelect> {
