@@ -62,6 +62,7 @@ import {
 	type APIMessageComponentInteraction,
 	type APIMessageComponentSelectMenuInteraction,
 	type APIMessageMentionableSelectInteractionData,
+	type APIMessageMenuActionItemInteractionData,
 	type APIMessageRoleSelectInteractionData,
 	type APIMessageStringSelectInteractionData,
 	type APIMessageUserSelectInteractionData,
@@ -310,6 +311,10 @@ export class BaseInteraction<
 		return false;
 	}
 
+	isMenuActionItem(): this is MenuActionItemInteraction {
+		return false;
+	}
+
 	isChannelSelectMenu(): this is ChannelSelectMenuInteraction {
 		return false;
 	}
@@ -379,6 +384,8 @@ export class BaseInteraction<
 				switch (gateway.data.component_type) {
 					case ComponentType.Button:
 						return new ButtonInteraction(client, gateway as APIMessageComponentInteraction, __reply);
+					case ComponentType.MenuActionItem:
+						return new MenuActionItemInteraction(client, gateway as APIMessageComponentInteraction, __reply);
 					case ComponentType.ChannelSelect:
 						return new ChannelSelectMenuInteraction(
 							client,
@@ -716,6 +723,15 @@ export class ButtonInteraction extends ComponentInteraction {
 	}
 }
 
+/** A click on a Default or Danger {@link MenuActionItem} inside an Overflow Menu. Link items do not send interactions. */
+export class MenuActionItemInteraction extends ComponentInteraction {
+	declare data: ObjectToLower<APIMessageMenuActionItemInteractionData>;
+
+	isMenuActionItem(): this is MenuActionItemInteraction {
+		return true;
+	}
+}
+
 export class SelectMenuInteraction extends ComponentInteraction {
 	declare data: ObjectToLower<APIMessageComponentSelectMenuInteraction['data']>;
 	declare channel: AllChannels;
@@ -1016,17 +1032,41 @@ export class ModalSubmitInteraction<FromGuild extends boolean = boolean> extends
 		}
 	}
 
+	/**
+	 * Gets the RGB color submitted by a color picker.
+	 * @param customId - The custom ID of the color picker.
+	 * @param required - Whether to throw when the color picker is missing or no color was selected.
+	 * @returns The selected color as an RGB integer, or nothing when no color was selected.
+	 */
+	getColor(customId: string, required: true): number;
+	getColor(customId: string, required?: false): number | void;
+	getColor(customId: string, required?: boolean): number | void {
+		const component = findModalComponent(this, customId, ComponentType.ColorPicker, required, 'a color picker');
+		if (component && 'value' in component && typeof component.value === 'number') return component.value;
+		if (required)
+			throw new SeyfertError('INTERNAL_ERROR', {
+				metadata: { detail: `${customId} component doesn't have a value` },
+			});
+	}
+
+	/**
+	 * Gets the raw submitted value of a labelled modal input.
+	 * Color pickers are ignored because their value is a number; read them with {@link ModalSubmitInteraction.getColor}.
+	 * @param customId - The custom ID of the input.
+	 * @param required - Whether to throw when the input is missing or empty.
+	 */
 	getInputValue(customId: string, required: true): string | string[];
 	getInputValue(customId: string, required?: false): string | string[] | undefined;
 	getInputValue(customId: string, required?: boolean): string | string[] | undefined {
 		let value: string | string[] | undefined;
 		const get = this.getComponent(customId);
-		if (get) {
+		if (get && get.type !== ComponentType.ColorPicker) {
 			if ('value' in get) value = get.value as string;
 			if ('values' in get) value = get.values;
 		}
 
-		if ((!value || value.length === 0) && required)
+		// `false` from an unchecked checkbox is a submitted value, not a missing one.
+		if ((value == null || value.length === 0) && required)
 			throw new SeyfertError('INTERNAL_ERROR', { metadata: { detail: `${customId} component doesn't have a value` } });
 		return value;
 	}

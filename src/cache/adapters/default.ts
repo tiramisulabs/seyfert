@@ -87,6 +87,13 @@ function scanBucket<T>(
 	}
 }
 
+type StructureMapRef = { deref(): Map<string, unknown> | undefined };
+
+// Runtimes without WeakRef (such as Workers with an older compatibility date) keep watched maps strongly.
+function structureMapRef(entries: Map<string, unknown>): StructureMapRef {
+	return typeof WeakRef === 'function' ? new WeakRef(entries) : { deref: () => entries };
+}
+
 export class MemoryAdapter<T> implements Adapter {
 	isAsync = false;
 
@@ -94,6 +101,7 @@ export class MemoryAdapter<T> implements Adapter {
 	readonly relationships = new Map<string, Map<string, string[] | Set<string>>>();
 	private readonly reverseScope = new Map<string, AdapterRelationship>();
 	private relKeyOverrides?: Map<string, string>;
+	private structureMaps?: Map<string, StructureMapRef[]>;
 
 	constructor(
 		public options: MemoryAdapterOptions<T> = {
@@ -146,12 +154,67 @@ export class MemoryAdapter<T> implements Adapter {
 	get(key: string) {
 		const dot = key.indexOf('.');
 		if (dot === -1) return null;
-		const bucket = this.buckets.get(key.slice(0, dot));
+		return this.readEntry(key.slice(0, dot), key.slice(dot + 1));
+	}
+
+	/**
+	 * Reads one entry by resource and bucket key, so resources can skip building and splitting a composite key.
+	 * @internal
+	 */
+	readEntry(resource: string, bucketKey: string): unknown {
+		const bucket = this.buckets.get(resource);
 		if (!bucket) return null;
-		const bucketKey = key.slice(dot + 1);
 		const data = bucket.get(bucketKey);
 		if (data === undefined && !bucket.has(bucketKey)) return null;
 		return this.options.decode(data!);
+	}
+
+	/**
+	 * Registers a map of structures built from this resource's entries, keyed by bucket key. Every write, increment, or
+	 * removal of an entry deletes its key from the map, and a flush or whole-resource removal clears it. Maps are held
+	 * weakly where `WeakRef` exists, so a cache dropped without unwatching does not stay alive through a shared adapter.
+	 * @internal
+	 */
+	watchStructures(resource: string, entries: Map<string, unknown>) {
+		const maps = (this.structureMaps ??= new Map<string, StructureMapRef[]>());
+		const watching = maps.get(resource);
+		if (!watching) maps.set(resource, [structureMapRef(entries)]);
+		else if (watching.findIndex(ref => ref.deref() === entries) === -1) watching.push(structureMapRef(entries));
+	}
+
+	/** @internal */
+	unwatchStructures(resource: string, entries: Map<string, unknown>) {
+		const watching = this.structureMaps?.get(resource);
+		if (!watching) return;
+		const idx = watching.findIndex(ref => ref.deref() === entries);
+		if (idx === -1) return;
+		if (watching.length === 1) this.structureMaps!.delete(resource);
+		else watching.splice(idx, 1);
+	}
+
+	private _dropStructure(resource: string, bucketKey: string) {
+		const watching = this.structureMaps?.get(resource);
+		if (!watching) return;
+		for (let i = watching.length - 1; i >= 0; i--) {
+			const entries = watching[i].deref();
+			if (entries) entries.delete(bucketKey);
+			else this._pruneStructures(resource, watching, i);
+		}
+	}
+
+	private _dropStructures(resource: string) {
+		const watching = this.structureMaps?.get(resource);
+		if (!watching) return;
+		for (let i = watching.length - 1; i >= 0; i--) {
+			const entries = watching[i].deref();
+			if (entries) entries.clear();
+			else this._pruneStructures(resource, watching, i);
+		}
+	}
+
+	private _pruneStructures(resource: string, watching: StructureMapRef[], index: number) {
+		if (watching.length === 1) this.structureMaps!.delete(resource);
+		else watching.splice(index, 1);
 	}
 
 	private _addRelationshipId(resource: string, scope: string, relId: string, checkDuplicate: boolean) {
@@ -262,6 +325,7 @@ export class MemoryAdapter<T> implements Adapter {
 			this.buckets.set(resource, bucket);
 		}
 		bucket.set(bucketKey, encoded);
+		if (this.structureMaps) this._dropStructure(resource, bucketKey);
 
 		const layout = getCacheResourceLayout(resource);
 		const standardRoot = this._isStandardRoot(layout, scope, bucketKey, relId);
@@ -396,6 +460,7 @@ export class MemoryAdapter<T> implements Adapter {
 		if (!update) return;
 		const encoded = this.options.encode(update.data);
 		bucket!.set(bucketKey, encoded);
+		if (this.structureMaps) this._dropStructure(key.slice(0, dot), bucketKey);
 		return update.value;
 	}
 
@@ -472,6 +537,7 @@ export class MemoryAdapter<T> implements Adapter {
 		const raw = bucket.get(bucketKey)!;
 		bucket.delete(bucketKey);
 		if (bucket.size === 0) this.buckets.delete(resource);
+		if (this.structureMaps) this._dropStructure(resource, bucketKey);
 
 		if (this.reverseScope.size > 0) {
 			const reversed = this.reverseScope.get(key);
@@ -504,6 +570,7 @@ export class MemoryAdapter<T> implements Adapter {
 
 	flush(): void {
 		this.buckets.clear();
+		if (this.structureMaps) for (const resource of this.structureMaps.keys()) this._dropStructures(resource);
 		this.relationships.clear();
 		this.reverseScope.clear();
 		this.relKeyOverrides?.clear();
@@ -546,7 +613,9 @@ export class MemoryAdapter<T> implements Adapter {
 		if (dot === -1 && layout === 'root' && !this.relationships.has(resource)) {
 			for (let i = 0; i < ids.length; i++) {
 				const id = ids[i];
-				if (bucket.delete(id) && this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${id}`);
+				if (!bucket.delete(id)) continue;
+				if (this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${id}`);
+				if (this.structureMaps) this._dropStructure(resource, id);
 			}
 			if (bucket.size === 0) this.buckets.delete(resource);
 			return;
@@ -559,6 +628,7 @@ export class MemoryAdapter<T> implements Adapter {
 			bucket.delete(bucketKey);
 			if (this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${bucketKey}`);
 			this.relKeyOverrides?.delete(`${resource}\0${scope}\0${relId}`);
+			if (this.structureMaps) this._dropStructure(resource, bucketKey);
 		}
 		if (bucket.size === 0) this.buckets.delete(resource);
 	}
@@ -576,6 +646,7 @@ export class MemoryAdapter<T> implements Adapter {
 					for (const bucketKey of bucket.keys()) this.reverseScope.delete(`${resource}.${bucketKey}`);
 				}
 				this.buckets.delete(resource);
+				if (this.structureMaps) this._dropStructures(resource);
 				continue;
 			}
 			const scope = dot === -1 ? '' : relationship.slice(dot + 1);
@@ -588,6 +659,7 @@ export class MemoryAdapter<T> implements Adapter {
 					bucket.delete(bucketKey);
 					if (this.reverseScope.size > 0) this.reverseScope.delete(`${resource}.${bucketKey}`);
 					this.relKeyOverrides?.delete(`${resource}\0${scope}\0${relId}`);
+					if (this.structureMaps) this._dropStructure(resource, bucketKey);
 				}
 				if (bucket.size === 0) this.buckets.delete(resource);
 			}

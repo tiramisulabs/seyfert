@@ -60,16 +60,16 @@ const tokenAuthCases = [
 ] as const;
 
 describe('token-authenticated shorters', () => {
-	test.each(tokenAuthCases)('$name does not send the bot authorization header', async ({ method, path, invoke }) => {
-		const { client, request } = createClient();
+	test('token-authenticated shorters and entry-point callbacks omit bot authorization', async () => {
+		for (const { method, path, invoke } of tokenAuthCases) {
+			const { client, request } = createClient();
 
-		await invoke(client);
+			await invoke(client);
 
-		expect(request).toHaveBeenCalledOnce();
-		expect(request).toHaveBeenCalledWith(method, path, expect.objectContaining({ auth: false }));
-	});
+			expect(request).toHaveBeenCalledOnce();
+			expect(request).toHaveBeenCalledWith(method, path, expect.objectContaining({ auth: false }));
+		}
 
-	test('entry-point callbacks do not send the bot authorization header', async () => {
 		const { client, request } = createClient();
 		request.mockResolvedValue({ interaction: { id: 'interaction-id' } } as never);
 		const interaction = Object.assign(Object.create(EntryPointInteraction.prototype), {

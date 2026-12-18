@@ -1,11 +1,12 @@
 import { Router } from '../../api';
 import type { UsingClient } from '../../commands';
-import { toCamelCase } from '../../common';
+import { assignCamelCase } from '../../common/it/utils';
+import { lazyKeysOf } from './lazy';
 
 /** */
 export class Base {
 	constructor(client: UsingClient) {
-		Object.assign(this, { client });
+		(this as { client: UsingClient }).client = client;
 	}
 
 	/**@internal */
@@ -34,8 +35,7 @@ export class Base {
 
 	/**@internal */
 	protected __patchThis(data: Record<string, any>) {
-		Object.assign(this, toCamelCase(data));
-		return this;
+		return assignCamelCase(this, data, lazyKeysOf(this));
 	}
 
 	readonly client!: UsingClient;

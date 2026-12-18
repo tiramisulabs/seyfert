@@ -65,8 +65,10 @@ export const GUILD_DELETE = async (
 	self: UsingClient,
 	data: GatewayGuildDeleteDispatchData,
 ): Promise<GuildStructure<'cached'> | APIUnavailableGuild> => {
-	const guild = await self.cache.guilds?.get(data.id);
-	if (!guild) return data;
+	const raw = await self.cache.guilds?.raw(data.id);
+	if (!raw) return data;
+	// Built here rather than read with get(), which may return a guild shared with other readers.
+	const guild = Transformers.Guild<'cached'>(self, raw);
 	// Availability belongs to this dispatch, including an absent flag on a real removal.
 	guild.unavailable = data.unavailable;
 	return guild;

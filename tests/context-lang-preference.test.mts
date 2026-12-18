@@ -31,41 +31,26 @@ function createContext(prototype: object, client: ReturnType<typeof createClient
 }
 
 describe('context lang locale preference', () => {
-	test.each(interactionContextCases)('%s preserves locale precedence by default', (_name, prototype) => {
-		const client = createClient(false, 'default-lang');
-		const context = createContext(prototype, client, {
-			guildLocale: 'fr-FR',
-			locale: 'es-ES',
-		});
+	test('interaction contexts respect preferGuildLocale', () => {
+		const interaction = { guildLocale: 'fr-FR', locale: 'es-ES' };
+		for (const [_name, prototype] of interactionContextCases) {
+			const defaultClient = createClient(false, 'default-lang');
+			expect(createContext(prototype, defaultClient, interaction).t).toBe('es-ES');
+			expect(defaultClient.t).toHaveBeenCalledWith('es-ES');
 
-		expect(context.t).toBe('es-ES');
-		expect(client.t).toHaveBeenCalledWith('es-ES');
+			const guildClient = createClient(true, 'default-lang');
+			expect(createContext(prototype, guildClient, interaction).t).toBe('fr-FR');
+			expect(guildClient.t).toHaveBeenCalledWith('fr-FR');
+		}
 	});
 
-	test.each(interactionContextCases)('%s prefers guild locale when enabled', (_name, prototype) => {
-		const client = createClient(true, 'default-lang');
-		const context = createContext(prototype, client, {
-			guildLocale: 'fr-FR',
-			locale: 'es-ES',
-		});
+	test('prefix CommandContext falls back to defaultLang then en-US', () => {
+		const withDefault = createClient(true, 'default-lang');
+		expect(createContext(CommandContext.prototype, withDefault).t).toBe('default-lang');
+		expect(withDefault.t).toHaveBeenCalledWith('default-lang');
 
-		expect(context.t).toBe('fr-FR');
-		expect(client.t).toHaveBeenCalledWith('fr-FR');
-	});
-
-	test('prefix CommandContext uses default language when guild locale preference is enabled', () => {
-		const client = createClient(true, 'default-lang');
-		const context = createContext(CommandContext.prototype, client);
-
-		expect(context.t).toBe('default-lang');
-		expect(client.t).toHaveBeenCalledWith('default-lang');
-	});
-
-	test('prefix CommandContext falls back to en-US without a default language', () => {
-		const client = createClient(true);
-		const context = createContext(CommandContext.prototype, client);
-
-		expect(context.t).toBe('en-US');
-		expect(client.t).toHaveBeenCalledWith('en-US');
+		const withoutDefault = createClient(true);
+		expect(createContext(CommandContext.prototype, withoutDefault).t).toBe('en-US');
+		expect(withoutDefault.t).toHaveBeenCalledWith('en-US');
 	});
 });

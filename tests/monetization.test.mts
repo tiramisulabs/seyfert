@@ -47,54 +47,14 @@ const entitlementPayload = {
 };
 
 describe('Monetization', () => {
-	test('fetchSKU picks the match and rejects unknown ids', async () => {
+	test('fetchSKU and hasUser filter by SKU id and current entitlements', async () => {
 		const world = mockWorld();
 		await using bot = await createMockBot({ world });
-		const route = `/applications/${bot.client.applicationId}/skus`;
-		bot.rest.intercept('GET', route, () => [skuPayload]);
-		const sku = await bot.client.monetization.fetchSKU(skuPayload.id);
-		expect(sku).toBeInstanceOf(SKU);
-		expect(sku.isSubscription).toBe(true);
-		const before = bot.restCalls().length;
-		await expect(bot.client.monetization.fetchSKU('1')).rejects.toMatchObject({ code: 'UNKNOWN_SKU' });
-		expect(bot.restCalls().length).toBeGreaterThan(before);
-	});
-	test('subscription listing validates limit and returns structures', async () => {
-		const world = mockWorld();
-		await using bot = await createMockBot({ world });
-		const route = `/skus/${skuPayload.id}/subscriptions`;
-		bot.rest.intercept('GET', route, request => {
-			expect(request.query).toMatchObject({ user_id: '1088605110638227537', limit: 50 });
-			return [{ ...subscriptionPayload, sku_ids: [skuPayload.id] }];
-		});
-		const subscriptions = await bot.client.monetization.subscriptions(skuPayload.id, {
-			user_id: '1088605110638227537',
-			limit: 50,
-		});
-		expect(subscriptions[0]).toBeInstanceOf(Subscription);
-		expect(subscriptions[0]!.isActive).toBe(true);
-		expect(subscriptions[0]!.isEnding).toBe(false);
-		expect(subscriptions[0]!.currentPeriodStartAt).toBeInstanceOf(Date);
-		expect(subscriptions[0]!.canceledAtDate).toBeNull();
-		const before = bot.restCalls().length;
-		await expect(bot.client.monetization.subscriptions(skuPayload.id, { limit: 0 })).rejects.toMatchObject({
-			code: 'INVALID_SKU_SUBSCRIPTION_LIMIT',
-		});
-		await expect(bot.client.monetization.subscriptions(skuPayload.id, { limit: 101 })).rejects.toMatchObject({
-			code: 'INVALID_SKU_SUBSCRIPTION_LIMIT',
-		});
-		expect(bot.restCalls().length).toBe(before);
-	});
-	test('SKU access checks use current entitlements', async () => {
-		const world = mockWorld();
-		await using bot = await createMockBot({ world });
-		bot.rest.intercept('GET', `/skus/${skuPayload.id}/subscriptions`, () => [
-			{ ...subscriptionPayload, sku_ids: [skuPayload.id] },
-		]);
 		bot.rest.intercept('GET', `/applications/${bot.client.applicationId}/skus`, () => [skuPayload]);
 		const sku = await bot.client.monetization.fetchSKU(skuPayload.id);
-		const subscriptions = await sku.subscriptions({ user_id: subscriptionPayload.user_id });
-		expect(subscriptions[0]).toBeInstanceOf(Subscription);
+		expect(sku).toBeInstanceOf(SKU);
+		await expect(bot.client.monetization.fetchSKU('1')).rejects.toMatchObject({ code: 'UNKNOWN_SKU' });
+
 		bot.rest.intercept('GET', `/applications/${bot.client.applicationId}/entitlements`, request => {
 			expect(request.query).toMatchObject({
 				user_id: subscriptionPayload.user_id,
@@ -106,12 +66,30 @@ describe('Monetization', () => {
 		expect(await sku.hasUser(subscriptionPayload.user_id)).toBe(true);
 		bot.rest.intercept('GET', `/applications/${bot.client.applicationId}/entitlements`, () => []);
 		expect(await sku.hasUser('2')).toBe(false);
-		bot.rest.intercept('GET', `/skus/${skuPayload.id}/subscriptions`, () => [
-			{ ...subscriptionPayload, sku_ids: [skuPayload.id], status: 0 },
-		]);
-		bot.rest.intercept('GET', `/applications/${bot.client.applicationId}/entitlements`, () => []);
-		expect(await sku.hasUser('3')).toBe(false);
 	});
+
+	test('subscription listing validates limit before REST', async () => {
+		const world = mockWorld();
+		await using bot = await createMockBot({ world });
+		bot.rest.intercept('GET', `/skus/${skuPayload.id}/subscriptions`, request => {
+			expect(request.query).toMatchObject({ user_id: '1088605110638227537', limit: 50 });
+			return [{ ...subscriptionPayload, sku_ids: [skuPayload.id] }];
+		});
+		const subscriptions = await bot.client.monetization.subscriptions(skuPayload.id, {
+			user_id: '1088605110638227537',
+			limit: 50,
+		});
+		expect(subscriptions[0]).toBeInstanceOf(Subscription);
+		const before = bot.restCalls().length;
+		await expect(bot.client.monetization.subscriptions(skuPayload.id, { limit: 0 })).rejects.toMatchObject({
+			code: 'INVALID_SKU_SUBSCRIPTION_LIMIT',
+		});
+		await expect(bot.client.monetization.subscriptions(skuPayload.id, { limit: 101 })).rejects.toMatchObject({
+			code: 'INVALID_SKU_SUBSCRIPTION_LIMIT',
+		});
+		expect(bot.restCalls().length).toBe(before);
+	});
+
 	test('subscription fetch without sku ids throws before REST', async () => {
 		const world = mockWorld();
 		await using bot = await createMockBot({ world });

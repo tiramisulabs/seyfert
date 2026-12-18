@@ -22,7 +22,7 @@ export interface Emoji extends DiscordBase, ObjectToLower<Omit<APIEmoji, 'id' | 
 export class Emoji<T extends boolean = false> extends DiscordBase {
 	user: When<T, UserStructure>;
 	constructor(client: UsingClient, data: APIEmoji) {
-		super(client, { ...data, id: data.id! });
+		super(client, data as APIEmoji & { id: string });
 		this.user = (data.user && Transformers.User(client, data.user)) as never;
 	}
 
@@ -84,8 +84,8 @@ export class GuildEmoji extends Emoji {
 		return {
 			edit: (emojiId: string, body: RESTPatchAPIGuildEmojiJSONBody, reason?: string): Promise<GuildEmojiStructure> =>
 				client.emojis.edit(guildId, emojiId, body, reason),
-			create: (body: Parameters<EmojiShorter['create']>[1]): Promise<GuildEmojiStructure> =>
-				client.emojis.create(guildId, body),
+			create: (body: Parameters<EmojiShorter['create']>[1], reason?: string): Promise<GuildEmojiStructure> =>
+				client.emojis.create(guildId, body, reason),
 			fetch: (emojiId: string, force = false): Promise<GuildEmojiStructure> =>
 				client.emojis.fetch(guildId, emojiId, force),
 			list: (force = false): Promise<GuildEmojiStructure[]> => client.emojis.list(guildId, force),
@@ -99,14 +99,14 @@ export class ApplicationEmoji extends Emoji<true> {
 	}
 
 	fetch(): Promise<ApplicationEmojiStructure> {
-		return this.client.applications.getEmoji(this.id);
+		return this.client.emojis.application.fetch(this.id);
 	}
 
 	edit(body: RESTPatchAPIApplicationEmojiJSONBody): Promise<ApplicationEmojiStructure> {
-		return this.client.applications.editEmoji(this.id, body);
+		return this.client.emojis.application.edit(this.id, body);
 	}
 
 	delete() {
-		return this.client.applications.deleteEmoji(this.id);
+		return this.client.emojis.application.delete(this.id);
 	}
 }

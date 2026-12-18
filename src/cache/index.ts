@@ -4,6 +4,8 @@ import {
 	type APIEmoji,
 	type APIInteractionGuildMember,
 	type APISticker,
+	type APIThreadChannel,
+	type APIThreadMember,
 	type APIUser,
 	ChannelType,
 	type GatewayDispatchPayload,
@@ -11,6 +13,7 @@ import {
 	type GatewayMessageCreateDispatchData,
 } from '../types';
 import { type Adapter, type AdapterEntry, MemoryAdapter } from './adapters';
+import { bucketKeyOf } from './adapters/shared';
 import { testCacheAdapter } from './conformance';
 import { GuildWriteQueue, type GuildWriteStage } from './guild-write-queue';
 import { Bans } from './resources/bans';
@@ -26,6 +29,12 @@ import { StageInstances } from './resources/stage-instances';
 import { Stickers } from './resources/stickers';
 import { Users } from './resources/users';
 import { VoiceStates } from './resources/voice-states';
+import {
+	type CacheStructureResource,
+	type CacheStructuresOptions,
+	StructureCache,
+	structuresEnabled,
+} from './structure-cache';
 
 export { BaseResource } from './resources/default/base';
 export { GuildBasedResource } from './resources/default/guild-based';
@@ -83,6 +92,7 @@ type PluginCacheResourceContributionLike = {
 };
 
 export * from './adapters/index';
+export type { CacheStructureResource, CacheStructuresOptions } from './structure-cache';
 
 export type CachedEvents =
 	| 'READY'
@@ -111,6 +121,8 @@ export type CachedEvents =
 	| 'THREAD_DELETE'
 	| 'THREAD_CREATE'
 	| 'THREAD_UPDATE'
+	| 'THREAD_LIST_SYNC'
+	| 'THREAD_MEMBERS_UPDATE'
 	| 'USER_UPDATE'
 	| 'VOICE_CHANNEL_STATUS_UPDATE'
 	| 'VOICE_STATE_UPDATE'
@@ -171,6 +183,7 @@ export class Cache {
 	}[] = [];
 	private pluginResourcePacketErrorLogger?: (plugin: string, error: unknown) => void;
 	private guildWrites = new GuildWriteQueue();
+	private structureOptions?: CacheStructuresOptions;
 
 	constructor(
 		public intents: number,
@@ -187,6 +200,11 @@ export class Cache {
 		}
 		this.pluginResourceNames.clear();
 		this.pluginResourcePacketHandlers = [];
+		// Rebuilt resources start new structure caches; the old ones must stop being invalidated by the adapter.
+		this.guilds?.structures?.dispose();
+		this.channels?.structures?.dispose();
+		this.roles?.structures?.dispose();
+		this.overwrites?.structures?.dispose();
 		this.pluginResourcePacketErrorLogger = (client as { logger?: Pick<Logger, 'error'> }).logger
 			? (plugin, error) =>
 					(client as { logger: Pick<Logger, 'error'> }).logger.error(
@@ -233,6 +251,23 @@ export class Cache {
 					plugin: contribution.record?.identity ?? contribution.name,
 				});
 			}
+		}
+		this.applyStructureOptions();
+	}
+
+	/** @internal Sets which resources reuse built structures; resources rebuilt later keep the setting. */
+	configureStructures(options: CacheStructuresOptions | undefined) {
+		this.structureOptions = options;
+		this.applyStructureOptions();
+	}
+
+	private applyStructureOptions() {
+		const options = this.structureOptions;
+		if (this.guilds) this.guilds.structures = replaceStructureCache(this.guilds.structures, options, 'guilds');
+		if (this.channels) this.channels.structures = replaceStructureCache(this.channels.structures, options, 'channels');
+		if (this.roles) this.roles.structures = replaceStructureCache(this.roles.structures, options, 'roles');
+		if (this.overwrites) {
+			this.overwrites.structures = replaceStructureCache(this.overwrites.structures, options, 'overwrites');
 		}
 	}
 
@@ -339,6 +374,13 @@ export class Cache {
 	getDirectMemoryAdapter(patch: boolean): MemoryAdapter<any> | undefined {
 		const adapter = this.adapter;
 		if (!(adapter instanceof MemoryAdapter)) return undefined;
+		// Direct writes construct keys inline. A custom ban or user key must go through the resource's hash method.
+		if (
+			this.bans &&
+			(this.bans.hashGuildId !== Bans.prototype.hashGuildId || this.bans.hashId !== Bans.prototype.hashId)
+		)
+			return undefined;
+		if (this.users && this.users.hashId !== Users.prototype.hashId) return undefined;
 		if (patch) {
 			if (this.bulkPatch !== defaultCacheBulkPatch) return undefined;
 			if (adapter.bulkPatch !== defaultMemoryBulkPatch) return undefined;
@@ -402,6 +444,7 @@ export class Cache {
 					throw new SeyfertError('INTERNAL_ERROR', { metadata: { detail: `Invalid type ${type}` } });
 			}
 		}
+		this.messages?.preserveAuthors(writes);
 		return writes;
 	}
 
@@ -422,13 +465,13 @@ export class Cache {
 					if (type === 'messages' && data?.author?.id && this.users?.filter(data.author, data.author.id, from)) {
 						const userNs = this.users.namespace;
 						const authorId = data.author.id;
-						adapter.writeEntry(userNs, stripNamespace(userNs, authorId), data.author, '', authorId, patch);
+						adapter.writeEntry(userNs, bucketKeyOf(userNs, authorId), data.author, '', authorId, patch);
 					}
 					adapter.writeEntry(
 						ns,
-						stripNamespace(ns, id),
+						bucketKeyOf(ns, id),
 						resource.parse(data, id, guildId!),
-						stripNamespace(ns, guildId!),
+						bucketKeyOf(ns, guildId!),
 						id,
 						patch,
 					);
@@ -441,7 +484,7 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
 					const ns = resource.namespace;
-					const scope = stripNamespace(ns, guildId!);
+					const scope = bucketKeyOf(ns, guildId!);
 					const bucketKey =
 						id.startsWith(ns) && id.charCodeAt(ns.length) === 46 ? id.slice(ns.length + 1) : `${scope}.${id}`;
 					data.guild_id = guildId;
@@ -453,7 +496,7 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, from)) continue;
 					const ns = resource.namespace;
-					adapter.writeEntry(ns, stripNamespace(ns, id), data, '', id, patch);
+					adapter.writeEntry(ns, bucketKeyOf(ns, id), data, '', id, patch);
 					break;
 				}
 				default:
@@ -551,6 +594,7 @@ export class Cache {
 	protected async onPacketDefault(event: GatewayDispatchPayload) {
 		switch (event.t) {
 			case 'READY':
+				this.messages?.preserveAuthors(event.d.user.id);
 				await this.users?.set(CacheFrom.Gateway, event.d.user.id, event.d.user);
 				break;
 			case 'GUILD_CREATE':
@@ -573,14 +617,21 @@ export class Cache {
 			case 'CHANNEL_UPDATE':
 				{
 					if ('guild_id' in event.d) {
-						await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id!, event.d);
-						if (event.d.permission_overwrites?.length)
-							await this.overwrites?.set(
-								CacheFrom.Gateway,
-								event.d.id,
-								event.d.guild_id!,
-								event.d.permission_overwrites,
-							);
+						const channel = event.d;
+						// Both writes are issued in this tick, so neither can land after a later packet's write.
+						await settleMemberWrites([
+							(async () => this.channels?.set(CacheFrom.Gateway, channel.id, channel.guild_id!, channel))(),
+							(async () => {
+								// An empty list clears overwrites removed since the last snapshot.
+								if (channel.permission_overwrites)
+									await this.overwrites?.set(
+										CacheFrom.Gateway,
+										channel.id,
+										channel.guild_id!,
+										channel.permission_overwrites,
+									);
+							})(),
+						]);
 					} else if (event.d.type === ChannelType.DM) {
 						await this.channels?.set(CacheFrom.Gateway, event.d.recipients![0]?.id, '@me', event.d);
 					}
@@ -661,17 +712,10 @@ export class Cache {
 				if (event.d.user) await this.members?.set(CacheFrom.Gateway, event.d.user.id, event.d.guild_id, event.d);
 				break;
 			case 'GUILD_MEMBER_REMOVE':
-				if (!this.trackMemberCount) {
-					await this.members?.remove(event.d.user.id, event.d.guild_id);
-					await this.presences?.remove(event.d.user.id, event.d.guild_id);
-					break;
-				}
 				await settleMemberWrites([
-					this.adjustMemberCount(event.d.guild_id, -1),
-					(async () => {
-						await this.members?.remove(event.d.user.id, event.d.guild_id);
-						await this.presences?.remove(event.d.user.id, event.d.guild_id);
-					})(),
+					this.trackMemberCount ? this.adjustMemberCount(event.d.guild_id, -1) : undefined,
+					(async () => this.members?.remove(event.d.user.id, event.d.guild_id))(),
+					(async () => this.presences?.remove(event.d.user.id, event.d.guild_id))(),
 				]);
 				break;
 			case 'INTERACTION_CREATE':
@@ -710,9 +754,21 @@ export class Cache {
 			case 'THREAD_CREATE':
 			case 'THREAD_UPDATE':
 				{
-					if (event.d.guild_id) await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id, event.d);
-					if (event.d.permission_overwrites?.length)
-						await this.overwrites?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id!, event.d.permission_overwrites);
+					// Both writes are issued in this tick, so neither can land after a later packet's write.
+					await settleMemberWrites([
+						(async () => {
+							if (event.d.guild_id) await this.channels?.set(CacheFrom.Gateway, event.d.id, event.d.guild_id, event.d);
+						})(),
+						(async () => {
+							if (event.d.permission_overwrites)
+								await this.overwrites?.set(
+									CacheFrom.Gateway,
+									event.d.id,
+									event.d.guild_id!,
+									event.d.permission_overwrites,
+								);
+						})(),
+					]);
 				}
 				break;
 
@@ -720,7 +776,36 @@ export class Cache {
 				await this.channels?.remove(event.d.id, event.d.guild_id);
 				break;
 
+			// Upsert only: a cached thread missing from the sync may be archived or hidden; only THREAD_DELETE proves it gone.
+			case 'THREAD_LIST_SYNC':
+				if (this.channels && event.d.threads.length) {
+					// The current user's thread members arrive beside the threads; GUILD_CREATE carries them inline.
+					const members = new Map<string, APIThreadMember>();
+					for (const member of event.d.members) if (member.id) members.set(member.id, member);
+					await this.channels.set(
+						CacheFrom.Gateway,
+						event.d.threads.map(thread => {
+							const member = members.get(thread.id);
+							return [thread.id, member ? { ...thread, member } : thread] as [string, APIThreadChannel];
+						}),
+						event.d.guild_id,
+					);
+				}
+				break;
+
+			// Only carried members are written: member_count is approximate, and a partial thread is never cached.
+			case 'THREAD_MEMBERS_UPDATE':
+				{
+					const data: BulkWriteKey[] = [];
+					for (const added of event.d.added_members ?? []) {
+						if (added.member) this.appendUserAndMember(data, added.member.user, added.member, event.d.guild_id);
+					}
+					if (data.length) await this.bulkPatch(data);
+				}
+				break;
+
 			case 'USER_UPDATE':
+				this.messages?.preserveAuthors(event.d.id);
 				await this.users?.set(CacheFrom.Gateway, event.d.id, event.d);
 				break;
 
@@ -728,17 +813,18 @@ export class Cache {
 				{
 					const data: BulkWriteKey[] = [];
 					this.appendUserAndMember(data, event.d.member?.user, event.d.member, event.d.guild_id);
-					if (data.length) await this.bulkPatch(data);
-
-					if (!event.d.guild_id) {
-						return;
-					}
-
-					if (event.d.channel_id != null) {
-						await this.voiceStates?.set(CacheFrom.Gateway, event.d.user_id, event.d.guild_id, event.d);
-					} else {
-						await this.voiceStates?.remove(event.d.user_id, event.d.guild_id);
-					}
+					// Issue the voice state write in this tick too, so it cannot land after a later packet's write.
+					await settleMemberWrites([
+						data.length ? this.bulkPatch(data) : undefined,
+						(async () => {
+							if (!event.d.guild_id) return;
+							if (event.d.channel_id != null) {
+								await this.voiceStates?.set(CacheFrom.Gateway, event.d.user_id, event.d.guild_id, event.d);
+							} else {
+								await this.voiceStates?.remove(event.d.user_id, event.d.guild_id);
+							}
+						})(),
+					]);
 				}
 				break;
 			case 'VOICE_CHANNEL_STATUS_UPDATE':
@@ -796,8 +882,13 @@ export enum CacheFrom {
 	Test,
 }
 
-function stripNamespace(namespace: string, id: string) {
-	return id.startsWith(namespace) && id.charCodeAt(namespace.length) === 46 ? id.slice(namespace.length + 1) : id;
+function replaceStructureCache<V>(
+	current: StructureCache<V> | undefined,
+	options: CacheStructuresOptions | undefined,
+	resource: CacheStructureResource,
+) {
+	current?.dispose();
+	return structuresEnabled(options, resource) ? new StructureCache<V>() : undefined;
 }
 
 // An ordered cache phase must drain both writes before a later snapshot can start, including on failure.

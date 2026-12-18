@@ -44,20 +44,20 @@ export class Application extends DiscordBase<APIApplication> {
 		/**
 		 * Get an application emoji.
 		 */
-		fetch: (id: string): Promise<ApplicationEmojiStructure> => this.client.applications.getEmoji(id),
+		fetch: (id: string): Promise<ApplicationEmojiStructure> => this.client.emojis.application.fetch(id),
 		/**
 		 * Get the application emojis.
 		 */
-		list: (): Promise<ApplicationEmojiStructure[]> => this.client.applications.listEmojis(),
+		list: (): Promise<ApplicationEmojiStructure[]> => this.client.emojis.application.list(),
 		/**
 		 * Create an application emoji.
 		 */
 		create: (data: ApplicationEmojiResolvable): Promise<ApplicationEmojiStructure> =>
-			this.client.applications.createEmoji(data),
+			this.client.emojis.application.create(data),
 		/**
 		 * Edit an application emoji.
 		 */
 		edit: (emojiId: string, body: RESTPatchAPIApplicationEmojiJSONBody): Promise<ApplicationEmojiStructure> =>
-			this.client.applications.editEmoji(emojiId, body),
+			this.client.emojis.application.edit(emojiId, body),
 	};
 }

@@ -1,7 +1,17 @@
 import type { UsingClient } from '../../../commands';
 import { fakePromise } from '../../../common/it/fake-promise';
 import type { GatewayIntentBits } from '../../../types';
+import { bucketKeyOf, namespacedKey } from '../../adapters/shared';
 import type { Cache, CacheFrom, ReturnCache } from '../../index';
+import {
+	filterTruthy,
+	isDirectMemoryBulkGet,
+	isDirectMemoryGet,
+	isDirectMemoryValues,
+	mapRead,
+	prefixNamespaceIds,
+	usesDefaultKeys,
+} from './read';
 
 export class GuildRelatedResource<T = any, S = any> {
 	namespace = 'base';
@@ -39,11 +49,29 @@ export class GuildRelatedResource<T = any, S = any> {
 	}
 
 	get(id: string): ReturnCache<(T & { guild_id: string }) | undefined> {
-		return this.adapter.get(this.hashId(id));
+		const adapter = this.adapter;
+		const ns = this.namespace;
+		if (isDirectMemoryGet(adapter) && usesDefaultKeys(this, 'hashId', GuildRelatedResource.prototype.hashId)) {
+			return adapter.readEntry(ns, bucketKeyOf(ns, id)) as ReturnCache<(T & { guild_id: string }) | undefined>;
+		}
+		return adapter.get(this.hashId(id));
 	}
 
 	bulk(ids: string[]): ReturnCache<(T & { guild_id: string })[]> {
-		return fakePromise(this.adapter.bulkGet(ids.map(x => this.hashId(x)))).then(x => x.filter(y => y));
+		const adapter = this.adapter;
+		const ns = this.namespace;
+		const len = ids.length;
+		if (isDirectMemoryBulkGet(adapter) && usesDefaultKeys(this, 'hashId', GuildRelatedResource.prototype.hashId)) {
+			const result: (T & { guild_id: string })[] = [];
+			for (let i = 0; i < len; i++) {
+				const decoded = adapter.readEntry(ns, bucketKeyOf(ns, ids[i]!));
+				if (decoded) result.push(decoded as T & { guild_id: string });
+			}
+			return result as ReturnCache<(T & { guild_id: string })[]>;
+		}
+		const hashed = new Array<string>(len);
+		for (let i = 0; i < len; i++) hashed[i] = this.hashId(ids[i]!);
+		return mapRead(adapter.bulkGet(hashed), filterTruthy);
 	}
 
 	set(from: CacheFrom, __keys: string, guild: string, data: S): ReturnCache<void>;
@@ -64,25 +92,28 @@ export class GuildRelatedResource<T = any, S = any> {
 	}
 
 	keys(guild: '*' | (string & {})): ReturnCache<string[]> {
-		return guild === '*'
-			? (this.adapter.scan(this.hashId(guild), true) as string[])
-			: (fakePromise(this.adapter.getToRelationship(this.hashId(guild))).then(keys =>
-					keys.map(x => `${this.namespace}.${x}`),
-				) as string[]);
+		if (guild === '*') return this.adapter.scan(this.hashId(guild), true) as string[];
+		const rel = this.adapter.getToRelationship(this.hashId(guild));
+		return mapRead(rel, prefixNamespaceIds, this.namespace);
 	}
 
 	values(guild: '*' | (string & {})): ReturnCache<(T & { guild_id: string })[]> {
-		return guild === '*'
-			? (this.adapter.scan(this.hashId(guild)) as (T & { guild_id: string })[])
-			: (fakePromise(this.adapter.getToRelationship(this.hashId(guild))).then(keys =>
-					this.adapter.bulkGet(keys.map(x => `${this.namespace}.${x}`)),
-				) as (T & { guild_id: string })[]);
+		if (guild === '*') return this.adapter.scan(this.hashId(guild)) as (T & { guild_id: string })[];
+		const adapter = this.adapter;
+		if (isDirectMemoryValues(adapter) && usesDefaultKeys(this, 'hashId', GuildRelatedResource.prototype.hashId)) {
+			return adapter.values(this.hashId(guild)) as (T & { guild_id: string })[];
+		}
+		const ns = this.namespace;
+		return mapRead(adapter.getToRelationship(this.hashId(guild)), keys =>
+			adapter.bulkGet(prefixNamespaceIds(keys, ns)),
+		) as ReturnCache<(T & { guild_id: string })[]>;
 	}
 
 	count(to: '*' | (string & {})): ReturnCache<number> {
-		return to === '*'
-			? fakePromise(this.keys(to)).then(x => x.length)
-			: (this.adapter.count(this.hashId(to)) as number);
+		if (to === '*') {
+			return mapRead(this.keys(to), keys => keys.length);
+		}
+		return this.adapter.count(this.hashId(to)) as number;
 	}
 
 	contains(id: string, guild: string): ReturnCache<boolean> {
@@ -94,7 +125,7 @@ export class GuildRelatedResource<T = any, S = any> {
 	}
 
 	hashId(id: string) {
-		return id.startsWith(`${this.namespace}.`) ? id : `${this.namespace}.${id}`;
+		return namespacedKey(this.namespace, id);
 	}
 
 	flush(guild: '*' | (string & {}) = '*') {

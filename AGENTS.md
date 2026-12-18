@@ -1,131 +1,54 @@
-# Developing Seyfert
+# Seyfert Agent Guidelines
 
-Hierarchical `AGENTS.md` files split ownership: this root owns universal
-workflow, routing, review, Git, and completion; nested guides own source, tests,
-and subsystems. For consumer recipes use public docs, verified against this
-checkout; this is not a bot tutorial.
+Project rules, contracts, and guardrails to follow in this repository. Read the current source, `package.json`, `tsconfig.json`, `biome.json`, and `veslint.json` for implementation details.
 
-## Required instruction routing
+## Public API & Compatibility
 
-Agent runners may load one guide per directory from the project root to the
-current working directory, and some impose a combined instruction-size cap. An
-agent started at the repository root may not receive nested guides.
+- **Root entrypoint only**: Export new public symbols through their feature barrel and `src/index.ts`. Do not introduce new deep-import contracts (preserve existing supported ones only).
+- **Generated `lib/`**: Never edit or commit `lib/`. Run `pnpm run build` and inspect emitted `lib/**/*.d.ts` when changing public exports, public types, `@internal`, or `@deprecated`.
+- **No opportunistic renames**: Do not rename files or public identifiers just to normalize casing or spelling (historical names such as `entryPoint.ts`, `voiceStates.ts`, `SharedTypes.ts`, and `webhokEvents.ts` stay for compatibility).
+- **Type-system invariants**:
+  - Keep `SeyfertRegistry` as the augmentation target; do not turn derived aliases (`UsingClient`, `DefaultLocale`, etc.) into augmentation targets.
+  - Preserve declaration merging and mixins on structures. Shape contextual property availability through interfaces, overloads, and narrowed types instead of deleting runtime properties.
+  - Do not weaken public types with `any` or broad casts to silence compiler errors, and keep `Awaitable<T>` callbacks sync-or-async.
+- **Runtime portability**: Preserve Node and Bun compatibility. Keep optional filesystem behavior out of serverless/Cloudflare-only paths (`RELOAD_NOT_SUPPORTED` in reloads is intentional).
 
-**Before editing, read this guide plus every guide routed below for every
-affected path, whether auto-loaded or not.** Subsystem guides add to, never
-replace, `src/AGENTS.md`.
+## Architecture & Subsystem Rules
 
-| Path or change                                                     | Additional guide(s) to read                             | Ownership                                                                         |
-| ------------------------------------------------------------------ | ------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Repository configuration, workflows, or root files                 | None                                                    | Universal workflow and repository boundaries in this file                         |
-| `src/**`                                                           | `src/AGENTS.md`                                         | Public API, type system, source style, async behavior, diagnostics, compatibility |
-| `src/client/**`                                                    | `src/client/AGENTS.md`                                  | Client lifecycle, packet dispatch, transformers, collectors, plugins              |
-| `src/commands/**`                                                  | `src/commands/AGENTS.md`                                | Declarations, options, contexts, loading, application and prefix dispatch         |
-| `src/components/**`                                                | `src/components/AGENTS.md`                              | Components, modals, interaction contexts, component collectors                    |
-| `src/events/**`                                                    | `src/events/AGENTS.md`                                  | Gateway/custom events, hooks, cache ordering, reload behavior                     |
-| `src/api/**`                                                       | `src/api/AGENTS.md`                                     | REST transport, route proxy, retries, rate limits, route types                    |
-| `src/common/shorters/**`                                           | `src/api/AGENTS.md` and `src/common/shorters/AGENTS.md` | REST-layer boundary plus high-level resource operations                           |
-| `src/cache/**`                                                     | `src/cache/AGENTS.md`                                   | Cache facade, adapters, resources, intents, packet updates                        |
-| `src/structures/**`                                                | `src/structures/AGENTS.md`                              | Transformed structures, methods, guards, declaration merging                      |
-| `src/websocket/**`                                                 | `src/websocket/AGENTS.md`                               | Shards, sockets, reconnects, sharding, workers, managers                          |
-| `tests/**`                                                         | `tests/AGENTS.md`                                       | Test ownership, compiler contracts, commands, portability, test style             |
-| Any build, typecheck, test, formatter, or portability verification | `tests/AGENTS.md`                                       | Command selection, mutating-script warnings, verification ladder, runtime parity  |
+- **Wire vs transformed data**: Keep Discord wire names on REST and gateway types; camelCase transformed fields belong in `Transformers` and structures.
+- **REST & shorters**: Expose normal public Discord resource operations via shorters (`src/common/shorters/`); do not bypass the REST handler with raw `fetch` or `axios`.
+- **Builders vs received components**: Keep outbound builders (`src/builders/`) and received components (`src/components/`) as separate models. Builders mutate `data`, return `this`, and serialize via `toJSON()`.
+- **Cache boundary**: Cache resources own adapter access; other subsystems must not read or write adapter storage directly.
+- **Event/cache ordering**: Keep gateway hook transforms separate from cache mutation (`Cache.onPacket()` mutates after hooks inspect prior state and before event listeners run).
+- **Middleware & dispatch**: Preserve middleware stage order (`beforePermissions` -> `beforeOptions` -> `afterOptions`, global before command) across commands, components, and modals, and keep `stop()`/`stop(null)` (silent skip), `stop(reason)` (denial), and thrown/rejected errors (internal error) distinct. Keep non-command helpers outside `@AutoLoad()` subcommand directories.
+- **Client lifecycle**: Do not make `start()` auto-upload application commands (`uploadCommands()` stays explicit), and do not expand `BaseClient.close()` beyond plugin teardown without an explicit public lifecycle decision. Treat `HttpClient.start()`'s HTTP-server wiring as an incomplete contract before extending it.
+- **Errors & logging**:
+  - Use `SeyfertError` (`src/common/it/error.ts`) for framework validation and runtime errors: reuse matching codes, preserve `cause` when wrapping, and build validation metadata with `createValidationMetadata()`.
+  - Plugin lifecycle failures use plugin error wrappers / aggregate errors, not generic `SeyfertError`. Keep plugin `meta` descriptive and use `shared` for cross-plugin capabilities.
+  - Use the owning logger or `client.debugger` instead of `console.*` where a logger exists.
 
-For cross-cutting work, apply every table row matching an affected path or
-verification step. A nearest-path guide is insufficient when the contract
-crosses ownership boundaries.
+## Style & Conventions
 
-## Source of truth
+- Use `node:` specifiers for Node built-ins and extensionless relative imports in `src/`.
+- Match surrounding code and avoid stylistic churn: do not globally rewrite `interface` vs `type`, function declarations vs arrows, default exports, casts, non-null assertions, braces, or unrelated formatting.
+- Prefer `@ts-expect-error` over `@ts-ignore`, and explain the invariant on every new suppression.
+- Do not add speculative compatibility layers, unrelated cleanup, or TODOs in place of in-scope work.
 
-Use this order when sources disagree:
-1. The current checkout and branch.
-2. `src/` runtime code and exported types.
-3. The tests and compiler contracts in `tests/`.
-4. Generated declarations from a fresh local build.
-5. Public documentation and external examples.
+## Testing & Verification
 
-Never prefer remembered, published, or documented APIs over this branch. Read
-`package.json`, `src/index.ts`, the feature barrel, implementation, closest
-tests, and routed guides. `lib/` is generated/untracked: build for declarations;
-never edit or include it.
+- **Coverage policy**: Test critical failures — permissions/auth, wire payloads, state integrity, lifecycle cleanup, async rejection/order, and public type inference regressions. Do not add tests for trivial getters/setters, embed text, constructor inventories, private array shapes, or diagnostic wording. Keep one primary test owner per regression.
+- **Type contracts and runtime tests**: Prove public/type changes with compile-time contract tests (`tests/*.ts` checked against built `lib/index.d.ts`, including `tests/exact-optional-tsconfig.json` and `tests/plugin-authoring-tsconfig.json`), not only runtime tests. Use `@slipher/testing` for Discord-facing flows and focused Vitest units (`*.test.mts`) for internal logic.
+- **Shared state in Vitest**: `tests/vitest.config.mts` disables file parallelism and isolation. Always restore spies, mocks, globals, timers, and temp directories in `finally`/`afterEach`, and never rely on execution order.
+- **Test imports**: Do not normalize test import sources — `../src/...`, `../lib/...`, and `seyfert` intentionally target internal, emitted, and consumer surfaces.
+- **Verification commands & gotchas**:
+  - Read-only checks: `pnpm run check` (Biome), `pnpm run lint:types` (veslint), `pnpm run test:types`, `pnpm test`.
+  - Mutating scripts: `check:write`, `check-h`, `lint`, and `format` pass `--write`. Use `./node_modules/.bin/biome check --write <file>` to format only touched files.
+  - When changing portability, workers, filesystem, Web APIs, or transport code, also verify the Bun CI path (`bun run build`, `bun check --no-script --project tests/tsconfig.json`, `bun check --no-script --project tests/exact-optional-tsconfig.json`, `bun --bun ./node_modules/vitest/vitest.mjs run --config ./tests/vitest.config.mts ./tests/`).
+  - CI checks `.github/workflows/**` with Biome but cannot auto-fix them; format workflow edits locally.
 
-## Before editing
+## Git & Releases
 
-1. Check status, branch, and diff; preserve unrelated work.
-2. Classify the contract: export, runtime, inference, gateway payload, REST
-   route, cache behavior, or internal implementation.
-3. Trace definition, barrels/root export, implementation, wrappers, direct
-   consumers, and tests before choosing the edit point.
-4. Prove public/type changes with compiler contracts, runtime changes with
-   executable regressions, and changes spanning both with both.
-5. Patch the owner; never hide core bugs behind consumer casts, duplicate
-   helpers, or docs-only workarounds.
-
-## Independent self-review
-
-Always self-review and validate proportionally. Independent review is only for
-large/material changes: root exports/declarations; registry/client inference;
-plugin lifecycle; gateway/worker behavior; cache; REST transport; runtime
-portability; behavior across owning subsystems; or explicit user request. Local
-low-risk fixes use main-thread review and targeted validation. The reviewer is
-a different, non-participant, read-only agent.
-- After implementation/validation stabilizes, spawn one reviewer. Context and
-  independence are separate. State its initial mode; default to `fresh`.
-  - `fresh`: start without prior task conversation or implementation context;
-    use for unbiased/anchoring-resistant, public/high-risk/ambiguous, or
-    requested context-free review. Reveal no rationale, intended solution, or
-    suspected weaknesses.
-  - `contextual`: provide the relevant prior readings and decisions when they
-    avoid repeated discovery, but require challenge, not defense.
-- Both modes read applicable instructions and inspect `git status`, staged,
-  unstaged, and full relevant untracked files (`git diff` is insufficient),
-  then report correctness/regression risks without editing.
-- Verify findings, fix only confirmed issues, and rerun checks. After edits,
-  follow up with the same reviewer, identify the final change set, and state it
-  is reused, not newly fresh. A fresh reviewer retains its review context and
-  findings without receiving implementation history.
-- One reviewer per scope by default. Replace only if it joined implementation,
-  is unavailable/failed, needed specialty or context mode materially changes,
-  or the user asks for a new perspective.
-
-## Release and Git boundaries
-
-- Do not add a changeset unless explicitly requested; its configuration or
-  release automation does not authorize one during ordinary development.
-- Do not change package versions, release branches, workflows, tags, or publish
-  configuration unless the task explicitly requests release work.
-- Do not commit, push, open a PR, publish, or deploy unless explicitly
-  authorized.
-- Before authorized Git actions, re-check the branch and stage only intended
-  files.
-
-When a commit is authorized, `commitlint.config.js` and `.husky/commit-msg`
-enforce Conventional Commits. Use a concise title such as:
-
-```text
-fix(commands): preserve middleware rejection semantics
-feat: export logger types from the root
-feat!: remove a legacy public contract
-```
-
-Use a scope when it identifies the owning subsystem; it is optional. Use `!`
-and a `BREAKING CHANGE:` body only for a real breaking public contract. Recent
-history contains older exceptions, but they are not the rule for new commits.
-
-## Completion checklist
-
-Before handing off a change:
-- the edit is in the subsystem that owns the contract;
-- public exports, declarations, runtime behavior, and docs/comments agree;
-- direct callers and adjacent shared contexts were reviewed;
-- targeted tests prove the regression or contract;
-- the build/typecheck/full suite required by the blast radius passed freshly;
-- relevant Node/Bun behavior was checked when portability changed;
-- the full diff was read top to bottom;
-- when required, one different non-participant agent reviewed the final code in
-  the selected mode, was reused for follow-ups, and all confirmed findings were
-  resolved;
-- no generated `lib/`, debug output, secrets, dead scaffolding, unrelated
-  formatting, or user work is included;
-- no release or external action was inferred beyond the request;
-- any skipped verification has a concrete, disclosed residual risk.
+- Do not add a changeset, bump versions, or edit release/publish configuration unless explicitly requested.
+- Do not commit, push, open a PR, publish, or deploy unless explicitly authorized.
+- Commits must follow Conventional Commits (`commitlint.config.js`); use `!` and `BREAKING CHANGE:` only for real breaking public contracts.
+- `.husky/pre-commit` runs unscoped `biome check --write`; inspect `git diff` after committing for unrelated spillover.

@@ -42,6 +42,7 @@ export class RoleShorter extends BaseShorter {
 
 	/**
 	 * Retrieves a list of roles in the guild.
+	 * The cached roles are used only with the Guilds intent, which keeps them complete; otherwise Discord answers.
 	 * @param guildId The ID of the guild.
 	 * @param force Whether to force fetching roles from the API even if they exist in the cache.
 	 * @returns A Promise that resolves to an array of roles.
@@ -53,7 +54,8 @@ export class RoleShorter extends BaseShorter {
 
 	async listRaw(guildId: string, force = false) {
 		let roles: APIRole[] = [];
-		if (!force) {
+		// Without the Guilds intent, roles are cached one REST response at a time, so the cache may miss some.
+		if (!force && this.client.cache.hasRolesIntent) {
 			const cachedRoles = (await this.client.cache.roles?.valuesRaw(guildId)) ?? [];
 			if (cachedRoles.length) {
 				return cachedRoles;

@@ -2,7 +2,7 @@ import { promises } from 'node:fs';
 import { join } from 'node:path';
 import { ApiHandler, type RestObserverEntry } from '../api';
 import { isBufferLike } from '../api/utils/utils';
-import type { Adapter, CacheQueries, DisabledCache } from '../cache';
+import type { Adapter, CacheQueries, CacheStructuresOptions, DisabledCache } from '../cache';
 import { Cache, MemoryAdapter } from '../cache';
 import type {
 	CommandContext,
@@ -358,6 +358,7 @@ export class BaseClient {
 				}
 			}
 			if (cache.trackMemberCount !== undefined) this.cache.trackMemberCount = cache.trackMemberCount;
+			if (cache.structures !== undefined) this.cache.configureStructures(cache.structures);
 			if (cache.adapter) this.cache.adapter = cache.adapter;
 			if (cache.disabledCache !== undefined) this.refreshPluginCacheResources(disabledCache);
 		}
@@ -1483,6 +1484,20 @@ export interface ServicesOptions {
 		 * ordering is local to this client, including when its adapter uses shared storage such as Redis.
 		 */
 		trackMemberCount?: boolean;
+		/**
+		 * Reuse built structures between `get` calls on guilds, channels, roles, and overwrites. `true` enables every
+		 * resource and an object enables the resources set to `true`. A kept structure lives until its cache entry is
+		 * written or removed, so memory grows with the number of entries read, up to one structure per cached entry.
+		 *
+		 * A reused structure is shared by every caller that reads the same entry until the entry changes, so mutating
+		 * it, including its permission bit fields, is visible to them. Reuse only applies to a built-in `MemoryAdapter`
+		 * read with the resources' stock keys, and only when the adapter's methods are not overridden at the time a
+		 * resource first reads from it. Changes that bypass those methods are not detected: replacing an adapter method
+		 * afterwards, mutating a payload returned by `raw()`, or writing to `buckets`. A codec's `decode` runs once per
+		 * kept structure rather than on every read, and replacing `Transformers` only affects entries built afterwards.
+		 * Defaults to `false`.
+		 */
+		structures?: CacheStructuresOptions;
 	};
 	langs?: {
 		default?: string;

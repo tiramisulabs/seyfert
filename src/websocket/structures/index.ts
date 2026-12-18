@@ -54,13 +54,16 @@ export class DynamicBucket {
 					}, this.options.refillInterval);
 					this.refillsAt = Date.now() + this.options.refillInterval;
 				}
-			} else if (this.refillsAt) {
-				const now = Date.now();
-				if (this.refillsAt > now) {
-					this.options.debugger?.info(`Waiting ${this.refillsAt - now}ms to process queue`);
-					await delay(this.refillsAt - now);
-					this.used = 0;
+			} else {
+				// The refill timer can still be pending past its deadline, for example behind a slow packet handler.
+				// Refill an elapsed window here instead of looping until that timer runs, and otherwise wait on a
+				// timer so heartbeats keep running.
+				const wait = this.refillsAt === undefined ? this.options.refillInterval : this.refillsAt - Date.now();
+				if (wait > 0) {
+					this.options.debugger?.info(`Waiting ${wait}ms to process queue`);
+					await delay(wait);
 				}
+				this.refill();
 			}
 		}
 		this.processing = false;

@@ -1,10 +1,14 @@
 import type {
 	APIButtonComponent,
+	APICollapsibleComponent,
+	APICollapsibleItem,
+	APICollapsibleItemComponents,
 	APIContainerComponent,
 	APIContainerComponents,
 	APIFileComponent,
 	APIMediaGalleryComponent,
 	APIMediaGalleryItems,
+	APIOverflowMenuComponent,
 	APISectionComponent,
 	APIThumbnailComponent,
 	APITopLevelComponent,
@@ -36,19 +40,41 @@ export interface RESTAPIFileComponent extends Omit<APIFileComponent, 'file'> {
 
 /** Section payload whose thumbnail accessory uses outbound media fields. */
 export interface RESTAPISectionComponent extends Omit<APISectionComponent, 'accessory'> {
-	accessory: APIButtonComponent | RESTAPIThumbnailComponent;
+	accessory: APIButtonComponent | RESTAPIThumbnailComponent | APIOverflowMenuComponent;
+}
+
+/** Component payloads accepted inside a collapsible item. */
+export type RESTAPICollapsibleItemComponents =
+	| Exclude<APICollapsibleItemComponents, APISectionComponent | APIMediaGalleryComponent | APIFileComponent>
+	| RESTAPISectionComponent
+	| RESTAPIMediaGalleryComponent
+	| RESTAPIFileComponent;
+
+/** Collapsible item payload containing outbound components. */
+export interface RESTAPICollapsibleItem extends Omit<APICollapsibleItem, 'components'> {
+	components: RESTAPICollapsibleItemComponents[];
+}
+
+/** Collapsible payload containing outbound items. */
+export interface RESTAPICollapsibleComponent extends Omit<APICollapsibleComponent, 'items'> {
+	items: RESTAPICollapsibleItem[];
 }
 
 /** Component payloads accepted inside a container. */
 export type RESTAPIContainerComponents =
 	| Exclude<
 			APIContainerComponents,
-			APISectionComponent | APIMediaGalleryComponent | APIFileComponent | APIThumbnailComponent
+			| APISectionComponent
+			| APIMediaGalleryComponent
+			| APIFileComponent
+			| APIThumbnailComponent
+			| APICollapsibleComponent
 	  >
 	| RESTAPISectionComponent
 	| RESTAPIMediaGalleryComponent
 	| RESTAPIFileComponent
-	| RESTAPIThumbnailComponent;
+	| RESTAPIThumbnailComponent
+	| RESTAPICollapsibleComponent;
 
 /** Container payload containing outbound components. */
 export interface RESTAPIContainerComponent extends Omit<APIContainerComponent, 'components'> {
@@ -59,9 +85,14 @@ export interface RESTAPIContainerComponent extends Omit<APIContainerComponent, '
 export type RESTAPITopLevelComponent =
 	| Exclude<
 			APITopLevelComponent,
-			APIContainerComponent | APISectionComponent | APIMediaGalleryComponent | APIFileComponent
+			| APIContainerComponent
+			| APISectionComponent
+			| APIMediaGalleryComponent
+			| APIFileComponent
+			| APICollapsibleComponent
 	  >
 	| RESTAPIContainerComponent
 	| RESTAPISectionComponent
 	| RESTAPIMediaGalleryComponent
-	| RESTAPIFileComponent;
+	| RESTAPIFileComponent
+	| RESTAPICollapsibleComponent;

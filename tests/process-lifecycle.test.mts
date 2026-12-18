@@ -8,22 +8,8 @@ async function runToExit(source: string) {
 }
 
 describe('process lifecycle', () => {
-	test.each([
-		['gateway', 'new ShardManager(options).startResharder()'],
-		[
-			'workers',
-			`new WorkerManager({
-			...options,
-			mode: 'custom',
-			adapter: { spawn() {}, postMessage() {} },
-			heartbeaterInterval: 0,
-			getRC: () => ({ token: 'token', intents: 0, locations: { base: '' } }),
-		}).start()`,
-		],
-	])(
-		'%s allows the process to exit after foreground work completes',
-		async (_name, start) => {
-			const { stdout, stderr } = await runToExit(`
+	test('gateway and worker managers allow the process to exit after foreground work completes', async () => {
+		const { stdout, stderr } = await runToExit(`
 			import { ShardManager, WorkerManager } from './lib/index.js';
 			const info = {
 				shards: 1,
@@ -34,14 +20,18 @@ describe('process lifecycle', () => {
 				token: 'token', intents: 0, info, handlePayload() {},
 				resharding: { getInfo: async () => info },
 			};
-			await ${start};
-			await new Promise(resolve => setTimeout(resolve, 10));
+			await new ShardManager(options).startResharder();
+			await new WorkerManager({
+				...options,
+				mode: 'custom',
+				adapter: { spawn() {}, postMessage() {} },
+				heartbeaterInterval: 0,
+				getRC: () => ({ token: 'token', intents: 0, locations: { base: '' } }),
+			}).start();
 			console.log('completed');
 		`);
 
-			expect(stdout.trim()).toBe('completed');
-			expect(stderr).toBe('');
-		},
-		10_000,
-	);
+		expect(stdout.trim()).toBe('completed');
+		expect(stderr).toBe('');
+	}, 10_000);
 });

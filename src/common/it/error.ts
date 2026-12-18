@@ -158,6 +158,7 @@ export const SeyfertErrorMessages = {
 	CACHE_OVERWRITE_NOT_FOUND: 'Overwrite cache entry was not found.',
 	CACHE_OVERWRITES_COUNT_NOT_ZERO: 'Overwrites count should be zero.',
 	INVALID_RETRY_AFTER: 'Could not extract retry_after from 429 response.',
+	API_REQUEST_TIMEOUT: 'REST request timed out.',
 	GUILD_SEARCH_INDEX_NOT_READY: 'Guild search index is not yet available.',
 };
 

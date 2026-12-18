@@ -6,6 +6,8 @@ export class Bucket {
 		next: (cb: () => void, resolve: (data: any) => void, reject: (err: unknown) => void) => any;
 		resolve: (data: any) => void;
 		reject: (err: unknown) => void;
+		/** Set when the caller aborts while the entry is queued; the entry is skipped without spending `remaining`. */
+		cancelled?: boolean;
 	}[] = [];
 	processing?: NodeJS.Timeout | boolean;
 	processingResetAfter?: NodeJS.Timeout | boolean;
@@ -15,9 +17,11 @@ export class Bucket {
 	}
 
 	process(override = false) {
+		this.dropCancelled();
 		if (!this.queue.length) {
-			if (this.processing) {
-				clearTimeout(this.processing as NodeJS.Timeout);
+			// `true` marks an in-flight request; only its own next() may release that slot.
+			if (this.processing && this.processing !== true) {
+				clearTimeout(this.processing);
 				this.processing = false;
 			}
 			return;
@@ -47,6 +51,9 @@ export class Bucket {
 		const shift = this.queue.shift()!;
 		shift.next(
 			() => {
+				// Drop cancelled entries here too: process(true) on a queue that drains to empty would keep the
+				// in-flight marker and wedge every later push().
+				this.dropCancelled();
 				if (this.queue.length > 0) {
 					this.process(true);
 				} else {
@@ -56,6 +63,10 @@ export class Bucket {
 			shift.resolve,
 			shift.reject,
 		);
+	}
+
+	private dropCancelled() {
+		while (this.queue[0]?.cancelled) this.queue.shift();
 	}
 
 	push(func: this['queue'][number], unshift?: boolean) {

@@ -27,7 +27,7 @@ export interface APIUnavailableGuild {
 /**
  * https://docs.discord.com/developers/resources/guild#guild-object-guild-structure
  */
-export interface APIPartialGuild extends Omit<APIUnavailableGuild, 'unavailable'>, Pick<APIGuild, 'welcome_screen'> {
+export interface APIPartialGuild extends Omit<APIUnavailableGuild, 'unavailable'> {
 	/**
 	 * Guild name (2-100 characters, excluding trailing and leading whitespace)
 	 */
@@ -70,6 +70,12 @@ export interface APIPartialGuild extends Omit<APIUnavailableGuild, 'unavailable'
 	 * The vanity url code for the guild
 	 */
 	vanity_url_code?: string | null;
+	/**
+	 * The welcome screen of a Community guild, shown to new members
+	 *
+	 * Returned in the invite object
+	 */
+	welcome_screen?: APIGuildWelcomeScreen;
 }
 
 /**
@@ -242,12 +248,6 @@ export interface APIGuild extends APIPartialGuild {
 	 * returned from the `GET /guilds/<id>` and `/users/@me/guilds` (OAuth2) endpoints when `with_counts` is `true`
 	 */
 	approximate_presence_count?: number;
-	/**
-	 * The welcome screen of a Community guild, shown to new members
-	 *
-	 * Returned in the invite object
-	 */
-	welcome_screen?: APIGuildWelcomeScreen;
 	/**
 	 * The nsfw level of the guild
 	 *

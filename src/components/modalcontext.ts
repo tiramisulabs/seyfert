@@ -110,6 +110,13 @@ export class ModalContext<
 		return this.interaction.getCheckbox(customId);
 	}
 
+	getColor(customId: string, required: true): number;
+	getColor(customId: string, required?: false): number | void;
+	getColor(customId: string, required?: boolean): number | void {
+		if (required) return this.interaction.getColor(customId, true);
+		return this.interaction.getColor(customId);
+	}
+
 	getInputValue(customId: string, required: true): string | string[];
 	getInputValue(customId: string, required?: false): string | string[] | undefined;
 	getInputValue(customId: string, required?: boolean): string | string[] | undefined {

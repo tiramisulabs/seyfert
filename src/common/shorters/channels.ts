@@ -342,8 +342,14 @@ export class ChannelShorter extends BaseShorter {
 		return result.map(message => Transformers.Message(this.client, message));
 	}
 
-	setVoiceStatus(channelId: string, status: string | null = null) {
-		return this.client.proxy.channels(channelId)['voice-status'].put({ body: { status } });
+	/**
+	 * Sets the status of a voice channel.
+	 * @param channelId The ID of the voice channel.
+	 * @param status The new status, or `null` to clear it.
+	 * @param reason The reason for setting the status.
+	 */
+	setVoiceStatus(channelId: string, status: string | null = null, reason?: string) {
+		return this.client.proxy.channels(channelId)['voice-status'].put({ body: { status }, reason });
 	}
 }
 

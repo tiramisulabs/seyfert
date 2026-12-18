@@ -2,11 +2,12 @@ import { createValidationMetadata, type RestOrArray, SeyfertError } from '../com
 import { ComponentType, type RESTAPISectionComponent } from '../types';
 import { type Button, fromComponent } from '.';
 import { BaseComponentBuilder } from './Base';
+import type { OverflowMenu } from './OverflowMenu';
 import type { TextDisplay } from './TextDisplay';
 import type { Thumbnail } from './Thumbnail';
 
 export class Section<
-	Ac extends Button | Thumbnail = Button | Thumbnail,
+	Ac extends Button | Thumbnail | OverflowMenu = Button | Thumbnail | OverflowMenu,
 > extends BaseComponentBuilder<RESTAPISectionComponent> {
 	components: TextDisplay[];
 	accessory?: Ac;

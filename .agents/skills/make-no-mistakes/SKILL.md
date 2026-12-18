@@ -1,6 +1,11 @@
 ---
 name: make-no-mistakes
-description: Apply proportional rigor to high-risk implementation or operations involving public contracts, security, payments, data, production, migrations, or exhaustive scope.
+description: >-
+  Apply proportional rigor to high-risk implementation or operations involving
+  public contracts, security, payments, data, production, migrations, real or
+  repeated bugs, or exhaustive scope ("all", "every"). Also use under explicit
+  rigor requests or /make-no-mistakes. Not for read-only explanations or trivial
+  edits.
 ---
 
 # Make No Mistakes
@@ -21,7 +26,7 @@ Establish the requested outcome, relevant authority, and evidence that would pro
 
 Choose the smallest coherent root-cause change that preserves supported behavior outside the request. Routine implementation decisions within that outcome do not require renewed approval. Stop only when a decision would materially change the target, public contract, cost, irreversibility, or authorized external effect.
 
-Preserve unrelated work. Do not infer authority to commit, push, publish, deploy, install globally, mutate production, or perform destructive cleanup from authorization to implement or investigate. Do not ask again for an action and target already authorized unless inspection reveals a materially different effect.
+Preserve unrelated work. Do not infer authority to commit, push, publish, deploy, install globally, mutate production, or perform destructive cleanup from authorization to implement or investigate alone (follow an explicit user instruction or active repository workflow policy when it grants specific actions). Do not ask again for an action and target already authorized unless inspection reveals a materially different effect.
 
 ## Verify proportionally
 

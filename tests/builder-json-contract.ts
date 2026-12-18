@@ -87,5 +87,7 @@ webhook.components = [{ type: ComponentType.File, file: { url: 'attachment://ima
 webhookEdit.components = [{ type: ComponentType.File, file: { url: 'attachment://image.png', flags: 1 } }];
 // @ts-expect-error interaction responses inherit the outbound media restriction
 interaction.components = [{ type: ComponentType.File, file: { url: 'attachment://image.png', flags: 1 } }];
+// @ts-expect-error collapsible items restrict nested section thumbnails to outbound media
+create.components = [{ type: ComponentType.Collapsible, items: [{ label: 'Preview', components: [{ type: ComponentType.Section, components: [], accessory: { type: ComponentType.Thumbnail, media: { url: 'https://example.com/image.png', width: 1 } } }] }] }];
 // @ts-expect-error higher-level write helpers expose outbound JSON for raw components
 highLevelMessage.components = [{ type: ComponentType.File, file: { url: 'attachment://image.png', flags: 1 } }];

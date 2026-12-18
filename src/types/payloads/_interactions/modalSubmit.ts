@@ -47,6 +47,14 @@ export interface ModalSubmitCheckboxData extends ModalSubmitComponent {
 
 export type ModalSubmitCheckbox = ModalSubmitInsideLabel<ModalSubmitCheckboxData>;
 
+export interface ModalSubmitColorPickerData extends ModalSubmitComponent {
+	type: ComponentType.ColorPicker;
+	/** The selected RGB color, or `null` when the picker is optional and no color was selected */
+	value: number | null;
+}
+
+export type ModalSubmitColorPicker = ModalSubmitInsideLabel<ModalSubmitColorPickerData>;
+
 export interface ModalSubmitTextInputData extends ModalSubmitComponent {
 	type: ComponentType.TextInput;
 	value: string;
@@ -70,6 +78,7 @@ export type ModalSubmitInsideLabelData =
 	| ModalSubmitRadioGroupData
 	| ModalSubmitCheckboxGroupData
 	| ModalSubmitCheckboxData
+	| ModalSubmitColorPickerData
 	| ModalSubmitTextInputData
 	| ModalSubmitSelectMenuData
 	| ModalSubmitFileUploadData;

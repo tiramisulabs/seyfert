@@ -250,22 +250,25 @@ export class MemberShorter extends BaseShorter {
 	 * @param guildId The ID of the guild.
 	 * @param memberId The ID of the member to add the role to.
 	 * @param id The ID of the role to add.
+	 * @param reason The reason for adding the role.
 	 */
-	addRole(guildId: string, memberId: string, id: string) {
-		return this.client.proxy.guilds(guildId).members(memberId).roles(id).put();
+	addRole(guildId: string, memberId: string, id: string, reason?: string) {
+		return this.client.proxy.guilds(guildId).members(memberId).roles(id).put({ reason });
 	}
 	/**
 	 * Removes a role from a guild member.
 	 * @param guildId The ID of the guild.
 	 * @param memberId The ID of the member to remove the role from.
 	 * @param id The ID of the role to remove.
+	 * @param reason The reason for removing the role.
 	 */
-	removeRole(guildId: string, memberId: string, id: string) {
-		return this.client.proxy.guilds(guildId).members(memberId).roles(id).delete();
+	removeRole(guildId: string, memberId: string, id: string, reason?: string) {
+		return this.client.proxy.guilds(guildId).members(memberId).roles(id).delete({ reason });
 	}
 
 	async listRoles(guildId: string, memberId: string, force = false): Promise<GuildRoleStructure[]> {
-		if (!force) {
+		// Only the Guilds intent keeps the role cache complete; a partial one would drop roles such as @everyone.
+		if (!force && this.client.cache.hasRolesIntent) {
 			const member = await this.client.cache.members?.get(memberId, guildId);
 			if (member) {
 				const roles = (await this.client.cache.roles?.bulk([...member.roles.keys])) ?? [];

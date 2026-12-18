@@ -58,15 +58,21 @@ describe('CommandContext.fetchMember', () => {
 		expect(bot.restCalls(Routes.fetchMember)).toHaveLength(0);
 	});
 
-	test('fetches the invoking author member through flow mode after a cache miss', async () => {
+	test('fetches through flow after a cache miss and through rest even with a cache hit', async () => {
 		const { guild, member, user, world } = memberWorld();
-		await using bot = await createMockBot({ commands: [fetchMemberCommand('flow')], world });
-		await bot.client.cache.members?.remove(user.id, guild.id);
+		await using flowBot = await createMockBot({ commands: [fetchMemberCommand('flow')], world });
+		await flowBot.client.cache.members?.remove(user.id, guild.id);
 
-		const result = await bot.slash({ name: 'fetch-member', guildId: guild.id, user, member });
+		const flowResult = await flowBot.slash({ name: 'fetch-member', guildId: guild.id, user, member });
+		expect(flowResult.content).toBe(user.id);
+		expect(flowBot.restCalls(Routes.fetchMember)).toContainEqual(
+			expect.objectContaining({ params: { guildId: guild.id, userId: user.id } }),
+		);
 
-		expect(result.content).toBe(user.id);
-		expect(bot.restCalls(Routes.fetchMember)).toContainEqual(
+		await using restBot = await createMockBot({ commands: [fetchMemberCommand('rest')], world });
+		const restResult = await restBot.slash({ name: 'fetch-member', guildId: guild.id, user, member });
+		expect(restResult.content).toBe(user.id);
+		expect(restBot.restCalls(Routes.fetchMember)).toContainEqual(
 			expect.objectContaining({ params: { guildId: guild.id, userId: user.id } }),
 		);
 	});
@@ -123,46 +129,24 @@ describe('CommandContext.fetchMember', () => {
 		expect(bot.restCalls(Routes.fetchMember)).toHaveLength(0);
 	});
 
-	test('fetches the invoking author member through rest mode even with a cache hit', async () => {
-		const { guild, member, user, world } = memberWorld();
-		await using bot = await createMockBot({ commands: [fetchMemberCommand('rest')], world });
-
-		const result = await bot.slash({ name: 'fetch-member', guildId: guild.id, user, member });
-
-		expect(result.content).toBe(user.id);
-		expect(bot.restCalls(Routes.fetchMember)).toContainEqual(
-			expect.objectContaining({ params: { guildId: guild.id, userId: user.id } }),
-		);
-	});
-
-	test('returns undefined outside guilds without fetching', async () => {
+	test('returns undefined outside guilds without fetching and preserves async cache promises', async () => {
 		await using bot = await createMockBot({ commands: [fetchMemberCommand('rest')] });
-
 		const result = await bot.slash({ name: 'fetch-member', guildId: null });
-
 		expect(result.content).toBe('none');
 		expect(bot.restCalls(Routes.fetchMember)).toHaveLength(0);
-	});
 
-	test('returns promise fallbacks for async cache misses', async () => {
-		const { cacheGet, ctx, fetch } = createAsyncContext('guild-1');
+		const inGuild = createAsyncContext('guild-1');
+		const guildCached = inGuild.ctx.fetchMember('cache');
+		expect(guildCached).toBeInstanceOf(Promise);
+		await expect(guildCached).resolves.toBeUndefined();
+		expect(inGuild.cacheGet).toHaveBeenCalledWith('author-1', 'guild-1');
+		expect(inGuild.fetch).not.toHaveBeenCalled();
 
-		const cached = ctx.fetchMember('cache');
-
-		expect(cached).toBeInstanceOf(Promise);
-		await expect(cached).resolves.toBeUndefined();
-		expect(cacheGet).toHaveBeenCalledWith('author-1', 'guild-1');
-		expect(fetch).not.toHaveBeenCalled();
-	});
-
-	test('returns promise fallbacks outside guilds with async cache', async () => {
-		const { cacheGet, ctx, fetch } = createAsyncContext();
-
-		const cached = ctx.fetchMember('cache');
-
-		expect(cached).toBeInstanceOf(Promise);
-		await expect(cached).resolves.toBeUndefined();
-		expect(cacheGet).not.toHaveBeenCalled();
-		expect(fetch).not.toHaveBeenCalled();
+		const outsideGuild = createAsyncContext();
+		const dmCached = outsideGuild.ctx.fetchMember('cache');
+		expect(dmCached).toBeInstanceOf(Promise);
+		await expect(dmCached).resolves.toBeUndefined();
+		expect(outsideGuild.cacheGet).not.toHaveBeenCalled();
+		expect(outsideGuild.fetch).not.toHaveBeenCalled();
 	});
 });

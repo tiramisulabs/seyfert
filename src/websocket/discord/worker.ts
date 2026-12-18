@@ -77,6 +77,8 @@ export type WorkerSendEvalResponse = CreateWorkerMessage<
 	'EVAL_RESPONSE',
 	{
 		response: unknown;
+		/** Set when the callback threw or rejected, or its result could not be sent. */
+		error?: SerializedWorkerError;
 		nonce: string;
 	}
 >;

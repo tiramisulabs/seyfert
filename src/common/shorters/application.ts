@@ -1,10 +1,10 @@
-import { CacheFrom, resolveImage } from '../..';
+// Import through the root entrypoint so it initializes before the client barrel cycle reaches this module.
 import {
 	type ApplicationEmojiStructure,
 	type ApplicationStructure,
 	type EntitlementStructure,
 	Transformers,
-} from '../../client';
+} from '../..';
 import type {
 	APIEntitlement,
 	RESTGetAPIEntitlementsQuery,
@@ -18,71 +18,42 @@ import { BaseShorter } from './base';
 export class ApplicationShorter extends BaseShorter {
 	/**
 	 * Lists the emojis for the application.
-	 * @returns The emojis.
+	 * @deprecated Use `client.emojis.application.list()` instead.
 	 */
-	async listEmojis(force = false): Promise<ApplicationEmojiStructure[]> {
-		if (!force) {
-			const cached = (await this.client.cache.emojis?.values(this.client.applicationId)) as
-				| ApplicationEmojiStructure[]
-				| undefined;
-			if (cached?.length) return cached;
-		}
-		const data = await this.client.proxy.applications(this.client.applicationId).emojis.get();
-		await this.client.cache.emojis?.set(
-			CacheFrom.Rest,
-			data.items.map(e => [e.id, e]),
-			this.client.applicationId,
-		);
-		return data.items.map(e => Transformers.ApplicationEmoji(this.client, e));
+	listEmojis(force = false): Promise<ApplicationEmojiStructure[]> {
+		return this.client.emojis.application.list(force);
 	}
+
 	/**
 	 * Gets an emoji for the application.
-	 * @param emojiId The ID of the emoji.
-	 * @returns The emoji.
+	 * @deprecated Use `client.emojis.application.fetch()` instead.
 	 */
-	async getEmoji(emojiId: string, force = false): Promise<ApplicationEmojiStructure> {
-		if (!force) {
-			const cached = (await this.client.cache.emojis?.get(emojiId)) as ApplicationEmojiStructure;
-			if (cached) return cached;
-		}
-		const data = await this.client.proxy.applications(this.client.applicationId).emojis(emojiId).get();
-		await this.client.cache.emojis?.set(CacheFrom.Rest, data.id, this.client.applicationId, data);
-		return Transformers.ApplicationEmoji(this.client, data);
+	getEmoji(emojiId: string, force = false): Promise<ApplicationEmojiStructure> {
+		return this.client.emojis.application.fetch(emojiId, force);
 	}
 
 	/**
 	 * Creates a new emoji for the application.
-	 * @param body.name The name of the emoji.
-	 * @param body.image The [image data string](https://docs.discord.com/developers/reference#image-data) of the emoji.
-	 * @returns The created emoji.
+	 * @deprecated Use `client.emojis.application.create()` instead.
 	 */
-	async createEmoji(raw: ApplicationEmojiResolvable): Promise<ApplicationEmojiStructure> {
-		const data = await this.client.proxy
-			.applications(this.client.applicationId)
-			.emojis.post({ body: { ...raw, image: await resolveImage(raw.image) } });
-		await this.client.cache.emojis?.set(CacheFrom.Rest, data.id, this.client.applicationId, data);
-		return Transformers.ApplicationEmoji(this.client, data);
+	createEmoji(raw: ApplicationEmojiResolvable): Promise<ApplicationEmojiStructure> {
+		return this.client.emojis.application.create(raw);
 	}
 
 	/**
 	 * Edits an emoji for the application.
-	 * @param emojiId The ID of the emoji.
-	 * @param body.name The new name of the emoji.
-	 * @returns The edited emoji.
+	 * @deprecated Use `client.emojis.application.edit()` instead.
 	 */
-	async editEmoji(emojiId: string, body: RESTPatchAPIApplicationEmojiJSONBody): Promise<ApplicationEmojiStructure> {
-		const data = await this.client.proxy.applications(this.client.applicationId).emojis(emojiId).patch({ body });
-		await this.client.cache.emojis?.patch(CacheFrom.Rest, emojiId, this.client.applicationId, data);
-		return Transformers.ApplicationEmoji(this.client, data);
+	editEmoji(emojiId: string, body: RESTPatchAPIApplicationEmojiJSONBody): Promise<ApplicationEmojiStructure> {
+		return this.client.emojis.application.edit(emojiId, body);
 	}
 
 	/**
 	 * Deletes an emoji for the application.
-	 * @param emojiId The ID of the emoji.
+	 * @deprecated Use `client.emojis.application.delete()` instead.
 	 */
-	async deleteEmoji(emojiId: string) {
-		await this.client.proxy.applications(this.client.applicationId).emojis(emojiId).delete();
-		await this.client.cache.emojis?.remove(emojiId, this.client.applicationId);
+	deleteEmoji(emojiId: string): Promise<void> {
+		return this.client.emojis.application.delete(emojiId);
 	}
 
 	/**

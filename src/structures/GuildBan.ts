@@ -14,8 +14,8 @@ export class GuildBan extends DiscordBase {
 		data: APIBan | ActuallyBan,
 		readonly guildId: string,
 	) {
-		const id = 'user' in data ? data.user.id : data.id;
-		super(client, { ...data, id });
+		super(client, data as (APIBan | ActuallyBan) & { id: string });
+		this.id = 'user' in data ? data.user.id : data.id;
 	}
 
 	create(options?: BanOptions) {

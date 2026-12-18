@@ -57,6 +57,7 @@ describeBun('Bun native WebSocket transport', () => {
 	test('BaseSocket preserves native text, binary, ping, and close behavior', async () => {
 		const messages: (string | Buffer)[] = [];
 		const serverMessages: string[] = [];
+		const receivedTwo = Promise.withResolvers<void>();
 		const server = bun!.serve({
 			port: 0,
 			fetch(request, server) {
@@ -75,17 +76,19 @@ describeBun('Bun native WebSocket transport', () => {
 		const opened = Promise.withResolvers<void>();
 		const closed = Promise.withResolvers<{ code: number; reason: string }>();
 		socket.onopen = () => opened.resolve();
-		socket.onmessage = event => messages.push(event.data);
+		socket.onmessage = event => {
+			messages.push(event.data);
+			if (messages.length === 2) receivedTwo.resolve();
+		};
 		socket.onclose = event => closed.resolve(event);
 
 		try {
 			await opened.promise;
 			socket.send('client-payload');
 
-			await vi.waitFor(() => {
-				expect(serverMessages).toEqual(['client-payload']);
-				expect(messages).toHaveLength(2);
-			});
+			await receivedTwo.promise;
+			expect(serverMessages).toEqual(['client-payload']);
+			expect(messages).toHaveLength(2);
 			expect(messages[0]).toBe('text-payload');
 			expect(Buffer.isBuffer(messages[1])).toBe(true);
 			expect(messages[1]).toEqual(Buffer.from([1, 2, 3]));
@@ -104,6 +107,8 @@ describeBun('Bun native WebSocket transport', () => {
 
 	test('Shard completes a gateway handshake through the native transport', async () => {
 		const gatewayMessages: GatewaySendPayload[] = [];
+		const identified = Promise.withResolvers<void>();
+		const disconnected = Promise.withResolvers<void>();
 		const server = bun!.serve({
 			port: 0,
 			fetch(request, server) {
@@ -123,28 +128,32 @@ describeBun('Bun native WebSocket transport', () => {
 				},
 				message(_socket, data) {
 					gatewayMessages.push(JSON.parse(data.toString()));
+					identified.resolve();
 				},
 			},
 		});
-		const onShardDisconnect = vi.fn();
+		const onShardDisconnect = vi.fn(() => disconnected.resolve());
 		const shard = new Shard(0, createOptions(`ws://127.0.0.1:${server.port}`, onShardDisconnect));
 		shard.connectTimeout.wait = vi.fn().mockResolvedValue(true);
 
 		try {
 			await shard.connect();
-			await vi.waitFor(() => expect(gatewayMessages).toHaveLength(1));
+			await identified.promise;
+			expect(gatewayMessages).toHaveLength(1);
 			expect(gatewayMessages[0]).toMatchObject({
 				op: GatewayOpcodes.Identify,
 				d: { token: 'Bot token', compress: false },
 			});
 		} finally {
 			shard.disconnect();
-			await vi.waitFor(() => expect(onShardDisconnect).toHaveBeenCalledOnce());
+			await disconnected.promise;
+			expect(onShardDisconnect).toHaveBeenCalledOnce();
 			server.stop(true);
 		}
 	});
 
 	test('Shard preserves its local close contract while Bun is still handshaking', async () => {
+		const disconnected = Promise.withResolvers<void>();
 		const server = bun!.serve({
 			port: 0,
 			fetch() {
@@ -154,21 +163,20 @@ describeBun('Bun native WebSocket transport', () => {
 				message() {},
 			},
 		});
-		const onShardDisconnect = vi.fn();
+		const onShardDisconnect = vi.fn(() => disconnected.resolve());
 		const shard = new Shard(0, createOptions(`ws://127.0.0.1:${server.port}`, onShardDisconnect));
 		shard.connectTimeout.wait = vi.fn().mockResolvedValue(true);
-		let disconnected = false;
+		let isDisconnected = false;
 
 		try {
 			await shard.connect();
 			expect(shard.websocket?.readyState).toBe(0);
 
 			shard.disconnect(ShardSocketCloseCodes.Shutdown);
-			disconnected = true;
-			await vi.waitFor(() => {
-				expect(shard.websocket?.readyState).toBe(3);
-				expect(onShardDisconnect).toHaveBeenCalledOnce();
-			});
+			isDisconnected = true;
+			await disconnected.promise;
+			await vi.waitFor(() => expect(shard.websocket?.readyState).toBe(3), { interval: 5 });
+			expect(onShardDisconnect).toHaveBeenCalledOnce();
 
 			expect(onShardDisconnect).toHaveBeenCalledWith({
 				shardId: 0,
@@ -176,7 +184,7 @@ describeBun('Bun native WebSocket transport', () => {
 				reason: 'Shard down request',
 			});
 		} finally {
-			if (!disconnected) shard.disconnect(ShardSocketCloseCodes.Shutdown);
+			if (!isDisconnected) shard.disconnect(ShardSocketCloseCodes.Shutdown);
 			server.stop(true);
 		}
 	});

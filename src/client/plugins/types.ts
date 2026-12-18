@@ -307,40 +307,37 @@ type PluginClosureOf<T, Depth extends number = 5> = [Depth] extends [0]
 	: T | PluginClosureOf<PluginImportsOf<T>, PluginClosureDepth[Depth]>;
 type PluginTupleClosure<TPlugins extends readonly AnySeyfertPlugin[]> = PluginClosureOf<TPlugins[number]>;
 
-export type ExtendOf<TPlugins extends readonly AnySeyfertPlugin[]> = UnionToIntersection<
-	PluginExtensionOf<PluginTupleClosure<TPlugins>>
+export type ExtendOf<TPlugins extends readonly AnySeyfertPlugin[]> = PluginRecord<
+	UnionToIntersection<PluginExtensionOf<PluginTupleClosure<TPlugins>>>
 >;
 
-export type ContextOf<TPlugins extends readonly AnySeyfertPlugin[]> = UnionToIntersection<
-	PluginContextOf<PluginTupleClosure<TPlugins>>
+export type ContextOf<TPlugins extends readonly AnySeyfertPlugin[]> = PluginRecord<
+	UnionToIntersection<PluginContextOf<PluginTupleClosure<TPlugins>>>
 >;
-export type MiddlewaresOf<TPlugins extends readonly AnySeyfertPlugin[]> = UnionToIntersection<
-	PluginMiddlewaresOf<PluginTupleClosure<TPlugins>>
+export type MiddlewaresOf<TPlugins extends readonly AnySeyfertPlugin[]> = PluginRecord<
+	UnionToIntersection<PluginMiddlewaresOf<PluginTupleClosure<TPlugins>>>
 >;
 
 export type RegisteredPlugins = SeyfertRegistry extends { plugins: infer T extends readonly AnySeyfertPlugin[] }
 	? T
 	: readonly [];
-export type RegisteredPluginExtension = Materialize<ExtendOf<RegisteredPlugins>>;
-export type RegisteredPluginContext = Materialize<ContextOf<RegisteredPlugins>>;
-export type RegisteredPluginMiddlewares = Materialize<MiddlewaresOf<RegisteredPlugins>>;
+export type RegisteredPluginExtension = ExtendOf<RegisteredPlugins>;
+export type RegisteredPluginContext = ContextOf<RegisteredPlugins>;
+export type RegisteredPluginMiddlewares = MiddlewaresOf<RegisteredPlugins>;
 export type PluginUsingClient<TPlugins extends readonly AnySeyfertPlugin[] = RegisteredPlugins> = BaseClient &
-	Materialize<ExtendOf<TPlugins>>;
-export type PluginContextMapOf<TPlugins extends readonly AnySeyfertPlugin[] = RegisteredPlugins> = Materialize<
-	ContextOf<TPlugins>
->;
-export type PluginMiddlewaresMapOf<TPlugins extends readonly AnySeyfertPlugin[] = RegisteredPlugins> = Materialize<
-	MiddlewaresOf<TPlugins>
->;
+	ExtendOf<TPlugins>;
+export type PluginContextMapOf<TPlugins extends readonly AnySeyfertPlugin[] = RegisteredPlugins> = ContextOf<TPlugins>;
+export type PluginMiddlewaresMapOf<TPlugins extends readonly AnySeyfertPlugin[] = RegisteredPlugins> =
+	MiddlewaresOf<TPlugins>;
 
 type UnionToIntersection<T> = (T extends unknown ? (value: T) => void : never) extends (value: infer R) => void
 	? R
 	: never;
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type IsOpenPluginMiddlewareMap<T> = IsAny<T> extends true ? true : string extends keyof T ? true : false;
-type Materialize<T> = {
-	[K in keyof T]: T[K];
-};
+// Normalize empty/open plugin intersections to `{}` without a mapped type, so plugins whose extensions
+// reference `UsingClient` do not trip TS2615 circular property resolution.
+type PluginRecord<T> = [T] extends [never] ? {} : [unknown] extends [T] ? {} : T;
 
 export type HandleableComponent = new () => ComponentCommand;
 export type HandleableModal = new () => ModalCommand;

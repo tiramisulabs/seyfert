@@ -295,7 +295,7 @@ export function replaceFileEntries<T extends { __filePath?: string }>(
  * @returns The converted object.
  */
 export function toSnakeCase<Obj extends Record<string, any>>(target: Obj): ObjectToSnake<Obj> {
-	return renameKeysDeep(target, ReplaceRegex.snake) as ObjectToSnake<Obj>;
+	return renameKeysDeep(target, snakeKey) as ObjectToSnake<Obj>;
 }
 
 /**
@@ -304,20 +304,71 @@ export function toSnakeCase<Obj extends Record<string, any>>(target: Obj): Objec
  * @returns The converted object.
  */
 export function toCamelCase<Obj extends Record<string, any>>(target: Obj): ObjectToLower<Obj> {
-	return renameKeysDeep(target, ReplaceRegex.camel) as ObjectToLower<Obj>;
+	return renameKeysDeep(target, camelKey) as ObjectToLower<Obj>;
+}
+
+// Payload keys come from a small fixed vocabulary, but user data can also flow through (snowflake-keyed maps,
+// custom fields), so the memo only holds keys that actually change and is reset once it grows past the cap.
+const RENAMED_KEYS_LIMIT = 4096;
+
+function memoizeKeyRename(rename: (key: string) => string, changes: (key: string) => boolean) {
+	const renamed = new Map<string, string>();
+	return (key: string) => {
+		if (!changes(key)) return key;
+		let result = renamed.get(key);
+		if (result === undefined) {
+			if (renamed.size >= RENAMED_KEYS_LIMIT) renamed.clear();
+			result = rename(key);
+			renamed.set(key, result);
+		}
+		return result;
+	};
+}
+
+const UPPERCASE = /[A-Z]/;
+const camelKey = memoizeKeyRename(
+	key => ReplaceRegex.camel(key),
+	key => key.includes('_'),
+);
+const snakeKey = memoizeKeyRename(
+	key => ReplaceRegex.snake(key),
+	key => UPPERCASE.test(key),
+);
+
+/**
+ * Assigns the camelCase form of `data` onto `target`, like `Object.assign(target, toCamelCase(data))` without the
+ * intermediate object. Keys in `skip` (camelCase) are left untouched on `target`.
+ * @internal
+ */
+export function assignCamelCase<T extends object>(target: T, data: Record<string, any>, skip?: ReadonlySet<string>): T {
+	const writable = target as Record<string, unknown>;
+	for (const key of Object.keys(data)) {
+		const renamed = camelKey(key);
+		if (skip?.has(renamed)) continue;
+		writable[renamed] = renameValue(data[key], camelKey);
+	}
+	return target;
 }
 
 /** Renames keys through plain objects and plain objects directly inside arrays; other values are kept as-is. */
 function renameKeysDeep(target: Record<string, any>, rename: (key: string) => string): Record<string, any> {
 	const result: Record<string, any> = {};
-	for (const [key, value] of Object.entries(target)) {
-		result[rename(key)] = Array.isArray(value)
-			? value.map(prop => (isPlainObject(prop) ? renameKeysDeep(prop, rename) : prop))
-			: isPlainObject(value)
-				? renameKeysDeep(value, rename)
-				: value;
+	for (const key of Object.keys(target)) {
+		result[rename(key)] = renameValue(target[key], rename);
 	}
 	return result;
+}
+
+function renameValue(value: unknown, rename: (key: string) => string): unknown {
+	if (Array.isArray(value)) {
+		const renamed = new Array(value.length);
+		for (let i = 0; i < value.length; i++) {
+			const item = value[i];
+			renamed[i] = isPlainObject(item) ? renameKeysDeep(item, rename) : item;
+		}
+		return renamed;
+	}
+	return isPlainObject(value) ? renameKeysDeep(value, rename) : value;
 }
 
 export const ReplaceRegex = {

@@ -172,8 +172,9 @@ describe('client plugins', () => {
 		expect(calls).toEqual(['plugin', 'cache', 'langs', 'commands', 'components']);
 	});
 
-	test('shares setup work across concurrent starts', async () => {
+	test('shares setup work across concurrent starts and retries after failure', async () => {
 		const calls: string[] = [];
+		const setupEntered = Promise.withResolvers<void>();
 		let releaseSetup = () => {};
 		const holdSetup = new Promise<void>(resolve => {
 			releaseSetup = resolve;
@@ -182,7 +183,11 @@ describe('client plugins', () => {
 			name: 'plugin',
 			setup: async () => {
 				calls.push('plugin');
-				await holdSetup;
+				if (calls.length === 1) {
+					setupEntered.resolve();
+					await holdSetup;
+					throw new Error('setup failed');
+				}
 			},
 		};
 		const client = createClient({ plugins: [plugin] });
@@ -195,34 +200,20 @@ describe('client plugins', () => {
 		];
 
 		try {
-			await new Promise(resolve => setTimeout(resolve, 0));
+			await setupEntered.promise;
 			expect(calls).toEqual(['plugin']);
 		} finally {
 			releaseSetup();
 			await Promise.allSettled(starts);
 		}
+		for (const start of starts) await expect(start).rejects.toThrow(/plugin.*setup|setup.*plugin/);
 
-		expect(calls).toEqual(['plugin']);
-	});
-
-	test('retries setup after plugin setup fails', async () => {
-		const calls: string[] = [];
-		const plugin: SeyfertPlugin = {
-			name: 'plugin',
-			setup: () => {
-				calls.push('plugin');
-				if (calls.length === 1) throw new Error('setup failed');
-			},
-		};
-		const client = createClient({ plugins: [plugin] });
-
-		(client as unknown as { gateway: unknown }).gateway = {};
-
-		await expect(client.start({ token: 'header.payload.signature' }, false)).rejects.toThrow(
-			/plugin.*setup|setup.*plugin/,
-		);
-		await expect(client.start({ token: 'header.payload.signature' }, false)).resolves.toBeUndefined();
-
+		await expect(
+			Promise.all([
+				client.start({ token: 'header.payload.signature' }, false),
+				client.start({ token: 'header.payload.signature' }, false),
+			]),
+		).resolves.toEqual([undefined, undefined]);
 		expect(calls).toEqual(['plugin', 'plugin']);
 	});
 });

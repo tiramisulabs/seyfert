@@ -19,7 +19,10 @@ Confirmation tests take recognizable shapes:
 - asserting the literal the change added: a label, message, constant, enum member, or map entry;
 - asserting that a value passed in arrives unchanged on the other side: an option forwarded, a field copied, an argument relayed, a re-export resolving;
 - asserting that something exists, is defined, is a function, or has a type;
-- asserting a default or an absent value when an existing test already exercises it.
+- asserting a default or an absent value when an existing test already exercises it;
+- a loose assert (`toBeDefined`, `toBeTruthy`, `not.toThrow`, a bare `> 0`), `toHaveBeenCalled` without the payload, an expected value computed by the subject, or an assert on data the test built and never passed through the subject.
+
+A test in that last group would still pass if the subject returned a wrong value. Prefer no new test over one of these. A database or container harness for a pure function, and a suite whose only subject is presentation copy, are the same kind of miss.
 
 A unit keeps the one test that proves its primary effect — the write, call, or reply the unit exists to produce — even when that effect is a single assignment. Every further test on the unit must name a wrong implementation as above; a second input value, a second literal, or a value relayed alongside the primary effect does not.
 
@@ -77,7 +80,7 @@ Fix new failures within scope. Do not repair unrelated baseline defects without 
 - Inspect the full diff plus complete relevant untracked files; do not rely on a summary alone.
 - Trace changed inputs and outputs through callers and consumers.
 - Check failure, retry, cancellation, duplicate-event, cleanup, and compatibility paths where applicable.
-- Remove debug artifacts, speculative helpers, dead branches, accidental formatting, and unrelated changes.
+- Remove debug artifacts, speculative helpers, dead branches, accidental formatting, and unrelated changes. For each added guard, fallback, catch, retry, or recovery mechanism, trace its triggering state and required behavior; remove it when the state is unreachable or an existing owner already handles it. Retain protections for real boundaries and supported invariants.
 - Review the diff against the quality dimensions in [quality-review.md](quality-review.md): duplication and divergent same-name helpers, naming, type altitude, comment discipline, consistency with neighboring code.
 - Audit the diff against [implementation-economy.md](implementation-economy.md): every mechanism carries its stated demand, every export has a non-test consumer, one name per behavior, no re-derived workspace or platform utility.
 - Confirm each changed file belongs to the requested scope and that no user work was overwritten.

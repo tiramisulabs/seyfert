@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { SeyfertError } from '../src/common';
 import { MentionableSelectMenuInteraction, ModalSubmitInteraction, UserSelectMenuInteraction } from '../src/structures';
 
 const guildId = '100000000000000000';
@@ -93,5 +94,40 @@ describe('interaction structure resolution', () => {
 		);
 		expect(modal.getFiles('uploadA')?.map(f => f.id)).toEqual(['a1']);
 		expect(modal.getFiles('uploadB')?.map(f => f.id)).toEqual(['b1']);
+	});
+
+	test('getInputValue keeps unchecked checkboxes and leaves color pickers to getColor', () => {
+		const modal = new ModalSubmitInteraction(
+			{ cache: {} } as never,
+			interactionData({
+				custom_id: 'settings',
+				components: [
+					{ type: 18, component: { type: 23, custom_id: 'notify', value: false } },
+					{ type: 18, component: { type: 28, custom_id: 'accent', value: 0 } },
+				],
+			}),
+			undefined as never,
+		);
+		expect(modal.getInputValue('notify', true)).toBe(false);
+		expect(modal.getInputValue('accent')).toBeUndefined();
+		expect(() => modal.getInputValue('accent', true)).toThrow(SeyfertError);
+	});
+
+	test('getColor returns the submitted RGB color and treats an unset optional picker as missing', () => {
+		const modal = new ModalSubmitInteraction(
+			{ cache: {} } as never,
+			interactionData({
+				custom_id: 'team',
+				components: [
+					{ type: 18, component: { type: 28, custom_id: 'accent', value: 0 } },
+					{ type: 18, component: { type: 28, custom_id: 'banner', value: null } },
+				],
+			}),
+			undefined as never,
+		);
+		expect(modal.getColor('accent', true)).toBe(0);
+		expect(modal.getColor('banner')).toBeUndefined();
+		expect(() => modal.getColor('banner', true)).toThrow(SeyfertError);
+		expect(() => modal.getColor('missing', true)).toThrow(SeyfertError);
 	});
 });

@@ -33,6 +33,7 @@ import type {
 	WorkerInfo,
 	WorkerMessages,
 	WorkerRequestHotReload,
+	WorkerSendEvalResponse,
 	WorkerShardInfo,
 } from './worker';
 import { deserializeWorkerError, serializeWorkerError } from './worker-errors';
@@ -118,6 +119,8 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 	rest!: ApiHandler;
 	reshardingWorkerQueue: (() => Awaitable<void>)[] = [];
 	private _info?: RESTGetAPIGatewayBotResult;
+	/** Workers the running reshard has already reached through its queue. */
+	private reshardingWorkers = new Set<number>();
 	heartbeater: Heartbeater;
 	/** The instance each worker id currently routes to; unset means generation 0. */
 	private generations = new Map<number, number>();
@@ -128,7 +131,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 	private hotReloading = false;
 	/** The worker being switched by a hot reload; heartbeat respawns leave it alone meanwhile. */
 	private switchingWorkerId?: number;
-	/** Set once BOT_READY was sent; hot reload waits for it. */
+	/** Set when every worker first reported ready and BOT_READY went to worker 0; hot reload waits for it. */
 	private allWorkersReady = false;
 
 	constructor(options: WorkerManagerConstructorOptions) {
@@ -308,34 +311,54 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 			});
 
 		for (let i = 0; i < shards.length; i++) {
-			const registerWorker = async (resharding: boolean) => {
-				// A respawned worker starts as generation 0 again, even after a hot reload. Resharding keeps an
-				// existing worker, which may be a hot reload replacement, so its generation must stay. Clearing it
-				// before the launch also routes messages a custom worker sends while its adapter is still spawning.
-				if (!this.has(i)) this.generations.delete(i);
-				const worker = await this.createWorkerAsync(this.createWorkerData(i, shards[i], shards.length, resharding));
-				this.set(i, worker);
-				return i;
-			};
-			const registerWorkerHeartbeat = (workerId: number, resharding: boolean) => {
-				this.heartbeater.register(workerId, deadWorkerId => {
-					// A hot reload is swapping this worker's entry right now and settles it itself.
-					if (this.switchingWorkerId === deadWorkerId) return;
-					this.heartbeater.unregister(deadWorkerId);
-					this.delete(deadWorkerId);
-					this.observe(
-						() => registerWorker(resharding).then(newWorkerId => registerWorkerHeartbeat(newWorkerId, resharding)),
-						`[Worker #${deadWorkerId}] replacement failed`,
-					);
-				});
-			};
-			const workerExists = this.has(i);
-			if (rawResharding || !workerExists) {
-				this[rawResharding ? 'reshardingWorkerQueue' : 'workerQueue'].push(async () => {
-					registerWorkerHeartbeat(await registerWorker(rawResharding), rawResharding);
-				});
+			if (rawResharding || !this.has(i)) {
+				this[rawResharding ? 'reshardingWorkerQueue' : 'workerQueue'].push(() =>
+					this.registerWorker(i, shards[i], shards.length, rawResharding),
+				);
 			}
 		}
+	}
+
+	private async registerWorker(workerId: number, shards: number[], totalWorkers: number, resharding: boolean) {
+		// A respawned worker starts as generation 0 again, even after a hot reload. Resharding keeps an
+		// existing worker, which may be a hot reload replacement, so its generation must stay. Clearing it
+		// before the launch also routes messages a custom worker sends while its adapter is still spawning.
+		if (!this.has(workerId)) this.generations.delete(workerId);
+		if (resharding) this.reshardingWorkers.add(workerId);
+		const worker = await this.createWorkerAsync(this.createWorkerData(workerId, shards, totalWorkers, resharding));
+		this.set(workerId, worker);
+		this.heartbeater.register(workerId, deadWorkerId => this.respawnWorker(deadWorkerId));
+	}
+
+	/**
+	 * Replaces a worker that missed its heartbeat. A worker the running reshard already reached comes back as a
+	 * resharding worker for its shards in the new layout; any other worker gets its shards in the current layout,
+	 * and a reshard queue entry still pending for it reaches the replacement later.
+	 */
+	private respawnWorker(workerId: number) {
+		// A hot reload is swapping this worker's entry right now and settles it itself.
+		if (this.switchingWorkerId === workerId) return;
+		this.heartbeater.unregister(workerId);
+		const previous = this.get(workerId);
+		const previousGeneration = this.activeGeneration(workerId);
+		this.delete(workerId);
+		this.observe(async () => {
+			// A hung instance would keep its gateway sessions and keep talking as the active worker.
+			if (previous) {
+				await this.terminateInstance(workerId, previousGeneration, previous).catch(error =>
+					this.reportError(`[Worker #${workerId}] failed to stop the unresponsive worker`, error),
+				);
+			}
+			const resharding = this._info !== undefined && this.reshardingWorkers.has(workerId);
+			const layout = WorkerManager.prepareSpaces({
+				shardStart: resharding ? 0 : this.shardStart,
+				shardEnd: resharding ? this._info!.shards : this.shardEnd,
+				shardsPerWorker: this.shardsPerWorker,
+			});
+			const shards = layout[workerId];
+			if (!shards) throw this.createWorkerNotFoundError(workerId);
+			await this.registerWorker(workerId, shards, layout.length, resharding);
+		}, `[Worker #${workerId}] replacement failed`);
 	}
 
 	private createWorkerData(workerId: number, shards: number[], totalWorkers: number, resharding: boolean): WorkerData {
@@ -494,19 +517,28 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					reject(error);
 					return;
 				}
+				let presence: ManagerAllowConnect['presence'];
+				try {
+					presence = this.options.presence?.(shardId, workerId);
+				} catch (error) {
+					// The Identify slot is already taken; withholding the grant would leave the shard offline for good.
+					this.reportError(`[Worker #${workerId}] presence for shard #${shardId} failed; connecting without it`, error);
+				}
 				void this.postToInstance(workerId, generation, {
 					type: resharding ? 'ALLOW_CONNECT_RESHARDING' : 'ALLOW_CONNECT',
 					shardId,
-					presence: this.options.presence?.(shardId, workerId),
+					presence,
 				} satisfies ManagerAllowConnect | ManagerAllowConnectResharding).then(resolve, reject);
-			});
+			}, shardId);
 		});
 	}
 
 	/**
 	 * Handles a message from a worker. `generation` identifies the instance that sent it (see
-	 * {@link CustomManagerAdapter.postMessage}); when omitted the message is treated as coming from the active
-	 * instance. Replies go back to the instance that sent the request.
+	 * {@link CustomManagerAdapter.postMessage}); thread and cluster workers always pass it. When omitted, the message
+	 * is attributed to the worker’s active instance, which is only correct while one instance exists for that id; a
+	 * custom adapter used with hot reload must pass it for every message. Replies go back to the instance that sent
+	 * the request.
 	 */
 	async handleWorkerMessage(message: WorkerMessages, generation = this.activeGeneration(message.workerId)) {
 		// A hot reload replacement still connecting, or a worker draining after one.
@@ -551,10 +583,12 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 						this.options.shardEnd = this.options.totalShards = this.options.info.shards = this._info!.shards;
 						this.options.workers = this.size;
 						delete this._info;
+						this.reshardingWorkers.clear();
 						for (const [id] of this.entries()) {
 							await this.postMessage(id, {
 								type: 'CONNECT_ALL_SHARDS_RESHARDING',
 								totalShards: this.options.totalShards,
+								totalWorkers: this.options.workers,
 							} satisfies ConnnectAllShardsResharding);
 						}
 						this.forEach(w => {
@@ -568,6 +602,12 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 				{
 					await this.postMessage(message.workerId, {
 						type: 'SPAWN_SHARDS_RESHARDING',
+						// A worker kept from the old layout must not reuse the shard list it was spawned with.
+						shards: WorkerManager.prepareSpaces({
+							shardStart: 0,
+							shardEnd: this._info!.shards,
+							shardsPerWorker: this.shardsPerWorker,
+						})[message.workerId],
 						compress: this.options.compress ?? false,
 						info: {
 							...this.options.info,
@@ -656,15 +696,17 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					break;
 				}
 				{
-					this.get(message.workerId)!.ready = true;
-					if (this.size === this.totalWorkers && [...this.values()].every(w => w.ready)) {
-						await this.postMessage(this.keys().next().value!, {
-							type: 'BOT_READY',
-						} satisfies ManagerSendBotReady);
+					// Each worker process reports ready once, and botReady runs once per worker 0 process: when every worker
+					// is first ready, then only in a respawned worker 0, which is a new entry.
+					const worker = this.get(message.workerId);
+					if (!worker || worker.ready) break;
+					// Marked before sending, so two workers reporting ready together cannot both send BOT_READY.
+					worker.ready = true;
+					if (this.allWorkersReady) {
+						if (message.workerId === 0) await this.postMessage(0, { type: 'BOT_READY' } satisfies ManagerSendBotReady);
+					} else if (this.size === this.totalWorkers && [...this.values()].every(w => w.ready)) {
 						this.allWorkersReady = true;
-						this.forEach(w => {
-							delete w.ready;
-						});
+						await this.postMessage(0, { type: 'BOT_READY' } satisfies ManagerSendBotReady);
 					}
 				}
 				break;
@@ -690,19 +732,29 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 								file.data = new Uint8Array(file.data.data);
 						});
 					}
-					const response = await this.rest.request(message.method, message.url, message.requestOptions);
-					const encodedResponse = response instanceof ArrayBuffer ? Array.from(new Uint8Array(response)) : response;
-					const responseType = response instanceof ArrayBuffer ? 'arrayBuffer' : undefined;
-					await reply({
-						nonce: message.nonce,
-						response: encodedResponse,
-						responseType,
-						type: 'API_RESPONSE',
-					} satisfies ManagerSendApiResponse);
+					let answer: ManagerSendApiResponse;
+					try {
+						const response = await this.rest.request(message.method, message.url, message.requestOptions);
+						answer = {
+							nonce: message.nonce,
+							response: response instanceof ArrayBuffer ? Array.from(new Uint8Array(response)) : response,
+							responseType: response instanceof ArrayBuffer ? 'arrayBuffer' : undefined,
+							type: 'API_RESPONSE',
+						};
+					} catch (error) {
+						// The worker would otherwise wait for its request timeout instead of seeing the REST error.
+						answer = {
+							nonce: message.nonce,
+							response: undefined,
+							error: serializeWorkerError(error),
+							type: 'API_RESPONSE',
+						};
+					}
+					await reply(answer);
 				}
 				break;
 			case 'EVAL_RESPONSE':
-				resolveWorkerRequest(this.promises, message.nonce, message.response);
+				resolveWorkerRequest(this.promises, message.nonce, message);
 				break;
 			case 'EVAL_TO_WORKER':
 				{
@@ -717,16 +769,28 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					// A replacement can evaluate itself from a readiness handler before it is promoted.
 					const evaluateSelf =
 						standby && this.switchingWorkerId === message.workerId && message.toWorkerId === message.workerId;
-					const response = await sendWorkerRequest(this.promises, nonce, 'Worker evaluation', () =>
-						evaluateSelf
-							? this.postToInstance(message.toWorkerId, generation, target)
-							: this.postMessage(message.toWorkerId, target),
-					);
-					await reply({
-						nonce: message.nonce,
-						response,
-						type: 'EVAL_RESPONSE',
-					} satisfies ManagerSendEvalResponse);
+					let answer: ManagerSendEvalResponse;
+					try {
+						const { response, error } = await sendWorkerRequest<WorkerSendEvalResponse>(
+							this.promises,
+							nonce,
+							'Worker evaluation',
+							() =>
+								evaluateSelf
+									? this.postToInstance(message.toWorkerId, generation, target)
+									: this.postMessage(message.toWorkerId, target),
+						);
+						answer = { nonce: message.nonce, response, error, type: 'EVAL_RESPONSE' };
+					} catch (error) {
+						// The requester would otherwise wait for its own timeout instead of seeing why the target was unreachable.
+						answer = {
+							nonce: message.nonce,
+							response: undefined,
+							error: serializeWorkerError(error),
+							type: 'EVAL_RESPONSE',
+						};
+					}
+					await reply(answer);
 				}
 				break;
 			case 'HOT_RELOAD_REQUEST':
@@ -803,14 +867,20 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		vars: V,
 	) {
 		const nonce = createRequestNonce(this.promises);
-		return sendWorkerRequest<R>(this.promises, nonce, 'Worker request', () =>
-			this.postMessage(workerId, {
-				type: 'EXECUTE_EVAL',
-				func: func.toString(),
-				nonce,
-				vars: JSON.stringify(vars),
-			} satisfies ManagerExecuteEval),
+		const { response, error } = await sendWorkerRequest<WorkerSendEvalResponse>(
+			this.promises,
+			nonce,
+			'Worker request',
+			() =>
+				this.postMessage(workerId, {
+					type: 'EXECUTE_EVAL',
+					func: func.toString(),
+					nonce,
+					vars: JSON.stringify(vars),
+				} satisfies ManagerExecuteEval),
 		);
+		if (error) throw deserializeWorkerError(error);
+		return response as R;
 	}
 
 	tellWorkers<R, V extends Record<string, unknown>>(func: (_: WorkerClient & UsingClient, vars: V) => R, vars: V) {
@@ -828,7 +898,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 	 * For each worker, a replacement with the same id and shards identifies new gateway sessions (through the
 	 * connect queue, with the configured presence) and builds its cache while the old worker keeps handling
 	 * everything. Once all of its shards are ready, the old worker stops handling events and the replacement
-	 * starts; its skipped `ready`, `workerShardsConnected`, `workerReady` and, on the first worker, `botReady`
+	 * starts; its skipped `ready`, `workerShardsConnected`, `workerReady` and, on worker 0, `botReady`
 	 * handlers run then. The old worker finishes in-flight work for up to `drainTimeout`, requests normal
 	 * (1000) shard closure and exits.
 	 *
@@ -990,7 +1060,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					});
 				}
 			} else if (replacement) {
-				await Promise.resolve(this.terminateInstance(workerId, generation, replacement)).catch(error =>
+				await this.terminateInstance(workerId, generation, replacement).catch(error =>
 					this.reportError(`[Worker #${workerId}] failed to stop the hot reload replacement`, error),
 				);
 			}
@@ -1119,7 +1189,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 				await this.requestHotReloadStep(
 					workerId,
 					generation,
-					{ type: 'HOT_RELOAD_ACTIVATE', botReady: this.keys().next().value === workerId },
+					{ type: 'HOT_RELOAD_ACTIVATE', botReady: workerId === 0 },
 					'Hot reload activation',
 					options.resumeSession ? readyTimeout : HOT_RELOAD_SWITCH_TIMEOUT_MS,
 					pending.exited,
@@ -1172,7 +1242,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		} catch (error) {
 			this.reportError(`[Worker #${workerId}] replaced worker did not finish draining`, error);
 		}
-		await Promise.resolve(this.terminateInstance(workerId, previousGeneration, previous)).catch(error =>
+		await this.terminateInstance(workerId, previousGeneration, previous).catch(error =>
 			this.reportError(`[Worker #${workerId}] failed to stop the replaced worker`, error),
 		);
 		this.standbyWorkers.delete(instanceKey(workerId, previousGeneration));
@@ -1227,7 +1297,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 		}
 	}
 
-	private terminateInstance(workerId: number, generation: number, worker: ManagedWorker): Awaitable<unknown> {
+	private async terminateInstance(workerId: number, generation: number, worker: ManagedWorker): Promise<unknown> {
 		switch (this.options.mode) {
 			case 'threads':
 				return (worker as WorkerThreadsWorker).terminate();
@@ -1383,6 +1453,7 @@ export class WorkerManager extends Map<number, ManagedWorker> {
 					this.debugger?.info(`Starting resharding process to ${info.shards}`);
 
 					this._info = info;
+					this.reshardingWorkers.clear();
 					this.connectQueue.concurrency = info.session_start_limit.max_concurrency;
 					this.options.info.session_start_limit.max_concurrency = info.session_start_limit.max_concurrency;
 
@@ -1420,13 +1491,17 @@ export type ManagerSpawnShards = CreateManagerMessage<
 >;
 export type ManagerSpawnShardsResharding = CreateManagerMessage<
 	'SPAWN_SHARDS_RESHARDING',
-	Pick<ShardOptions, 'info' | 'properties' | 'compress'>
+	Pick<ShardOptions, 'info' | 'properties' | 'compress'> & {
+		/** The shards this worker owns in the new layout. */
+		shards: number[];
+	}
 >;
 export type DisconnectAllShardsResharding = CreateManagerMessage<'DISCONNECT_ALL_SHARDS_RESHARDING'>;
 export type ConnnectAllShardsResharding = CreateManagerMessage<
 	'CONNECT_ALL_SHARDS_RESHARDING',
 	{
 		totalShards: number;
+		totalWorkers: number;
 	}
 >;
 export type ManagerSendPayload = CreateManagerMessage<
@@ -1489,6 +1564,11 @@ export type ManagerSendEvalResponse = CreateManagerMessage<
 	'EVAL_RESPONSE',
 	{
 		response: any;
+		/**
+		 * Set when the callback threw or rejected, its result could not be sent, or the manager could not reach the
+		 * target worker.
+		 */
+		error?: SerializedWorkerError;
 		nonce: string;
 	}
 >;
@@ -1533,7 +1613,7 @@ export type ManagerHotReloadActivate = CreateManagerMessage<
 	'HOT_RELOAD_ACTIVATE',
 	{
 		nonce: string;
-		/** Whether this worker runs `botReady` handlers, as the first worker does at startup. */
+		/** Whether this worker runs `botReady` handlers, as worker 0 does at startup. */
 		botReady: boolean;
 		cancelSessionHandoff?: number;
 	}

@@ -57,7 +57,9 @@ export const MESSAGE_UPDATE = async (
 	self: UsingClient,
 	data: GatewayMessageUpdateDispatchData,
 ): Promise<[message: OmitInsert<MessageStructure, 'tts', { tts: false }>, old: undefined | MessageStructure]> => {
-	return [Transformers.Message(self, data) as any, await self.cache.messages?.get(data.id)];
+	const old = await self.cache.messages?.getForUpdate(data.id, data.author?.id);
+	const message = Transformers.Message(self, data.embeds ? data : { ...data, embeds: [] });
+	return [message as OmitInsert<MessageStructure, 'tts', { tts: false }>, old];
 };
 
 export const MESSAGE_POLL_VOTE_REMOVE = (_: UsingClient, data: GatewayMessagePollVoteRemoveDispatch['d']) => {

@@ -50,7 +50,10 @@ import { createRequestNonce, resolveWorkerRequest, sendWorkerRequest } from '../
 import type {
 	HotReloadProgress,
 	HotReloadResult,
+	ManagerAllowConnect,
+	ManagerAllowConnectResharding,
 	ManagerMessages,
+	ManagerSendEvalResponse,
 	ManagerSpawnShards,
 } from '../websocket/discord/workermanager';
 import type { BaseClientOptions, InternalRuntimeConfig, ServicesOptions, StartOptions } from './base';
@@ -67,6 +70,14 @@ import { type ClientUserStructure, Transformers } from './transformers';
 
 /** How long a hot reload hook waits for an earlier, still unfinished one before it runs anyway. */
 const HOT_RELOAD_HOOK_QUEUE_WAIT_MS = 10_000;
+/** Dispatches whose guild is `d.id` rather than `d.guild_id`. */
+const guildPayloadEvents = new Set<string>([
+	GatewayDispatchEvents.GuildCreate,
+	GatewayDispatchEvents.GuildUpdate,
+	GatewayDispatchEvents.GuildDelete,
+	'RAW_GUILD_CREATE',
+	'RAW_GUILD_DELETE',
+]);
 
 let workerData: WorkerData;
 let manager: import('node:worker_threads').MessagePort;
@@ -108,6 +119,9 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 	 * until the manager switches to it; the worker it replaces then stops and drains.
 	 */
 	private dispatchState: 'active' | 'standby' | 'stopped' = 'active';
+	/** Re-identifying shards waiting for the manager's Identify slot, keyed by shard id. */
+	private identifyGates = new Map<number, () => void>();
+	private reshardingIdentifyGates = new Map<number, () => void>();
 	private hotReloadHookQueue: Promise<void> = Promise.resolve();
 	/** The readiness handlers skipped on standby, in startup order, replayed when the replacement takes over. */
 	private standbyReadiness: (
@@ -119,6 +133,8 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 	private pausedShard?: { shard: Shard; generation: number };
 	private cancelledSessionHandoff = 0;
 	private activateResumedShard?: (runReadiness: () => Promise<void>) => Promise<() => void>;
+	/** Readiness reported by this process; each fires once, so a re-identify later does not repeat it. */
+	private readinessEmitted = { shardsConnected: false, workerReady: false, botReady: false };
 	private hotReloadRequests = new Map<
 		string,
 		{
@@ -368,6 +384,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				break;
 			case 'ALLOW_CONNECT_RESHARDING':
 				{
+					if (this.releaseIdentifyGate(this.reshardingIdentifyGates, data)) break;
 					const shard = this.resharding.get(data.shardId);
 					if (!shard) {
 						this.logger.fatal(`Worker trying to reshard non-existent shard (#${data.shardId})`);
@@ -379,6 +396,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				break;
 			case 'ALLOW_CONNECT':
 				{
+					if (this.releaseIdentifyGate(this.identifyGates, data)) break;
 					const shard = this.shards.get(data.shardId);
 					if (!shard) {
 						this.logger.fatal(`Worker trying to connect non-existent shard (#${data.shardId})`);
@@ -391,40 +409,28 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 			case 'SPAWN_SHARDS_RESHARDING':
 				{
 					let shardsConnected = 0;
-					const self = this;
-					for (const id of workerData.shards) {
+					for (const id of data.shards) {
 						const existsShard = this.resharding.has(id);
 						if (existsShard) {
 							this.logger.warn(`Trying to re-spawn existing shard #${id}`);
 							continue;
 						}
 
-						const shard = new Shard(id, {
-							token: workerData.token,
-							intents: workerData.intents,
-							info: data.info,
-							compress: data.compress,
-							debugger: this.debugger,
-							onShardDisconnect: this.onShardDisconnect.bind(this),
-							onShardReconnect: this.onShardReconnect.bind(this),
-							properties: {
-								...properties,
-								...this.options.gateway?.properties,
-							},
-							handlePayload(_, payload) {
-								if (payload.t !== GatewayDispatchEvents.GuildsReady) return;
-								if (++shardsConnected === workerData.shards.length) {
-									void self
-										.postMessage({
-											type: 'WORKER_READY_RESHARDING',
-											workerId: workerData.workerId,
-										} satisfies WorkerReadyResharding)
-										.catch(error => {
-											self.logger.error('Failed to send WORKER_READY_RESHARDING to the worker manager', error);
-										});
-								}
-							},
-						});
+						const shard = this.createShard(id, data);
+						// Until the manager switches every worker over, the old shards keep handling events.
+						shard.options.handlePayload = (shardId, payload) => {
+							if (payload.t === GatewayDispatchEvents.GuildsReady && ++shardsConnected === data.shards.length) {
+								void this.postMessage({
+									type: 'WORKER_READY_RESHARDING',
+									workerId: workerData.workerId,
+								} satisfies WorkerReadyResharding).catch(error => {
+									this.logger.error('Failed to send WORKER_READY_RESHARDING to the worker manager', error);
+								});
+							}
+							return this.warmReshardingCache(shardId, payload).catch(error => {
+								this.logger.error(`Resharding shard #${shardId} cache update failed`, error);
+							});
+						};
 						this.resharding.set(id, shard);
 						await this.postMessage({
 							type: 'CONNECT_QUEUE_RESHARDING',
@@ -480,38 +486,52 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				}
 				break;
 			case 'BOT_READY':
-				await this.events.runEvent('BOT_READY', this, this.me, -1);
+				if (this.claimBotReady()) await this.events.runEvent('BOT_READY', this, this.me, -1);
 				break;
 			case 'API_RESPONSE':
 				{
 					const promise = this.rest.workerPromises!.get(data.nonce);
 					if (!promise) return;
 					this.rest.workerPromises!.delete(data.nonce);
-					if (data.error) return promise.reject(data.error);
+					if (data.error) return promise.reject(deserializeWorkerError(data.error));
 					promise.resolve(data.responseType === 'arrayBuffer' ? Uint8Array.from(data.response).buffer : data.response);
 				}
 				break;
 			case 'EXECUTE_EVAL':
 			case 'EXECUTE_EVAL_TO_WORKER':
 				{
-					let result: unknown;
+					let response: WorkerSendEvalResponse;
 					try {
-						result = await eval(`
+						const result = await eval(`
 					(${data.func})(this, ${data.vars})
 					`);
-					} catch (e) {
-						result = e;
+						response = { type: 'EVAL_RESPONSE', response: result, workerId: workerData.workerId, nonce: data.nonce };
+					} catch (error) {
+						response = {
+							type: 'EVAL_RESPONSE',
+							response: undefined,
+							error: serializeWorkerError(error),
+							workerId: workerData.workerId,
+							nonce: data.nonce,
+						};
 					}
-					await this.postMessage({
-						type: 'EVAL_RESPONSE',
-						response: result,
-						workerId: workerData.workerId,
-						nonce: data.nonce,
-					} satisfies WorkerSendEvalResponse);
+					try {
+						await this.postMessage(response);
+					} catch (sendError) {
+						if (response.error) throw sendError;
+						// A result the transport cannot clone or encode still answers the request, with the reason.
+						await this.postMessage({
+							type: 'EVAL_RESPONSE',
+							response: undefined,
+							error: serializeWorkerError(sendError),
+							workerId: workerData.workerId,
+							nonce: data.nonce,
+						} satisfies WorkerSendEvalResponse);
+					}
 				}
 				break;
 			case 'EVAL_RESPONSE':
-				resolveWorkerRequest(this.promises, data.nonce, data.response);
+				resolveWorkerRequest(this.promises, data.nonce, data);
 				break;
 			case 'WORKER_ALREADY_EXISTS_RESHARDING':
 				{
@@ -537,9 +557,10 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 					this.shards.clear();
 					for (const [id, shard] of this.resharding) {
 						this.shards.set(id, shard);
-						shard.options.handlePayload = (shardId, packet) => this.handleShardPayload(shardId, packet, false);
+						shard.options.handlePayload = (shardId, packet) => this.handleShardPayload(shardId, packet, true);
 					}
 					workerData.totalShards = data.totalShards;
+					workerData.totalWorkers = data.totalWorkers;
 					workerData.shards = [...this.shards.keys()];
 					this.resharding.clear();
 				}
@@ -672,7 +693,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 			this.trackInFlight(
 				Promise.allSettled([
 					this.events.runEvent('RAW', this, step.packet, step.shardId, false),
-					this.collectors.run('RAW', step.packet, this),
+					this.events.runGatewayCollectors('RAW', step.packet),
 				]),
 			);
 			if (resumed && step.packet.t === GatewayDispatchEvents.Ready) {
@@ -680,11 +701,44 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				const { t, d } = step.packet;
 				await Promise.all([
 					this.events.runEvent(t, this, d, step.shardId, false),
-					this.collectors.run(t as never, d as never, this),
+					this.events.runGatewayCollectors(t, d),
 				]);
 			} else await this.events.execute(step.packet, this, step.shardId);
 		}
-		if (botReady) await this.events.runEvent('BOT_READY', this, this.me, -1);
+		if (botReady && this.claimBotReady()) await this.events.runEvent('BOT_READY', this, this.me, -1);
+	}
+
+	/**
+	 * `botReady` runs once per process. The manager sends BOT_READY to worker 0 when it first reports ready, which a
+	 * respawned worker 0 does again, and a hot reload replays it on worker 0's replacement.
+	 */
+	private claimBotReady() {
+		if (this.readinessEmitted.botReady) return false;
+		this.readinessEmitted.botReady = true;
+		return true;
+	}
+
+	/** WORKER_SHARDS_CONNECTED is claimed the first time every shard of this worker has a session. */
+	private claimShardsConnected() {
+		if (this.readinessEmitted.shardsConnected || ![...this.shards.values()].every(shard => shard.data.session_id)) {
+			return false;
+		}
+		this.readinessEmitted.shardsConnected = true;
+		return true;
+	}
+
+	/**
+	 * WORKER_READY is claimed the first time every shard of this worker is ready, synchronously so two shards that
+	 * finish together cannot both send it. A resume re-evaluates it too, since a shard that was resuming while the
+	 * last one loaded its guilds never sends GUILDS_READY.
+	 */
+	private claimWorkerReady(resumed: boolean) {
+		if (this.readinessEmitted.workerReady) return false;
+		// A shard resumed from a session handed in from elsewhere has no bot user to report yet.
+		if (resumed && !this.me) return false;
+		if (![...this.shards.values()].every(shard => shard.isReady)) return false;
+		this.readinessEmitted.workerReady = true;
+		return true;
 	}
 
 	private async answerReloadStep(
@@ -868,16 +922,22 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 
 	async tellWorker<R, V extends Record<string, unknown>>(workerId: number, func: (_: this, vars: V) => R, vars: V) {
 		const nonce = createRequestNonce(this.promises);
-		return sendWorkerRequest<R>(this.promises, nonce, 'Worker request', () =>
-			this.postMessage({
-				type: 'EVAL_TO_WORKER',
-				func: func.toString(),
-				toWorkerId: workerId,
-				workerId: workerData.workerId,
-				nonce,
-				vars: JSON.stringify(vars),
-			} satisfies WorkerSendToWorkerEval),
+		const { response, error } = await sendWorkerRequest<ManagerSendEvalResponse>(
+			this.promises,
+			nonce,
+			'Worker request',
+			() =>
+				this.postMessage({
+					type: 'EVAL_TO_WORKER',
+					func: func.toString(),
+					toWorkerId: workerId,
+					workerId: workerData.workerId,
+					nonce,
+					vars: JSON.stringify(vars),
+				} satisfies WorkerSendToWorkerEval),
 		);
+		if (error) throw deserializeWorkerError(error);
+		return response as R;
 	}
 
 	tellWorkers<R, V extends Record<string, unknown>>(func: (_: this, vars: V) => R, vars: V) {
@@ -906,9 +966,42 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 			handlePayload(shardId, payload) {
 				return self.handleShardPayload(shardId, payload, true);
 			},
+			// A reconnect that must identify waits for the manager's Identify bucket, like the first connect.
+			queueIdentify(connect) {
+				const resharding = self.resharding.get(id) === shard && self.shards.get(id) !== shard;
+				const gates = resharding ? self.reshardingIdentifyGates : self.identifyGates;
+				gates.set(id, connect);
+				self
+					.postMessage({
+						type: resharding ? 'CONNECT_QUEUE_RESHARDING' : 'CONNECT_QUEUE',
+						shardId: id,
+						workerId: workerData.workerId,
+					} satisfies WorkerRequestConnect | WorkerRequestConnectResharding)
+					.catch(error => {
+						if (gates.get(id) !== connect) return;
+						gates.delete(id);
+						self.logger.error(`Shard #${id} could not reach the Identify queue, identifying without it`, error);
+						connect();
+					});
+			},
 		});
 
 		return shard;
+	}
+
+	/** Lets a re-identifying shard continue when the manager grants its slot; false when no shard was waiting. */
+	private releaseIdentifyGate(
+		gates: Map<number, () => void>,
+		data: ManagerAllowConnect | ManagerAllowConnectResharding,
+	) {
+		const connect = gates.get(data.shardId);
+		if (!connect) return false;
+		gates.delete(data.shardId);
+		const shard = (gates === this.identifyGates ? this.shards : this.resharding).get(data.shardId);
+		// No presence means the manager's callback failed or is unset; the shard keeps the one it last identified with.
+		if (shard && data.presence !== undefined) shard.options.presence = data.presence;
+		connect();
+		return true;
 	}
 
 	/** Tracks the complete shard callback, including the user hook, for hot reload draining. */
@@ -995,6 +1088,35 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 		return null;
 	}
 
+	/**
+	 * A resharding shard runs next to the old shards until every worker switches over, so its events only warm a
+	 * local cache, as a hot reload replacement does, and only with what no old shard of this worker delivers: guilds
+	 * moving here from another worker, or everything on a worker the reshard created. Shared adapters are kept
+	 * current by the old shards.
+	 */
+	private async warmReshardingCache(shardId: number, packet: GatewayDispatchPayload) {
+		const localCache =
+			this.cache.adapter instanceof MemoryAdapter || this.cache.adapter instanceof LimitedMemoryAdapter;
+		if (!localCache && packet.t !== GatewayDispatchEvents.Ready) return;
+		if (this.shards.size) {
+			const data = packet.d as { id?: string; guild_id?: string } | undefined;
+			const guildId = data?.guild_id ?? (guildPayloadEvents.has(packet.t) ? data?.id : undefined);
+			if (!guildId || this.shards.has(calculateShardId(guildId, workerData.totalShards))) return;
+		}
+		if (this.pluginRegistry.gatewayDispatchInterceptors.length) {
+			const pluginPacket = await applyPluginGatewayDispatchInterceptors(this, shardId, packet);
+			if (pluginPacket === null) return;
+			packet = pluginPacket;
+		}
+		if (packet.t === GatewayDispatchEvents.Ready) {
+			// A worker the reshard created has no other session to learn the bot user from.
+			this.botId = packet.d.user.id;
+			this.applicationId = packet.d.application.id;
+			this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
+		}
+		if (localCache) await this.cache.onPacket(packet);
+	}
+
 	private trackStandbyReadiness(packet: GatewayDispatchPayload, shardId: number) {
 		switch (packet.t) {
 			// Mirrors handlePacket's readiness branches, recording each handler where startup would run it.
@@ -1002,13 +1124,12 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				this.botId = packet.d.user.id;
 				this.applicationId = packet.d.application.id;
 				this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
-				if ([...this.shards.values()].every(shard => shard.data.session_id)) {
-					this.standbyReadiness.push({ event: 'WORKER_SHARDS_CONNECTED' });
-				}
+				if (this.claimShardsConnected()) this.standbyReadiness.push({ event: 'WORKER_SHARDS_CONNECTED' });
 				this.standbyReadiness.push({ packet, shardId });
 				break;
 			case GatewayDispatchEvents.GuildsReady:
-				if ([...this.shards.values()].every(shard => shard.isReady)) {
+			case GatewayDispatchEvents.Resumed:
+				if (this.claimWorkerReady(packet.t === GatewayDispatchEvents.Resumed)) {
 					void this.postMessage({
 						type: 'WORKER_READY',
 						workerId: this.workerId,
@@ -1017,7 +1138,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 					});
 					this.standbyReadiness.push({ event: 'WORKER_READY' });
 				}
-				this.standbyReadiness.push({ packet, shardId });
+				if (packet.t === GatewayDispatchEvents.GuildsReady) this.standbyReadiness.push({ packet, shardId });
 				break;
 		}
 	}
@@ -1037,7 +1158,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 			this.cache.withoutGuildWriteOrder(() =>
 				Promise.allSettled([
 					this.events.runEvent('RAW', this, packet, shardId, false),
-					this.collectors.run('RAW', packet, this),
+					this.events.runGatewayCollectors('RAW', packet),
 				]),
 			),
 		);
@@ -1066,7 +1187,7 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				this.botId = packet.d.user.id;
 				this.applicationId = packet.d.application.id;
 				this.me = Transformers.ClientUser(this, packet.d.user, packet.d.application) as never;
-				if ([...this.shards.values()].every(shard => shard.data.session_id)) {
+				if (this.claimShardsConnected()) {
 					void this.postMessage({
 						type: 'WORKER_SHARDS_CONNECTED',
 						workerId: this.workerId,
@@ -1080,8 +1201,9 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 				break;
 			}
 			case GatewayDispatchEvents.GuildsReady:
+			case GatewayDispatchEvents.Resumed:
 				{
-					if ([...this.shards.values()].every(shard => shard.isReady)) {
+					if (this.claimWorkerReady(packet.t === GatewayDispatchEvents.Resumed)) {
 						void this.postMessage({
 							type: 'WORKER_READY',
 							workerId: this.workerId,

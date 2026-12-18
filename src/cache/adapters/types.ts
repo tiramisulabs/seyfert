@@ -16,6 +16,16 @@ export interface AdapterIncrementOptions {
 	min?: number;
 }
 
+/**
+ * Storage backend behind the cache.
+ *
+ * Gateway dispatch starts cache calls without awaiting the ones before them, so separate calls must take effect in
+ * the order they are invoked: `set`, `patch`, `bulkSet`, `bulkPatch`, `remove`, `bulkRemove`, `removeToRelationship`,
+ * `removeRelationship`, and `increment` apply in invocation order, and a read observes every write invoked before it
+ * and none invoked after it. Only the entries inside one bulk call may apply concurrently or in any order.
+ * Preparation work, such as a read before a patch or sending a large batch in chunks, must not let a later call
+ * apply before an earlier one.
+ */
 export interface Adapter {
 	isAsync: boolean;
 

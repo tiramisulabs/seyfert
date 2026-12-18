@@ -5,7 +5,6 @@ import {
 	Transformers,
 	type UserStructure,
 } from '../../client/transformers';
-import { BaseChannel } from '../../structures';
 import type { MessageCreateBodyRequest } from '../types/write';
 import { BaseShorter } from './base';
 
@@ -23,8 +22,10 @@ export class UsersShorter extends BaseShorter {
 	}
 
 	async deleteDM(userId: string, reason?: string): Promise<DMChannelStructure> {
-		const res = await this.client.proxy.channels(userId).delete({ reason });
-		await this.client.cache.channels?.removeIfNI(BaseChannel.__intent__('@me'), res.id, '@me');
+		// Discord closes a DM by its channel id, while the cache keys DM channels by the recipient id.
+		const { id } = await this.createDM(userId);
+		const res = await this.client.proxy.channels(id).delete({ reason });
+		await this.client.cache.channels?.remove(userId, '@me');
 		return Transformers.DMChannel(this.client, res);
 	}
 

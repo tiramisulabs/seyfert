@@ -3,6 +3,7 @@ import type {
 	ChannelSelectMenuInteraction,
 	ComponentCommand,
 	MentionableSelectMenuInteraction,
+	MenuActionItemInteraction,
 	RoleSelectMenuInteraction,
 	StringSelectMenuInteraction,
 	UserSelectMenuInteraction,
@@ -81,6 +82,10 @@ export class ComponentContext<
 		return this.interaction.componentType === ComponentType.Button;
 	}
 
+	isMenuActionItem(): this is ComponentContext<'MenuActionItem', M, StringSelectValues> {
+		return this.interaction.componentType === ComponentType.MenuActionItem;
+	}
+
 	isChannelSelectMenu(): this is ComponentContext<'ChannelSelect', M, StringSelectValues> {
 		return this.interaction.componentType === ComponentType.ChannelSelect;
 	}
@@ -108,6 +113,7 @@ export class ComponentContext<
 
 export interface ContextComponentCommandInteractionMap<StringSelectValues extends string[] = string[]> {
 	Button: ButtonInteraction;
+	MenuActionItem: MenuActionItemInteraction;
 	StringSelect: StringSelectMenuInteraction<StringSelectValues>;
 	UserSelect: UserSelectMenuInteraction;
 	RoleSelect: RoleSelectMenuInteraction;

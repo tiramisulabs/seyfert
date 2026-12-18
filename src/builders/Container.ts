@@ -2,6 +2,7 @@ import { type ColorResolvable, type RestOrArray, resolveColor } from '../common'
 import { ComponentType, type RESTAPIContainerComponent } from '../types';
 import { type ActionRow, fromComponent } from '.';
 import { BaseComponentBuilder } from './Base';
+import type { Collapsible } from './Collapsible';
 import type { File } from './File';
 import type { MediaGallery } from './MediaGallery';
 import type { Section } from './Section';
@@ -11,7 +12,14 @@ import type { TextDisplay } from './TextDisplay';
 /**
  * Represents the possible component types that can be added to a Container.
  */
-export type ContainerBuilderComponents = ActionRow | TextDisplay | Section | MediaGallery | Separator | File;
+export type ContainerBuilderComponents =
+	| ActionRow
+	| TextDisplay
+	| Section
+	| MediaGallery
+	| Separator
+	| File
+	| Collapsible;
 
 /**
  * Represents a container component builder.
