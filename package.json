@@ -37,7 +37,7 @@
 		"@marcrock22/veslint": "0.48.0",
 		"@types/node": "^26.1.1",
 		"husky": "^9.1.7",
-		"typescript": "7.1.0-beta",
+		"typescript": "7.1.2",
 		"vitest": "^4.1.10"
 	},
 	"homepage": "https://seyfert.dev",
