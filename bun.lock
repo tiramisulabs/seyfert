@@ -29,7 +29,7 @@
     },
     "tests/local-seyfert": {
       "name": "seyfert",
-      "version": "6.2.0",
+      "version": "6.2.1",
     },
   },
   "packages": {
