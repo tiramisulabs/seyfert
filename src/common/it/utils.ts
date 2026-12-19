@@ -206,14 +206,30 @@ export class BaseHandler {
 	protected async loadSource<T>(source: string | HandlerModules) {
 		if (typeof source === 'string') return this.loadFilesK<T>(await this.getFiles(source));
 
-		return Promise.all(
-			Object.entries(source)
-				.filter(([path]) => this.filter(path))
-				.map(async ([key, load]) => {
-					const path = bundledPrefix + normalize(key);
-					return { name: basename(path), file: (await load()) as T, path };
-				}),
-		);
+		const pending = new Set<string>();
+		const imports = Object.entries(source)
+			.filter(([path]) => this.filter(path))
+			.map(async ([key, load]) => {
+				const path = bundledPrefix + normalize(key);
+				pending.add(key);
+				try {
+					const file = (await load()) as T;
+					pending.delete(key);
+					return { name: basename(path), file, path };
+				} catch (error) {
+					this.logger.error(`Failed to import bundled module ${key}`);
+					throw error;
+				}
+			});
+		if (!imports.length) return [];
+
+		const timer = setTimeout(() => {
+			this.logger.warn(
+				`Still waiting for bundled modules after 3s: ${[...pending].join(', ')}. ` +
+					'If a handler imports the entry point that awaits client.start(), move the client to a separate module.',
+			);
+		}, 3000);
+		return Promise.all(imports).finally(() => clearTimeout(timer));
 	}
 
 	/**

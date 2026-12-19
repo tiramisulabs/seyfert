@@ -120,6 +120,35 @@ describe('bundled handlers', () => {
 		await expect(client.langs.reload('en-US')).rejects.toMatchObject(unsupported);
 	});
 
+	test('reports only pending imports once and still registers slow events', async () => {
+		const client = new Client();
+		const warn = vi.spyOn(client.logger, 'warn').mockImplementation(() => {});
+		const gate = Promise.withResolvers<void>();
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			const loading = client.events.load({
+				'ready.ts': async () => ({ default: { data: { name: 'ready' }, run() {} } }),
+				'slow.ts': async () => {
+					await gate.promise;
+					return { default: { data: { name: 'messageCreate' }, run() {} } };
+				},
+			});
+			await vi.advanceTimersByTimeAsync(2999);
+			expect(warn).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(warn).toHaveBeenCalledOnce();
+			expect(warn).toHaveBeenCalledWith(expect.stringContaining('slow.ts'));
+			expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('ready.ts'));
+			gate.resolve();
+			await loading;
+			expect(client.events.values.MESSAGE_CREATE).toBeDefined();
+		} finally {
+			gate.resolve();
+			vi.useRealTimers();
+			warn.mockRestore();
+		}
+	});
+
 	test('treats an empty map as authoritative and preserves the previous commands on import failure', async () => {
 		const failure = new Error('module evaluation failed');
 		const client = new Client({
@@ -134,7 +163,16 @@ describe('bundled handlers', () => {
 		});
 		client.commands.set([Admin]);
 		await client.loadComponents();
-		await expect(client.loadCommands()).rejects.toBe(failure);
+		const error = vi.spyOn(client.logger, 'error').mockImplementation(() => {});
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			await expect(client.loadCommands()).rejects.toBe(failure);
+			expect(error).toHaveBeenCalledWith(expect.stringContaining('broken.ts'));
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+			error.mockRestore();
+		}
 		expect(client.commands.values.map(command => command.name)).toEqual(['admin']);
 	});
 
