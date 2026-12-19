@@ -1,0 +1,63 @@
+{
+	"src/api/Router.ts": {
+		"no-chained-type-assertion": 2
+	},
+	"src/builders/SelectMenu.ts": {
+		"no-unexplained-ts-suppression": 1
+	},
+	"src/cache/index.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/client/base.ts": {
+		"no-chained-type-assertion": 2
+	},
+	"src/client/client.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/client/plugins/registry.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/collection.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/commands/applications/chat.ts": {
+		"no-unexplained-ts-suppression": 1
+	},
+	"src/commands/applications/chatcontext.ts": {
+		"no-chained-type-assertion": 4
+	},
+	"src/commands/decorators.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/commands/handle.ts": {
+		"no-unexplained-ts-suppression": 2
+	},
+	"src/common/it/utils.ts": {
+		"no-unexplained-ts-suppression": 1
+	},
+	"src/common/shorters/channels.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/common/shorters/interaction.ts": {
+		"no-unexplained-ts-suppression": 2
+	},
+	"src/common/shorters/members.ts": {
+		"no-unexplained-ts-suppression": 1
+	},
+	"src/structures/channels.ts": {
+		"no-chained-type-assertion": 2
+	},
+	"src/structures/Guild.ts": {
+		"no-chained-type-assertion": 1
+	},
+	"src/structures/Interaction.ts": {
+		"no-chained-type-assertion": 1,
+		"no-unexplained-ts-suppression": 6
+	},
+	"src/websocket/discord/basesocket.ts": {
+		"no-unexplained-ts-suppression": 3
+	},
+	"src/websocket/discord/workermanager.ts": {
+		"no-unexplained-ts-suppression": 2
+	}
+}

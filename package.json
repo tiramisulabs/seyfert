@@ -7,6 +7,9 @@
 		"tests",
 		"tests/local-seyfert"
 	],
+	"bin": {
+		"seyfert": "./lib/bun.js"
+	},
 	"main": "./lib/index.js",
 	"module": "./lib/index.js",
 	"types": "./lib/index.d.ts",
@@ -24,7 +27,21 @@
 		"check": "biome check --verbose --no-errors-on-unmatched .",
 		"check:write": "biome check --verbose --write --no-errors-on-unmatched .",
 		"lint:types": "veslint src --config veslint.json --project tsconfig.json",
-		"test:types": "pnpm run build && tsc --noEmit --project tests/tsconfig.json && tsc --noEmit --project tests/exact-optional-tsconfig.json",
+		"conventions": "node scripts/check-conventions.mjs",
+		"conventions:rules": "node scripts/check-rules.mjs",
+		"conventions:escapes": "node scripts/check-escapes.mjs",
+		"conventions:escapes:write": "node scripts/check-escapes.mjs --write",
+		"conventions:source": "node scripts/check-source.mjs",
+		"conventions:source:write": "node scripts/check-source.mjs --write-source",
+		"conventions:knip": "node scripts/check-knip.mjs",
+		"conventions:knip:write": "node scripts/check-knip.mjs --write",
+		"conventions:dts": "node scripts/check-dts.mjs",
+		"conventions:dts:write": "node scripts/check-dts.mjs --write",
+		"conventions:public-api": "node scripts/check-public-api.mjs",
+		"conventions:public-api:write": "node scripts/check-public-api.mjs --write",
+		"test:pack": "node scripts/check-package.mjs",
+		"test:review-rules": "node --test scripts/review/*.test.mjs",
+		"test:types": "pnpm run build && tsc --noEmit --project tests/tsconfig.json && tsc --noEmit --project tests/exact-optional-tsconfig.json && tsc --noEmit --project tests/plugin-authoring-tsconfig.json && pnpm run conventions:dts && pnpm run conventions:public-api",
 		"test": "pnpm run test:types && vitest run --config ./tests/vitest.config.mts ./tests/"
 	},
 	"author": "MARCROCK22",
@@ -36,7 +53,10 @@
 		"@commitlint/config-conventional": "^21.2.0",
 		"@marcrock22/veslint": "0.48.0",
 		"@types/node": "^26.1.1",
+		"fast-check": "^5.0.1",
 		"husky": "^9.1.7",
+		"knip": "^6.56.2",
+		"oxc-parser": "^0.163.0",
 		"typescript": "7.1.2",
 		"vitest": "^4.1.10"
 	},

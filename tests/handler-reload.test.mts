@@ -55,6 +55,18 @@ const Command = globalThis.__ReloadCommandBase;
 exports.default = class extends Command { name = '${name}'; description = 'Single'; run() {} };
 `;
 
+test('reloads a language file through a symlinked directory', async () => {
+	const client = createClient();
+	const dir = await fixtureDir('seyfert-langs-reload-');
+	const alias = join(await fixtureDir('seyfert-langs-link-'), 'alias');
+	await symlink(dir, alias, 'junction');
+	const file = join(dir, 'en.json');
+	await writeFile(file, '{"hello":"old"}');
+	await client.langs.load(alias);
+	await writeFile(file, '{"hello":"new"}');
+	await expect(client.langs.reload('en')).resolves.toEqual({ hello: 'new' });
+});
+
 describe('ComponentHandler reload', () => {
 	test('reloads every component a file exports through onFile, in place and for named exports', async () => {
 		const client = createClient();

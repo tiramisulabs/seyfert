@@ -1,5 +1,5 @@
 import { promises } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, normalize, sep } from 'node:path';
 import type { Cache } from '../../cache';
 import { type APIPartialEmoji, FormattingPatterns, GatewayIntentBits } from '../../types';
 import type { ColorResolvable, EmojiResolvable } from '../types/resolvables';
@@ -155,6 +155,27 @@ export interface HandlerReloadResult {
 	failed: { path: string; error: unknown }[];
 }
 
+/** Lazy module namespaces keyed by source path, as returned by `import.meta.glob()`. */
+export type HandlerModules = Readonly<Record<string, () => Promise<unknown>>>;
+
+/** @internal */
+export function isHandlerFile(path: string) {
+	return path.endsWith('.js') || (!path.endsWith('.d.ts') && path.endsWith('.ts'));
+}
+
+/** @internal */
+export async function getHandlerFiles(dir: string, filter: (path: string) => boolean) {
+	const files: string[] = [];
+	for (const entry of await promises.readdir(dir, { withFileTypes: true })) {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) files.push(...(await getHandlerFiles(path, filter)));
+		else if (filter(path)) files.push(path);
+	}
+	return files;
+}
+
+const bundledPrefix = `seyfert:${sep}`;
+
 /**
  * Represents a base handler class.
  */
@@ -177,18 +198,38 @@ export class BaseHandler {
 	 * @param dir The directory path.
 	 * @returns A Promise that resolves to an array of file paths.
 	 */
-	protected async getFiles(dir: string) {
-		const files: string[] = [];
+	protected getFiles(dir: string) {
+		return getHandlerFiles(dir, path => this.filter(path));
+	}
 
-		for (const i of await promises.readdir(dir, { withFileTypes: true })) {
-			if (i.isDirectory()) {
-				files.push(...(await this.getFiles(join(dir, i.name))));
-			} else if (this.filter(join(dir, i.name))) {
-				files.push(join(dir, i.name));
-			}
-		}
+	/** @internal */
+	protected async loadSource<T>(source: string | HandlerModules) {
+		if (typeof source === 'string') return this.loadFilesK<T>(await this.getFiles(source));
 
-		return files;
+		const pending = new Set<string>();
+		const imports = Object.entries(source)
+			.filter(([path]) => this.filter(path))
+			.map(async ([key, load]) => {
+				const path = bundledPrefix + normalize(key);
+				pending.add(key);
+				try {
+					const file = (await load()) as T;
+					pending.delete(key);
+					return { name: basename(path), file, path };
+				} catch (error) {
+					this.logger.error(`Failed to import bundled module ${key}`);
+					throw error;
+				}
+			});
+		if (!imports.length) return [];
+
+		const timer = setTimeout(() => {
+			this.logger.warn(
+				`Still waiting for bundled modules after 3s: ${[...pending].join(', ')}. ` +
+					'If a handler imports the entry point that awaits client.start(), move the client to a separate module.',
+			);
+		}, 3000);
+		return Promise.all(imports).finally(() => clearTimeout(timer));
 	}
 
 	/**
@@ -229,12 +270,24 @@ export function assertReloadSupported() {
 	}
 }
 
+/** @internal */
+export function invalidateModule(path: string) {
+	assertReloadSupported();
+	if (path.startsWith(bundledPrefix)) {
+		throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
+			metadata: { path, detail: 'Bundled modules cannot be reloaded. Rebuild the application instead.' },
+		});
+	}
+	// bun-ignore TS100091 Bundled handlers are rejected above. Only filesystem modules can be reloaded.
+	delete require.cache[require.resolve(path)];
+}
+
 /**
  * @internal Re-imports a file bypassing the require cache. A direct CommonJS export that matches
  * `isDirect` is exposed as `default`, the way the loader sees files registered before the handler.
  */
 export async function importForReload(filePath: string, isDirect: (imported: any) => boolean) {
-	delete require.cache[require.resolve(filePath)];
+	invalidateModule(filePath);
 	const imported = await magicImport(filePath);
 	const file = isDirect(imported) && imported.default == null ? { ...imported, default: imported } : (imported ?? {});
 	return { imported, file };
@@ -382,6 +435,7 @@ export const ReplaceRegex = {
 
 export async function magicImport(path: string) {
 	try {
+		// bun-ignore TS100064 Filesystem discovery only. Bundled handlers use generated imports.
 		return require(path);
 	} catch {
 		// Keeps `import()` out of the CommonJS emit, which would otherwise rewrite it to `require`.
@@ -394,6 +448,7 @@ export type OnFailCallback = (error: unknown) => any;
 
 export function lazyLoadPackage<T>(mod: string): T | undefined {
 	try {
+		// bun-ignore TS100064 Seyfert probes optional runtime built-ins such as node:worker_threads here.
 		return require(mod);
 	} catch (e) {
 		console.log(`Cannot import ${mod}`, e);

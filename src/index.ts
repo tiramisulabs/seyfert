@@ -27,6 +27,7 @@ export {
 	createValidationMetadata,
 	EmbedColors,
 	Formatter,
+	type HandlerModules,
 	type HandlerReloadResult,
 	HeadingLevel,
 	Logger,
