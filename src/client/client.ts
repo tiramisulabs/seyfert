@@ -31,11 +31,7 @@ import { BaseClient } from './base';
 import { Collectors } from './collectors';
 import type { GatewayIntentInput } from './intents';
 import type { AnySeyfertPlugin, ExtendOf, RegisteredPluginExtension, RegisteredPlugins } from './plugins';
-import {
-	applyPluginGatewayDispatchInterceptors,
-	applyPluginGatewaySendPayloadWrappers,
-	runPluginHooks,
-} from './plugins/runtime';
+import { applyPluginGatewayDispatchInterceptors, applyPluginGatewaySendPayloadWrappers } from './plugins/runtime';
 import { type ClientUserStructure, type MessageStructure, Transformers } from './transformers';
 
 let parentPort: import('node:worker_threads').MessagePort;
@@ -109,14 +105,8 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 		await this.events.runEvent('SHARD_RECONNECT', this, data, data.shardId, false);
 	}
 
-	async loadEvents(dir?: string) {
-		dir ??= await this.getRC<InternalRuntimeConfig>().then(x => x.locations.events);
-		await runPluginHooks(this, 'events:beforeLoad', this, dir);
-		if (dir) {
-			await this.events.load(dir);
-			this.logger.info('EventHandler loaded');
-		}
-		await runPluginHooks(this, 'events:afterLoad', this, dir);
+	loadEvents(dir?: string) {
+		return this.loadGatewayEvents(dir);
 	}
 
 	protected async execute(options: { token?: string; intents?: number } = {}) {

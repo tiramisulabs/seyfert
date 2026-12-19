@@ -7,6 +7,9 @@
 		"tests",
 		"tests/local-seyfert"
 	],
+	"bin": {
+		"seyfert": "./lib/bun.js"
+	},
 	"main": "./lib/index.js",
 	"module": "./lib/index.js",
 	"types": "./lib/index.d.ts",
