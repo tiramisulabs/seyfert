@@ -18,14 +18,23 @@ async function main() {
 		return command === '--help' || command === '-h' ? 0 : 1;
 	}
 
-	// Skip the project's "compile" script on the second pass to avoid invoking this wrapper again.
+	// Older Bun versions treat "compile" as a package script even with --no-script.
+	const [major, minor] = process.versions.bun!.split('.').map(Number);
+	if (command === 'compile' && (major < 1 || (major === 1 && minor < 5))) {
+		process.stderr.write(
+			'bun compile requires Bun 1.5+. Use bun seyfert build --compile ./src/index.ts --outfile bot instead.\n',
+		);
+		return 1;
+	}
+
 	const cli = command === 'compile' ? [command, '--no-script'] : [command];
 	if (args.includes('--help') || args.includes('-h')) return runBun([...cli, ...args]);
 
 	const contents = await buildConfigModule();
 	const dir = mkdtempSync(join(tmpdir(), 'seyfert-'));
 	try {
-		const path = join(dir, 'config.mjs');
+		// In .mjs Bun wraps tsc's CommonJS exports in a second default export.
+		const path = join(dir, 'config.cjs');
 		writeFileSync(path, contents);
 		return runBun([...cli, '--define', `__SEYFERT_CONFIG_MODULE__=${JSON.stringify(path)}`, ...args]);
 	} finally {

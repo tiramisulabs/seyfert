@@ -11,6 +11,7 @@ export function loadConfig(): Promise<{
 	modules?: BaseClientOptions['modules'];
 }> {
 	if (typeof __SEYFERT_CONFIG_MODULE__ === 'string') {
+		// bun-ignore TS100064 The CLI defines a literal path. Without it this branch is unreachable.
 		const bundled: typeof import('./config') = require(__SEYFERT_CONFIG_MODULE__);
 		return bundled.loadConfig();
 	}

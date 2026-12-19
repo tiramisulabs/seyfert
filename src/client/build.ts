@@ -1,5 +1,6 @@
+import { realpathSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
-import { getHandlerFiles, isHandlerFile, isLangFile } from '../common/it/utils';
+import { getHandlerFiles } from '../common/it/utils';
 import type { RuntimeConfig } from './base';
 import { loadConfigFile } from './config';
 
@@ -8,7 +9,7 @@ export interface SeyfertBuildPlugin {
 	name: string;
 	setup(build: {
 		onLoad(
-			options: { filter: RegExp },
+			options: { filter: RegExp; namespace: 'file' },
 			callback: (args: { path: string }) => { contents: string; loader: 'js' } | undefined,
 		): void;
 	}): Promise<void>;
@@ -20,9 +21,9 @@ export function seyfertBuildPlugin(): SeyfertBuildPlugin {
 		name: 'seyfert',
 		async setup(build) {
 			const contents = await buildConfigModule();
-			const target = require.resolve('./config');
-			build.onLoad({ filter: /[\\/]config\.js$/ }, args => {
-				if (args.path !== target) return;
+			const target = realpathSync(join(__dirname, 'config.js'));
+			build.onLoad({ filter: /[\\/]client[\\/]config\.js$/, namespace: 'file' }, args => {
+				if (realpathSync(args.path) !== target) return;
 				return {
 					loader: 'js',
 					contents,
@@ -30,6 +31,17 @@ export function seyfertBuildPlugin(): SeyfertBuildPlugin {
 			});
 		},
 	};
+}
+
+// Paths become JavaScript source. Escape each non-path character as a UTF-16 code unit.
+function pathLiteral(path: string) {
+	const escaped = path.replace(/[^a-zA-Z0-9_./:-]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+	return `"${escaped}"`;
+}
+
+// Runtime filters can opt into additional module formats. Never import declarations.
+function isModuleFile(path: string) {
+	return /\.(?:[cm]?[jt]s|[jt]sx)$/.test(path) && !/\.d\.[cm]?ts$/.test(path);
 }
 
 /** @internal Shared by the build plugin and the Bun CLI. */
@@ -41,17 +53,20 @@ export async function buildConfigModule() {
 		const location = locations[kind];
 		if (location === undefined) continue;
 		const dir = join(process.cwd(), locations.base, location);
-		const files = await getHandlerFiles(dir, kind === 'langs' ? isLangFile : isHandlerFile);
+		const files = await getHandlerFiles(
+			dir,
+			file => isModuleFile(file) || (kind === 'langs' && file.endsWith('.json')),
+		);
 		const imports = files.map(file => {
 			const key = relative(process.cwd(), file).split(sep).join('/');
-			return `${JSON.stringify(key)}: () => import(${JSON.stringify(file)})`;
+			return `${pathLiteral(key)}: () => import(${pathLiteral(file)})`;
 		});
 		modules.push(`${kind}: { ${imports.join(',')} }`);
 	}
 
 	return `
-		export async function loadConfig() {
-			const imported = await import(${JSON.stringify(path)});
+		exports.loadConfig = async function loadConfig() {
+			const imported = await import(${pathLiteral(path)});
 			return { config: imported.default ?? imported, modules: { ${modules.join(',')} } };
 		}
 	`;

@@ -121,6 +121,8 @@ import { createSharedRegistry } from './plugins/shared';
 import type { PluginHandlerValueByKind } from './plugins/types';
 import type { MessageStructure } from './transformers';
 
+declare const Bun: { readonly isStandaloneExecutable: boolean };
+
 export type ContextScopeContext = BaseContext & ExtendContext;
 export type ContextScope = <T>(context: ContextScopeContext, run: () => Awaitable<T>) => Awaitable<T>;
 
@@ -398,8 +400,8 @@ export class BaseClient {
 		const token = options.token ?? tokenRC;
 		if (typeof token !== 'string' || token.length === 0) {
 			const detail =
-				this.bundledModules && process.versions.bun && (token == null || token === '')
-					? 'Missing bot token. Set it in the runtime environment. For a Bun executable using .env, compile with --compile-autoload-dotenv.'
+				'Bun' in globalThis && Bun.isStandaloneExecutable && (token == null || token === '')
+					? 'Missing bot token. Check the runtime environment and working directory. AOT builds require --compile-autoload-dotenv to load .env.'
 					: 'token is not a string';
 			throw new SeyfertError('INVALID_TOKEN', { metadata: { detail } });
 		}
