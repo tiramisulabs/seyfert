@@ -1,4 +1,5 @@
-import type { ReturnCache } from '../..';
+import type { CacheFrom, ReturnCache } from '../..';
+import { fakePromise } from '../../common/it/fake-promise';
 import { PermissionsBitField } from '../../structures/extra/Permissions';
 import type { APIOverwrite, OverwriteType } from '../../types';
 import { bucketKeyOf } from '../adapters/shared';
@@ -85,5 +86,62 @@ export class Overwrites extends GuildRelatedResource<any, APIOverwrite[]> {
 
 	bulkRaw(ids: string[]): ReturnCache<(APIOverwrite & { guild_id: string })[][]> {
 		return super.bulk(ids);
+	}
+
+	override set(from: CacheFrom, __keys: string, guild: string, data: APIOverwrite[]): ReturnCache<void>;
+	override set(from: CacheFrom, __keys: [string, APIOverwrite[]][], guild: string): ReturnCache<void>;
+	override set(
+		from: CacheFrom,
+		__keys: string | [string, APIOverwrite[]][],
+		guild: string,
+		data?: APIOverwrite[],
+	): ReturnCache<void> {
+		return this._write('set', from, __keys, guild, data);
+	}
+
+	override patch(from: CacheFrom, __keys: string, guild: string, data?: any): ReturnCache<void>;
+	override patch(from: CacheFrom, __keys: [string, any][], guild: string): ReturnCache<void>;
+	override patch(from: CacheFrom, __keys: string | [string, any][], guild: string, data?: any): ReturnCache<void> {
+		return this._write('patch', from, __keys, guild, data);
+	}
+
+	private _write(
+		method: 'set' | 'patch',
+		from: CacheFrom,
+		__keys: string | [string, APIOverwrite[]][],
+		guild: string,
+		data?: APIOverwrite[],
+	): ReturnCache<void> {
+		if (!Array.isArray(__keys)) {
+			const value = data ?? [];
+			if (!value.length) {
+				if (!this.filter(value, __keys, guild, from)) return fakePromise(undefined).then(() => {}) as ReturnCache<void>;
+				return this.remove(__keys, guild) as ReturnCache<void>;
+			}
+			return method === 'set' ? super.set(from, __keys, guild, value) : super.patch(from, __keys, guild, value);
+		}
+
+		const latest = new Map<string, APIOverwrite[]>();
+		for (let i = 0; i < __keys.length; i++) {
+			const [key, value] = __keys[i]!;
+			if (!this.filter(value, key, guild, from)) continue;
+			latest.set(key, value);
+		}
+
+		const nonEmpty: [string, APIOverwrite[]][] = [];
+		const emptyIds: string[] = [];
+		for (const [key, value] of latest) {
+			if (value.length) nonEmpty.push([key, value]);
+			else emptyIds.push(key);
+		}
+
+		if (!nonEmpty.length) {
+			if (!emptyIds.length) return fakePromise(undefined).then(() => {}) as ReturnCache<void>;
+			return this.remove(emptyIds, guild) as ReturnCache<void>;
+		}
+
+		const written = method === 'set' ? super.set(from, nonEmpty, guild) : super.patch(from, nonEmpty, guild);
+		if (!emptyIds.length) return written;
+		return fakePromise(written).then(() => this.remove(emptyIds, guild)) as ReturnCache<void>;
 	}
 }
