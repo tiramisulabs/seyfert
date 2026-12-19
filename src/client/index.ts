@@ -7,6 +7,7 @@ export type {
 	RuntimeConfig,
 	RuntimeConfigHTTP,
 } from './base';
+export { type SeyfertBuildPlugin, seyfertBuildPlugin } from './build';
 export * from './client';
 export { type AllClientEvents, type CollectorRunParameters, Collectors, type ParseClientEventName } from './collectors';
 export * from './httpclient';

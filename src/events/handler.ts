@@ -9,6 +9,9 @@ import {
 	assertReloadSupported,
 	BaseHandler,
 	type CamelCase,
+	type HandlerModules,
+	invalidateModule,
+	isHandlerFile,
 	type MakeRequired,
 	magicImport,
 	ReplaceRegex,
@@ -244,7 +247,7 @@ export class EventHandler extends CustomEventHandler {
 		super(client);
 	}
 
-	filter = (path: string) => path.endsWith('.js') || (!path.endsWith('.d.ts') && path.endsWith('.ts'));
+	filter: (path: string) => boolean = isHandlerFile;
 
 	discordEvents = Object.keys(RawEvents).map(x => ReplaceRegex.camel(x.toLowerCase())) as ClientNameEvents[];
 
@@ -260,8 +263,8 @@ export class EventHandler extends CustomEventHandler {
 		}
 	}
 
-	async load(eventsDir: string) {
-		const paths = await this.loadFilesK<{ file: ClientEvent }>(await this.getFiles(eventsDir));
+	async load(source: string | HandlerModules) {
+		const paths = await this.loadSource<FileLoaded<ClientEvent>>(source);
 
 		for (const { events, file } of paths.map(x => ({
 			events: this.onFile(x.file),
@@ -282,10 +285,7 @@ export class EventHandler extends CustomEventHandler {
 		const instance = this.callback(transformed as ClientEvent);
 		if (!instance) return false;
 		if (typeof instance.run !== 'function') {
-			this.logger.warn(
-				filePath.split(process.cwd()).slice(1).join(process.cwd()),
-				'Missing run function, use `export default {...}` syntax',
-			);
+			this.logger.warn(filePath.replace(process.cwd(), ''), 'Missing run function, use `export default {...}` syntax');
 			return false;
 		}
 		instance.__filePath = filePath;
@@ -488,7 +488,7 @@ export class EventHandler extends CustomEventHandler {
 		const filePath = event.__filePath;
 		const requestedSourceSlot = this.sourceSlots.get(event);
 		const previous = Object.entries(this.values).filter(([, current]) => current.__filePath === filePath);
-		delete require.cache[filePath];
+		invalidateModule(filePath);
 		const imported = await magicImport(filePath);
 		const loaded = this.onFile({ default: imported.default ?? imported });
 		const materialized = (loaded ?? []).map((current, sourceSlot) => {

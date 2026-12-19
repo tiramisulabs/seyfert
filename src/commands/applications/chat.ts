@@ -19,7 +19,7 @@ import type {
 	OptionResolverStructure,
 	UserStructure,
 } from '../../client/transformers';
-import { type If, magicImport, SeyfertError } from '../../common';
+import { type If, invalidateModule, magicImport, SeyfertError } from '../../common';
 import type { AutocompleteInteraction, MaybeResolvedChannel, ResolvedChannel } from '../../structures';
 import {
 	type APIApplicationCommandBasicOption,
@@ -365,7 +365,7 @@ export class BaseCommand {
 	}
 
 	async reload() {
-		delete require.cache[this.__filePath!];
+		invalidateModule(this.__filePath!);
 
 		for (const i of this.options ?? []) {
 			if (i instanceof SubCommand && i.__filePath) {

@@ -1,0 +1,12 @@
+{
+	"tests/exact-optional-tsconfig.json lib/builders/SelectMenu.d.ts TS2416": 1,
+	"tests/exact-optional-tsconfig.json lib/cache/adapters/workeradapter.d.ts TS2420": 1,
+	"tests/exact-optional-tsconfig.json lib/events/handler.d.ts TS2344": 1,
+	"tests/plugin-authoring-tsconfig.json lib/builders/SelectMenu.d.ts TS2416": 1,
+	"tests/plugin-authoring-tsconfig.json lib/commands/applications/chatcontext.d.ts TS2636": 3,
+	"tests/plugin-authoring-tsconfig.json lib/commands/applications/entrycontext.d.ts TS2636": 3,
+	"tests/plugin-authoring-tsconfig.json lib/commands/applications/menucontext.d.ts TS2636": 3,
+	"tests/plugin-authoring-tsconfig.json lib/components/componentcontext.d.ts TS2636": 3,
+	"tests/plugin-authoring-tsconfig.json lib/components/modalcontext.d.ts TS2636": 2,
+	"tests/plugin-authoring-tsconfig.json lib/events/handler.d.ts TS2344": 1
+}
