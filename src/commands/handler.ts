@@ -1,10 +1,12 @@
 import { promises } from 'node:fs';
-import { dirname } from 'node:path';
+import { sep } from 'node:path';
 import type { HandlerReloadResult, Logger, NulleableCoalising, OmitInsert } from '../common';
 import {
 	assertReloadSupported,
 	BaseHandler,
+	type HandlerModules,
 	importForReload,
+	isHandlerFile,
 	reloadEachFile,
 	replaceFileEntries,
 	SeyfertError,
@@ -37,7 +39,7 @@ export class CommandHandler extends BaseHandler {
 	values: (Command | ContextMenuCommand)[] = [];
 	entryPoint: EntryPointCommand | null = null;
 
-	filter = (path: string) => path.endsWith('.js') || (!path.endsWith('.d.ts') && path.endsWith('.ts'));
+	filter: (path: string) => boolean = isHandlerFile;
 
 	constructor(
 		protected logger: Logger,
@@ -418,11 +420,12 @@ export class CommandHandler extends BaseHandler {
 		return added;
 	}
 
-	async load(commandsDir: string, client: UsingClient, options: CommandLoadOptions = {}) {
-		const result = await this.loadFilesK<FileLoaded<null>>(await this.getFiles(commandsDir));
+	async load(source: string | HandlerModules, client: UsingClient, options: CommandLoadOptions = {}) {
+		const result = await this.loadSource<FileLoaded>(source);
 		this.values = [];
 
-		for (const { commands, file } of result.map(x => ({ commands: this.onFile(x.file), file: x }))) {
+		const files = result.map(({ file, path }) => ({ commands: this.onFile(file), path }));
+		for (const { commands, path: filePath } of files) {
 			if (!commands) continue;
 			for (const command of commands) {
 				let commandInstance: ReturnType<typeof this.onCommand>;
@@ -432,31 +435,24 @@ export class CommandHandler extends BaseHandler {
 				} catch (e) {
 					if (e instanceof Error && e.message.includes('is not a constructor')) {
 						this.logger.warn(
-							`${file.path
-								.split(process.cwd())
-								.slice(1)
-								.join(process.cwd())} doesn't export the class by \`export default <Command>\``,
+							`${filePath.replace(process.cwd(), '')} doesn't export the class by \`export default <Command>\``,
 						);
 					} else this.logger.warn(e, command);
 					continue;
 				}
 				if (commandInstance instanceof SubCommand) continue;
 
-				commandInstance.__filePath = file.path;
+				commandInstance.__filePath = filePath;
 				commandInstance.props ??= client.options.commands?.defaults?.props ?? {};
 				const isAvailableCommand = this.stablishCommandDefaults(commandInstance);
 				if (isAvailableCommand) {
 					commandInstance = isAvailableCommand;
 					if (commandInstance.__autoload) {
-						//@AutoLoad
-						const options = await this.getFiles(dirname(file.path));
-						for (const option of options) {
-							if (file.path === option) {
-								continue;
-							}
+						const prefix = filePath.slice(0, filePath.lastIndexOf(sep) + 1);
+						for (const { path: option, commands: fileSubCommands } of files) {
+							if (filePath === option || !option.startsWith(prefix)) continue;
+							const relativePath = option.slice(prefix.length);
 							try {
-								const relativePath = option.split(process.cwd()).slice(1).join(process.cwd());
-								const fileSubCommands = this.onFile(result.find(x => x.path === option)!.file);
 								if (!fileSubCommands) {
 									this.logger.warn(
 										`Command "${commandInstance.name}": no default export found in "${relativePath}", ignoring it as a SubCommand.`,
@@ -490,7 +486,7 @@ export class CommandHandler extends BaseHandler {
 				if (!wrapped) continue;
 				if (wrapped !== commandInstance) {
 					commandInstance = wrapped;
-					commandInstance.__filePath ??= file.path;
+					commandInstance.__filePath ??= filePath;
 					commandInstance.props ??= client.options.commands?.defaults?.props ?? {};
 					const wrappedCommand = this.stablishCommandDefaults(commandInstance);
 					if (wrappedCommand) {

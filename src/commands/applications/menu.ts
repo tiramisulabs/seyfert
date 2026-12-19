@@ -1,5 +1,5 @@
 import type { PluginMiddlewareDenialMetadata } from '../../client/plugins/types';
-import { magicImport, type PermissionStrings } from '../../common';
+import { invalidateModule, magicImport, type PermissionStrings } from '../../common';
 import type {
 	ApplicationCommandType,
 	ApplicationIntegrationType,
@@ -48,7 +48,7 @@ export abstract class ContextMenuCommand {
 	}
 
 	async reload() {
-		delete require.cache[this.__filePath!];
+		invalidateModule(this.__filePath!);
 		const __tempCommand = await magicImport(this.__filePath!).then(x => x.default ?? x);
 
 		Object.setPrototypeOf(this, __tempCommand.prototype);
