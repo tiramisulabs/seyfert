@@ -1,6 +1,16 @@
 import { basename } from 'node:path';
 import type { FileLoaded } from '../commands/handler';
-import { type Awaitable, assertReloadSupported, BaseHandler, isObject, isPromiseLike, magicImport } from '../common';
+import {
+	type Awaitable,
+	assertReloadSupported,
+	BaseHandler,
+	type HandlerModules,
+	invalidateModule,
+	isLangFile,
+	isObject,
+	isPromiseLike,
+	magicImport,
+} from '../common';
 import type { Locale, LocaleString } from '../types';
 import { LangRouter } from './router';
 
@@ -9,8 +19,7 @@ type LangFileResult = { file: Record<string, any>; locale: string } | false;
 export class LangsHandler extends BaseHandler {
 	values: Partial<Record<string, any>> = {};
 	private __paths: Partial<Record<string, string>> = {};
-	filter = (path: string) =>
-		path.endsWith('.js') || (!path.endsWith('.d.ts') && path.endsWith('.ts')) || path.endsWith('.json');
+	filter: (path: string) => boolean = isLangFile;
 	defaultLang?: string;
 	preferGuildLocale = false;
 	aliases: [string, LocaleString[]][] = [];
@@ -43,8 +52,8 @@ export class LangsHandler extends BaseHandler {
 		return LangRouter(locale, this.defaultLang ?? locale, this.values)();
 	}
 
-	async load(dir: string) {
-		const files = await this.loadFilesK<Record<string, any>>(await this.getFiles(dir));
+	async load(source: string | HandlerModules) {
+		const files = await this.loadSource<Record<string, any>>(source);
 		for (const i of files) {
 			await this.parse(i);
 		}
@@ -85,7 +94,7 @@ export class LangsHandler extends BaseHandler {
 		assertReloadSupported();
 		const path = this.__paths[lang];
 		if (!path) return null;
-		delete require.cache[path];
+		invalidateModule(path);
 		const value = await magicImport(path).then(x =>
 			this.onFile(lang, {
 				file: x,

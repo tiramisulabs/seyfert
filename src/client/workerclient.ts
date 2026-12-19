@@ -56,7 +56,7 @@ import type {
 	ManagerSendEvalResponse,
 	ManagerSpawnShards,
 } from '../websocket/discord/workermanager';
-import type { BaseClientOptions, InternalRuntimeConfig, ServicesOptions, StartOptions } from './base';
+import type { BaseClientOptions, ServicesOptions, StartOptions } from './base';
 import { BaseClient } from './base';
 import type { Client, ClientOptions } from './client';
 import { Collectors } from './collectors';
@@ -329,10 +329,11 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 	}
 
 	async loadEvents(dir?: string) {
-		dir ??= await this.getRC<InternalRuntimeConfig>().then(x => x.locations.events);
+		const source = await this.handlerSource('events', dir);
+		dir = typeof source === 'string' ? source : undefined;
 		await runPluginHooks(this, 'events:beforeLoad', this, dir);
-		if (dir) {
-			await this.events.load(dir);
+		if (source) {
+			await this.events.load(source);
 			this.logger.info('EventHandler loaded');
 		}
 		await runPluginHooks(this, 'events:afterLoad', this, dir);

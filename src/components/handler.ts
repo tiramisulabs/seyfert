@@ -14,8 +14,10 @@ import type { FileLoaded } from '../commands/handler';
 import {
 	assertReloadSupported,
 	BaseHandler,
+	type HandlerModules,
 	type HandlerReloadResult,
 	importForReload,
+	isHandlerFile,
 	type Logger,
 	type OnFailCallback,
 	reloadEachFile,
@@ -69,7 +71,7 @@ export class ComponentHandler extends BaseHandler {
 	// 10 minutes of timeout by default, because discord doesnt send an event when the user cancels the modal
 	readonly modals = new LimitedCollection<string, ModalSubmitCallback>({ expire: 60e3 * 10 });
 	readonly commands: ComponentCommands[] = [];
-	filter = (path: string) => path.endsWith('.js') || (!path.endsWith('.d.ts') && path.endsWith('.ts'));
+	filter: (path: string) => boolean = isHandlerFile;
 
 	constructor(
 		logger: Logger,
@@ -308,8 +310,8 @@ export class ComponentHandler extends BaseHandler {
 		return added;
 	}
 
-	async load(componentsDir: string, options: ComponentLoadOptions = {}) {
-		const paths = await this.loadFilesK<FileLoaded<HandleableComponentCommand>>(await this.getFiles(componentsDir));
+	async load(source: string | HandlerModules, options: ComponentLoadOptions = {}) {
+		const paths = await this.loadSource<FileLoaded<HandleableComponentCommand>>(source);
 
 		for (const { components, file } of paths.map(x => ({ components: this.onFile(x.file), file: x }))) {
 			if (!components) continue;
@@ -321,10 +323,7 @@ export class ComponentHandler extends BaseHandler {
 				} catch (e) {
 					if (e instanceof Error && e.message.includes('is not a constructor')) {
 						this.logger.warn(
-							`${file.path
-								.split(process.cwd())
-								.slice(1)
-								.join(process.cwd())} doesn't export the class by \`export default <ComponentCommand>\``,
+							`${file.path.replace(process.cwd(), '')} doesn't export the class by \`export default <ComponentCommand>\``,
 						);
 					} else this.logger.warn(e, value);
 					continue;

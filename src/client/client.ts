@@ -110,10 +110,11 @@ class ClientBase<Ready extends boolean = boolean> extends BaseClient {
 	}
 
 	async loadEvents(dir?: string) {
-		dir ??= await this.getRC<InternalRuntimeConfig>().then(x => x.locations.events);
+		const source = await this.handlerSource('events', dir);
+		dir = typeof source === 'string' ? source : undefined;
 		await runPluginHooks(this, 'events:beforeLoad', this, dir);
-		if (dir) {
-			await this.events.load(dir);
+		if (source) {
+			await this.events.load(source);
 			this.logger.info('EventHandler loaded');
 		}
 		await runPluginHooks(this, 'events:afterLoad', this, dir);

@@ -37,6 +37,7 @@ import {
 	createValidationMetadata,
 	EmojiShorter,
 	GuildShorter,
+	type HandlerModules,
 	InteractionShorter,
 	InvitesShorter,
 	Logger,
@@ -47,7 +48,6 @@ import {
 	MergeOptions,
 	MessageShorter,
 	MonetizationShorter,
-	magicImport,
 	ReactionShorter,
 	RoleShorter,
 	SeyfertError,
@@ -87,6 +87,7 @@ import {
 	type LocaleString,
 	type RESTPostAPIChannelMessageJSONBody,
 } from '../types';
+import { loadConfig } from './config';
 import { type GatewayIntentInput, resolveGatewayIntents } from './intents';
 import type {
 	AnySeyfertPlugin,
@@ -211,6 +212,7 @@ export class BaseClient {
 	static _seyfertCfWorkerConfig?: InternalRuntimeConfigHTTP | InternalRuntimeConfig;
 	/**@internal */
 	private _rcCache?: ResolvedRC;
+	private bundledModules?: BaseClientOptions['modules'];
 
 	constructor(options?: BaseClientOptions) {
 		const defaults = {
@@ -395,7 +397,11 @@ export class BaseClient {
 		const { token: tokenRC, debug } = await this.getRC();
 		const token = options.token ?? tokenRC;
 		if (typeof token !== 'string' || token.length === 0) {
-			throw new SeyfertError('INVALID_TOKEN', { metadata: { detail: 'token is not a string' } });
+			const detail =
+				this.bundledModules && process.versions.bun && (token == null || token === '')
+					? 'Missing bot token. Set it in the runtime environment. For a Bun executable using .env, compile with --compile-autoload-dotenv.'
+					: 'token is not a string';
+			throw new SeyfertError('INVALID_TOKEN', { metadata: { detail } });
 		}
 
 		if (this.rest.options.token === 'INVALID') this.rest.options.token = token;
@@ -1208,19 +1214,28 @@ export class BaseClient {
 		await this.emitPluginCustomEvent('uploadCommands', metadata);
 	}
 
+	/** @internal */
+	protected async handlerSource(kind: keyof NonNullable<BaseClientOptions['modules']>, dir?: string) {
+		const source = dir ?? this.options.modules?.[kind];
+		if (source !== undefined) return source;
+		const { locations } = await this.getRC();
+		return this.bundledModules?.[kind] ?? locations[kind];
+	}
+
 	async loadCommands(dir?: string) {
-		dir ??= await this.getRC().then(x => x.locations.commands);
-		if (dir && this.commands) {
-			await this.commands.load(dir, this, this.createPluginCommandLoadOptions());
+		const source = await this.handlerSource('commands', dir);
+		if (source && this.commands) {
+			await this.commands.load(source, this, this.createPluginCommandLoadOptions());
 			this.logger.info('CommandHandler loaded');
 		}
 	}
 
 	async loadComponents(dir?: string) {
-		dir ??= await this.getRC().then(x => x.locations.components);
-		if (!this.pluginComponentsBeforeLoadDepth) await runPluginHooks(this, 'components:beforeLoad', this, dir);
-		if (dir && this.components) {
-			await this.components.load(dir, this.createPluginComponentLoadOptions());
+		const source = await this.handlerSource('components', dir);
+		if (!this.pluginComponentsBeforeLoadDepth)
+			await runPluginHooks(this, 'components:beforeLoad', this, typeof source === 'string' ? source : undefined);
+		if (source && this.components) {
+			await this.components.load(source, this.createPluginComponentLoadOptions());
 			this.logger.info('ComponentHandler loaded');
 		}
 	}
@@ -1242,9 +1257,9 @@ export class BaseClient {
 	}
 
 	async loadLangs(dir?: string) {
-		dir ??= await this.getRC().then(x => x.locations.langs);
-		if (dir && this.langs) {
-			await this.langs.load(dir);
+		const source = await this.handlerSource('langs', dir);
+		if (source && this.langs) {
+			await this.langs.load(source);
 			this.logger.info('LangsHandler loaded');
 		}
 		this.langBaseValues = this.langs ? cloneRecursive(this.langs.values) : this.langBaseValues;
@@ -1274,29 +1289,9 @@ export class BaseClient {
 	>(): Promise<ResolvedRC> {
 		if (this._rcCache) return this._rcCache;
 
-		const seyfertConfig = (BaseClient._seyfertCfWorkerConfig ||
-			(await this.options?.getRC?.()) ||
-			(await Promise.any(
-				['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts'].map(ext =>
-					magicImport(join(process.cwd(), `seyfert.config${ext}`)).then(x => x.default ?? x),
-				),
-			).catch((e: AggregateError) => {
-				const errors = e.errors.map((err: Error) => ({
-					error: err,
-					message: err.message.replace(/seyfert\.config\.(js|mjs|cjs|ts|mts|cts)/g, 'seyfert.config'),
-				}));
-
-				const uniqueError = errors.find(er => errors.filter(err => err.message === er.message).length === 1);
-				if (uniqueError) {
-					throw new SeyfertError('SEYFERT_CONFIG_LOAD_ERROR', {
-						metadata: { detail: uniqueError.message },
-						cause: uniqueError.error,
-					});
-				}
-				throw new SeyfertError('NO_SEYFERT_CONFIG', {
-					metadata: { detail: 'No seyfert.config file found' },
-				});
-			}))) as T;
+		const override = BaseClient._seyfertCfWorkerConfig || (await this.options?.getRC?.());
+		const { config, modules } = override ? { config: override } : await loadConfig();
+		const seyfertConfig = config as T;
 
 		const { locations, debug, ...env } = seyfertConfig;
 
@@ -1318,12 +1313,20 @@ export class BaseClient {
 			intents: resolveGatewayIntents('intents' in seyfertConfig ? (seyfertConfig.intents ?? 0) : 0),
 			locations: locationsFullPaths,
 		} as unknown as ResolvedRC;
+		this.bundledModules = modules;
 		this._rcCache = obj;
 		return obj;
 	}
 }
 
 export interface BaseClientOptions {
+	/** Lazy imports for bundled handlers. An explicit directory passed to start/load takes precedence. */
+	modules?: {
+		commands?: HandlerModules;
+		components?: HandlerModules;
+		events?: HandlerModules;
+		langs?: HandlerModules;
+	};
 	plugins?: readonly AnySeyfertPlugin[];
 	contextScopes?: readonly ContextScope[];
 	context?: (

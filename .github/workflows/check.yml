@@ -89,6 +89,37 @@ jobs:
       - name: Test suites
         run: bun --bun ./node_modules/vitest/vitest.mjs run --config ./tests/vitest.config.mts ./tests/
 
+      - name: Compile and run a standalone bot
+        working-directory: tests/bun-compile
+        run: |
+          bun build.mts "$RUNNER_TEMP/seyfert-bot"
+          cd "$RUNNER_TEMP"
+          SEYFERT_TEST_TOKEN=runtime ./seyfert-bot
+
+      - name: Install Bun with AOT support
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - name: Compile and run the installed package with Bun's CLI
+        run: |
+          bun pm pack --ignore-scripts --quiet --filename "$RUNNER_TEMP/seyfert.tgz"
+          cp -R tests/bun-compile "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          bun add --ignore-scripts ../seyfert.tgz
+          bun seyfert compile --outfile ../bot
+          bun seyfert compile ./index.mts --no-aot --outfile ../bot-jit
+          bun pm pkg set "scripts.compile=seyfert compile"
+          bun compile --compile-autoload-dotenv --outfile ../bot-env
+          cd ..
+          SEYFERT_TEST_TOKEN=runtime ./bot
+          SEYFERT_TEST_TOKEN=runtime ./bot-jit
+          mkdir run && cd run
+          echo 'SEYFERT_TEST_TOKEN=runtime' > .env
+          env -u SEYFERT_TEST_TOKEN ../bot-env
+          if env -u SEYFERT_TEST_TOKEN ../bot > missing.log 2>&1; then exit 1; fi
+          grep -q INVALID_TOKEN missing.log
+
   test:
     name: Test (node)
     runs-on: ubuntu-latest

@@ -32,6 +32,36 @@ Options are typed from their declaration: a required option is a `string` in the
   <img src="./assets/readme/option-inference.webp" alt="In the editor, hovering ctx.options.message shows string; after changing required to false, the hover shows string | undefined" width="100%" />
 </p>
 
+## Compile a standalone bot
+
+With Seyfert installed and Bun 1.5+, run this from the bot's project directory.
+
+```sh
+bun seyfert compile ./src/index.ts --outfile bot
+./bot
+```
+
+Keep `new Client()` and your existing `seyfert.config.*`. The wrapper reads `locations.base` and the configured commands, components, events and languages, then passes a temporary module with lazy imports and your flags to Bun. The executable includes the config and handlers, including nested `@AutoLoad()` subcommands. Rebuild to pick up changes.
+- Run `bun seyfert compile` to use Bun's default entry point. To use the shorter `bun compile` command, optionally add `"compile": "seyfert compile"` to your package scripts.
+- Bun 1.5 uses experimental AOT by default. Run `bun seyfert compile --no-aot` for the regular executable. On Bun 1.4, use `bun seyfert build --compile ./src/index.ts --outfile bot`.
+- The config runs during the build to discover files and again at startup to read runtime settings. Keep the locations stable and read the token from the runtime environment, for example `token: process.env.BOT_TOKEN ?? ''`. To let the AOT executable read `.env` from its working directory, run `bun seyfert compile --compile-autoload-dotenv`. Avoid inlining secrets at build time.
+
+### Using a build API
+
+If you already use `Bun.build` or esbuild, add `seyfertBuildPlugin()` to your plugins and keep `seyfert` bundled.
+
+```ts
+import { seyfertBuildPlugin } from 'seyfert';
+
+await Bun.build({
+	entrypoints: ['./src/index.ts'],
+	compile: { outfile: './bot' },
+	plugins: [seyfertBuildPlugin()],
+});
+```
+
+For custom `getRC` implementations that bypass config discovery, pass lazy imports through the client's `modules` option, for example `modules: { commands: import.meta.glob('./commands/**/*.ts') }` on Bun 1.5+. Explicit directory arguments take priority over bundled modules. Individual reloads of bundled handlers throw `RELOAD_NOT_SUPPORTED`.
+
 ## Documentation and community
 
 Explore the [documentation](https://seyfert.dev/guide) for guides and API usage, or join the [Discord server](https://discord.com/invite/XNw2RZFzaP) for questions and community support.
