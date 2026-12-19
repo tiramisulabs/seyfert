@@ -16,7 +16,8 @@
 		"tests": {
 			"entry": ["**/*.test.mts", "*-contract.ts", "setup.mts", "bot.js", "fixtures/**/*.{js,mjs,ts,mts}"],
 			"project": ["**/*.{ts,mts,js,mjs}"],
-			"ignore": ["local-seyfert/**"]
+			"ignore": ["local-seyfert/**"],
+			"ignoreUnresolved": ["^\\.\\./lib(?:/.*)?$"]
 		}
 	}
 }
