@@ -61,11 +61,7 @@ import { BaseClient } from './base';
 import type { Client, ClientOptions } from './client';
 import { Collectors } from './collectors';
 import type { RegisteredPluginExtension } from './plugins';
-import {
-	applyPluginGatewayDispatchInterceptors,
-	applyPluginGatewaySendPayloadWrappers,
-	runPluginHooks,
-} from './plugins/runtime';
+import { applyPluginGatewayDispatchInterceptors, applyPluginGatewaySendPayloadWrappers } from './plugins/runtime';
 import { type ClientUserStructure, Transformers } from './transformers';
 
 /** How long a hot reload hook waits for an earlier, still unfinished one before it runs anyway. */
@@ -328,15 +324,8 @@ export class WorkerClient<Ready extends boolean = boolean> extends BaseClient {
 		await this.loadEvents(options.eventsDir);
 	}
 
-	async loadEvents(dir?: string) {
-		const source = await this.handlerSource('events', dir);
-		dir = typeof source === 'string' ? source : undefined;
-		await runPluginHooks(this, 'events:beforeLoad', this, dir);
-		if (source) {
-			await this.events.load(source);
-			this.logger.info('EventHandler loaded');
-		}
-		await runPluginHooks(this, 'events:afterLoad', this, dir);
+	loadEvents(dir?: string) {
+		return this.loadGatewayEvents(dir);
 	}
 
 	async postMessage(body: WorkerMessages | ClientHeartbeaterMessages): Promise<unknown> {

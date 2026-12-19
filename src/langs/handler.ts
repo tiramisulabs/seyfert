@@ -6,7 +6,7 @@ import {
 	BaseHandler,
 	type HandlerModules,
 	invalidateModule,
-	isLangFile,
+	isHandlerFile,
 	isObject,
 	isPromiseLike,
 	magicImport,
@@ -19,7 +19,7 @@ type LangFileResult = { file: Record<string, any>; locale: string } | false;
 export class LangsHandler extends BaseHandler {
 	values: Partial<Record<string, any>> = {};
 	private __paths: Partial<Record<string, string>> = {};
-	filter: (path: string) => boolean = isLangFile;
+	filter = (path: string) => isHandlerFile(path) || path.endsWith('.json');
 	defaultLang?: string;
 	preferGuildLocale = false;
 	aliases: [string, LocaleString[]][] = [];

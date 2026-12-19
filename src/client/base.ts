@@ -68,6 +68,7 @@ import {
 	CustomEventHandler,
 	type CustomEventRunner,
 	type CustomEventsKeys,
+	type EventHandler,
 	type ResolveEventRunParams,
 } from '../events';
 import { LangsHandler } from '../langs/handler';
@@ -1217,11 +1218,23 @@ export class BaseClient {
 	}
 
 	/** @internal */
-	protected async handlerSource(kind: keyof NonNullable<BaseClientOptions['modules']>, dir?: string) {
+	private async handlerSource(kind: keyof NonNullable<BaseClientOptions['modules']>, dir?: string) {
 		const source = dir ?? this.options.modules?.[kind];
 		if (source !== undefined) return source;
 		const { locations } = await this.getRC();
 		return this.bundledModules?.[kind] ?? locations[kind];
+	}
+
+	/** @internal */
+	protected async loadGatewayEvents(this: BaseClient & { events: EventHandler }, override?: string) {
+		const source = await this.handlerSource('events', override);
+		const dir = typeof source === 'string' ? source : undefined;
+		await runPluginHooks(this, 'events:beforeLoad', this, dir);
+		if (source) {
+			await this.events.load(source);
+			this.logger.info('EventHandler loaded');
+		}
+		await runPluginHooks(this, 'events:afterLoad', this, dir);
 	}
 
 	async loadCommands(dir?: string) {

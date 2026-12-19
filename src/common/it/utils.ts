@@ -164,11 +164,6 @@ export function isHandlerFile(path: string) {
 }
 
 /** @internal */
-export function isLangFile(path: string) {
-	return isHandlerFile(path) || path.endsWith('.json');
-}
-
-/** @internal */
 export async function getHandlerFiles(dir: string, filter: (path: string) => boolean) {
 	const files: string[] = [];
 	for (const entry of await promises.readdir(dir, { withFileTypes: true })) {
@@ -251,12 +246,7 @@ export class BaseHandler {
 }
 
 /** @internal Throws `RELOAD_NOT_SUPPORTED` where modules cannot be re-imported. */
-export function assertReloadSupported(path?: string) {
-	if (path?.startsWith(bundledPrefix)) {
-		throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
-			metadata: { path, detail: 'Bundled modules cannot be reloaded. Rebuild the application instead.' },
-		});
-	}
+export function assertReloadSupported() {
 	if (isCloudflareWorker()) {
 		throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
 			metadata: { detail: 'Reload in Cloudflare worker is not supported' },
@@ -265,10 +255,15 @@ export function assertReloadSupported(path?: string) {
 }
 
 /** @internal */
-export function invalidateModule(path: string, resolvePath = false) {
-	assertReloadSupported(path);
+export function invalidateModule(path: string) {
+	assertReloadSupported();
+	if (path.startsWith(bundledPrefix)) {
+		throw new SeyfertError('RELOAD_NOT_SUPPORTED', {
+			metadata: { path, detail: 'Bundled modules cannot be reloaded. Rebuild the application instead.' },
+		});
+	}
 	// bun-ignore TS100091 Bundled handlers are rejected above. Only filesystem modules can be reloaded.
-	delete require.cache[resolvePath ? require.resolve(path) : path];
+	delete require.cache[require.resolve(path)];
 }
 
 /**
@@ -276,7 +271,7 @@ export function invalidateModule(path: string, resolvePath = false) {
  * `isDirect` is exposed as `default`, the way the loader sees files registered before the handler.
  */
 export async function importForReload(filePath: string, isDirect: (imported: any) => boolean) {
-	invalidateModule(filePath, true);
+	invalidateModule(filePath);
 	const imported = await magicImport(filePath);
 	const file = isDirect(imported) && imported.default == null ? { ...imported, default: imported } : (imported ?? {});
 	return { imported, file };

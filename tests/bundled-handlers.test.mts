@@ -40,6 +40,8 @@ describe('bundled handlers', () => {
 			name: 'observe',
 			register(api) {
 				api.hooks.on('commands:beforeLoad', () => calls.push('before'));
+				api.hooks.on('events:beforeLoad', (_, dir) => calls.push(dir ?? 'before events'));
+				api.hooks.on('events:afterLoad', (_, dir) => calls.push(dir ?? 'after events'));
 				api.handlers.transform((_, { kind }) => {
 					calls.push(kind);
 				});
@@ -89,7 +91,17 @@ describe('bundled handlers', () => {
 		await client.start({}, false);
 
 		expect(ignored).not.toHaveBeenCalled();
-		expect(calls).toEqual(['lang', 'before', 'import', 'command', 'component', 'modal', 'event']);
+		expect(calls).toEqual([
+			'lang',
+			'before',
+			'import',
+			'command',
+			'component',
+			'modal',
+			'before events',
+			'event',
+			'after events',
+		]);
 		expect(client.commands.values).toMatchObject([
 			{ name: 'admin', description_localizations: { 'en-US': 'Manage members' }, options: [{ name: 'kick' }] },
 		]);
