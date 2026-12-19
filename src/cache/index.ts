@@ -393,6 +393,7 @@ export class Cache {
 
 	private _buildBulkWrites(keys: BulkWriteKey[]) {
 		const writes: AdapterEntry[] = [];
+		const removals = new Set<string>();
 		let cachedGuildId: string | undefined;
 		let cachedRelationships: Partial<Record<GuildBased | GuildRelated, string>> | undefined;
 		for (const [from, type, data, id, guildId] of keys) {
@@ -406,6 +407,17 @@ export class Cache {
 				case 'messages': {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
+					if (type === 'overwrites') {
+						const hashed = resource.hashId(id);
+						if (!data?.length) {
+							for (let i = writes.length - 1; i >= 0; i--) {
+								if (writes[i]![0] === hashed) writes.splice(i, 1);
+							}
+							removals.add(hashed);
+							continue;
+						}
+						removals.delete(hashed);
+					}
 					if (guildId !== cachedGuildId) {
 						cachedGuildId = guildId;
 						cachedRelationships = {};
@@ -445,7 +457,7 @@ export class Cache {
 			}
 		}
 		this.messages?.preserveAuthors(writes);
-		return writes;
+		return { writes, removals: removals.size ? [...removals] : [] };
 	}
 
 	private _writeBulkDirect(adapter: MemoryAdapter<any>, keys: BulkWriteKey[], patch: boolean) {
@@ -461,6 +473,11 @@ export class Cache {
 					const resource = this[type];
 					if (!resource?.filter(data, id, guildId, from)) continue;
 					const ns = resource.namespace;
+					if (type === 'overwrites' && !data?.length) {
+						const bucketKey = bucketKeyOf(ns, id);
+						if (adapter.buckets.get(ns)?.has(bucketKey)) adapter.remove(`${ns}.${bucketKey}`);
+						continue;
+					}
 					if (type !== 'overwrites' && type !== 'messages' && type !== 'channels') data.guild_id = guildId;
 					if (type === 'messages' && data?.author?.id && this.users?.filter(data.author, data.author.id, from)) {
 						const userNs = this.users.namespace;
@@ -511,7 +528,9 @@ export class Cache {
 			this._writeBulkDirect(direct, keys, true);
 			return;
 		}
-		await this.adapter.bulkPatch(this._buildBulkWrites(keys));
+		const { writes, removals } = this._buildBulkWrites(keys);
+		if (writes.length) await this.adapter.bulkPatch(writes);
+		if (removals.length) await this.adapter.bulkRemove(removals);
 	}
 
 	async bulkSet(keys: BulkWriteKey[]) {
@@ -520,7 +539,9 @@ export class Cache {
 			this._writeBulkDirect(direct, keys, false);
 			return;
 		}
-		await this.adapter.bulkSet(this._buildBulkWrites(keys));
+		const { writes, removals } = this._buildBulkWrites(keys);
+		if (writes.length) await this.adapter.bulkSet(writes);
+		if (removals.length) await this.adapter.bulkRemove(removals);
 	}
 
 	onPacket(event: GatewayDispatchPayload): Promise<void> {
