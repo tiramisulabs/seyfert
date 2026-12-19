@@ -1,0 +1,24 @@
+{
+	"$schema": "https://unpkg.com/knip@6/schema.json",
+	"ignoreExportsUsedInFile": true,
+	"github-actions": false,
+	"workspaces": {
+		".": {
+			"entry": ["src/index.ts", "src/bun.ts", "benchmarks/**/*.{js,mjs}", "scripts/**/*.{js,mjs}"],
+			"project": ["src/**/*.ts", "scripts/**/*.mjs"],
+			"ignoreDependencies": [
+				"@changesets/cli",
+				"@commitlint/cli",
+				"@commitlint/config-conventional",
+				"@marcrock22/veslint",
+				"husky"
+			]
+		},
+		"tests": {
+			"entry": ["**/*.test.mts", "*-contract.ts", "setup.mts", "bot.js", "fixtures/**/*.{js,mjs,ts,mts}"],
+			"project": ["**/*.{ts,mts,js,mjs}"],
+			"ignore": ["local-seyfert/**", "bun-compile/**"],
+			"ignoreUnresolved": ["^\\.\\./lib(?:/.*)?$"]
+		}
+	}
+}

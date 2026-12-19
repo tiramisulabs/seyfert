@@ -1,6 +1,7 @@
 import { createMockBot, mockWorld, Routes } from '@slipher/testing';
 import { describe, expect, test } from 'vitest';
 import {
+	CacheFrom,
 	Client,
 	GatewayIntentBits,
 	LimitedMemoryAdapter,
@@ -28,7 +29,9 @@ describe('channel overwrites endpoint', () => {
 		await client.channels.edit(channel.id, { name: 'edited', permission_overwrites: [] });
 
 		expect(await client.cache.channels?.raw(channel.id)).toMatchObject({ guild_id: guild.id, name: 'edited' });
-		expect(await client.cache.overwrites?.raw(channel.id)).toEqual([]);
+		expect((await client.cache.overwrites?.raw(channel.id)) ?? undefined).toBeUndefined();
+		expect(await client.cache.overwrites?.count(guild.id)).toBe(0);
+		expect(adapter.buckets.has('overwrite')).toBe(false);
 		expect(await client.cache.channels?.keys('@me')).toEqual([]);
 		expect(await client.cache.overwrites?.keys('@me')).toEqual([]);
 
@@ -37,7 +40,7 @@ describe('channel overwrites endpoint', () => {
 		bot.rest.intercept(Routes.editChannel, () => ({ ...raw, name: 'pending', permission_overwrites: overwrites }));
 		await client.channels.edit(channel.id, { name: 'pending', permission_overwrites: overwrites });
 		expect(await client.cache.channels?.raw(channel.id)).toMatchObject({ name: 'edited' });
-		expect(await client.cache.overwrites?.raw(channel.id)).toEqual([]);
+		expect((await client.cache.overwrites?.raw(channel.id)) ?? undefined).toBeUndefined();
 
 		await client.cache.guilds?.remove(guild.id);
 		expect(adapter.scan('channel.*')).toEqual([]);
@@ -68,7 +71,8 @@ describe('channel overwrites endpoint', () => {
 		expect(await canView()).toBe(false);
 
 		await client.events.runEvent('CHANNEL_UPDATE', client, { ...raw, permission_overwrites: [] }, 0);
-		expect(await client.cache.overwrites?.raw(channel.id)).toEqual([]);
+		expect((await client.cache.overwrites?.raw(channel.id)) ?? undefined).toBeUndefined();
+		expect(await client.cache.overwrites?.count(guild.id)).toBe(0);
 		expect(await canView()).toBe(true);
 	});
 
@@ -96,7 +100,33 @@ describe('channel overwrites endpoint', () => {
 				0,
 			);
 
-			expect(await client.cache.overwrites?.raw(channel.id)).toEqual([]);
+			expect((await client.cache.overwrites?.raw(channel.id)) ?? undefined).toBeUndefined();
+			expect(await client.cache.overwrites?.count(guild.id)).toBe(0);
+			if (client.cache.adapter instanceof MemoryAdapter) {
+				expect(client.cache.adapter.buckets.has('overwrite')).toBe(false);
+			}
+		},
+	);
+
+	test.each(['MemoryAdapter', 'LimitedMemoryAdapter'] as const)(
+		'guild snapshots do not cache empty overwrite entries for channels without overwrites (%s)',
+		async kind => {
+			const world = mockWorld();
+			const guild = world.registerGuild();
+			const emptyChannel = world.registerChannel(guild.id);
+			const role = world.registerRole(guild.id);
+			const restrictedChannel = world.registerChannel(guild.id, {
+				overwrites: [{ id: role.id, type: 'role', allow: [], deny: ['ViewChannel'] }],
+			});
+			const client = new Client();
+			const adapter = kind === 'MemoryAdapter' ? new MemoryAdapter() : new LimitedMemoryAdapter();
+			client.setServices({ cache: { adapter } });
+			await using _bot = await createMockBot({ world, client });
+
+			expect((await client.cache.overwrites?.raw(emptyChannel.id)) ?? undefined).toBeUndefined();
+			expect(await client.cache.overwrites?.raw(restrictedChannel.id)).toHaveLength(1);
+			expect(await client.cache.overwrites?.count(guild.id)).toBe(1);
+			expect(await client.cache.overwrites?.keys(guild.id)).toEqual([`overwrite.${restrictedChannel.id}`]);
 		},
 	);
 
@@ -161,4 +191,46 @@ describe('channel overwrites endpoint', () => {
 		});
 		expect(cachedRaw).not.toHaveProperty('permission_overwrites');
 	});
+
+	test.each(['MemoryAdapter', 'LimitedMemoryAdapter'] as const)(
+		'batch overwrite writes remove emptied entries and keep later non-empty updates (%s)',
+		async kind => {
+			const client = new Client();
+			const adapter = kind === 'MemoryAdapter' ? new MemoryAdapter() : new LimitedMemoryAdapter();
+			client.setServices({ cache: { adapter } });
+			const overwrite = { id: 'role-1', type: OverwriteType.Role, allow: '2', deny: '0' };
+
+			await client.cache.overwrites?.set(
+				CacheFrom.Test,
+				[
+					['ch-clear', [overwrite]],
+					['ch-restore', [overwrite]],
+				],
+				'guild-1',
+			);
+			await client.cache.overwrites?.set(
+				CacheFrom.Test,
+				[
+					['ch-clear', []],
+					['ch-restore', []],
+					['ch-restore', [overwrite]],
+					['ch-never', []],
+				],
+				'guild-1',
+			);
+
+			expect((await client.cache.overwrites?.raw('ch-clear')) ?? undefined).toBeUndefined();
+			expect((await client.cache.overwrites?.raw('ch-never')) ?? undefined).toBeUndefined();
+			expect(await client.cache.overwrites?.raw('ch-restore')).toHaveLength(1);
+			expect(await client.cache.overwrites?.count('guild-1')).toBe(1);
+
+			await client.cache.bulkSet([
+				[CacheFrom.Test, 'overwrites', [], 'ch-restore', 'guild-1'],
+				[CacheFrom.Test, 'overwrites', [], 'ch-never-2', 'guild-1'],
+			]);
+
+			expect((await client.cache.overwrites?.raw('ch-restore')) ?? undefined).toBeUndefined();
+			expect(await client.cache.overwrites?.count('guild-1')).toBe(0);
+		},
+	);
 });

@@ -12,13 +12,17 @@ on:
       - 'veslint.json'
       - 'AGENTS.md'
       - 'README.md'
+      - 'RULES.md'
       - 'biome.json'
       - 'bun.lock'
       - 'bunfig.toml'
       - 'commitlint.config.js'
+      - 'knip.json'
+      - 'lib/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
+      - 'scripts/**'
       - 'src/**'
       - 'tests/**'
       - 'tsconfig.json'
@@ -31,13 +35,17 @@ on:
       - 'veslint.json'
       - 'AGENTS.md'
       - 'README.md'
+      - 'RULES.md'
       - 'biome.json'
       - 'bun.lock'
       - 'bunfig.toml'
       - 'commitlint.config.js'
+      - 'knip.json'
+      - 'lib/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
+      - 'scripts/**'
       - 'src/**'
       - 'tests/**'
       - 'tsconfig.json'
@@ -46,6 +54,36 @@ permissions:
   contents: read
 
 jobs:
+  conventions:
+    name: Conventions & Review Rules
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: check out code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.12.1'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+        env:
+          HUSKY: 0
+
+      - name: Run convention checks
+        run: pnpm run conventions
+
+      - name: Test review rules
+        run: pnpm run test:review-rules
+
   tooling:
     name: Tooling & Test (Bun)
     runs-on: ubuntu-latest
@@ -81,6 +119,9 @@ jobs:
         run: |
           bun check --no-script --project tests/tsconfig.json
           bun check --no-script --project tests/exact-optional-tsconfig.json
+          bun check --no-script --project tests/plugin-authoring-tsconfig.json
+          bun scripts/check-dts.mjs
+          bun scripts/check-public-api.mjs
 
       - name: Publish in pkg.pr.new
         run: bunx pkg-pr-new publish
@@ -88,6 +129,61 @@ jobs:
 
       - name: Test suites
         run: bun --bun ./node_modules/vitest/vitest.mjs run --config ./tests/vitest.config.mts ./tests/
+
+      - name: Compile and run a standalone bot
+        working-directory: tests/bun-compile
+        run: |
+          bun build.mts "$RUNNER_TEMP/seyfert-bot"
+          cd "$RUNNER_TEMP"
+          SEYFERT_TEST_TOKEN=runtime ./seyfert-bot
+
+      - name: Test the installed CLI on Bun 1.4
+        run: |
+          bun pm pack --ignore-scripts --quiet --filename "$RUNNER_TEMP/seyfert.tgz"
+          cp -R tests/bun-compile "$RUNNER_TEMP/bot's café"
+          cd "$RUNNER_TEMP/bot's café"
+          bun add --ignore-scripts ../seyfert.tgz
+          bun seyfert build --compile ./index.mts --outfile ../bot-14
+          bun pm pkg set "scripts.compile=echo unexpected recursion"
+          if bun seyfert compile ./index.mts > old-bun.log 2>&1; then exit 1; fi
+          grep -q 'build --compile' old-bun.log
+          bun pm pkg delete scripts.compile
+          cd ..
+          SEYFERT_TEST_TOKEN=runtime ./bot-14
+
+      - name: Install Bun with AOT support
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - name: Compile and run the installed package with Bun's CLI
+        run: |
+          cd "$RUNNER_TEMP/bot's café"
+          bun seyfert compile --outfile ../bot
+          bun seyfert compile ./index.mts --no-aot --outfile ../bot-jit
+          bun compile ./manual.mts --outfile ../manual 2> manual.log
+          if grep -q TS100064 manual.log; then cat manual.log; exit 1; fi
+          bun pm pkg set "scripts.compile=seyfert compile"
+          bun compile ./index.mts --compile-autoload-dotenv --outfile ../bot-env
+          cd ..
+          ./manual
+          SEYFERT_TEST_TOKEN=runtime ./bot
+          SEYFERT_TEST_TOKEN=runtime ./bot-jit
+          mkdir run && cd run
+          echo 'SEYFERT_TEST_TOKEN=runtime' > .env
+          env -u SEYFERT_TEST_TOKEN ../bot-env
+          if env -u SEYFERT_TEST_TOKEN ../bot > missing.log 2>&1; then exit 1; fi
+          grep -q INVALID_TOKEN missing.log
+
+      - name: Bundle with esbuild and a symlinked Seyfert installation
+        run: |
+          cd "$RUNNER_TEMP/bot's café"
+          bun add --ignore-scripts esbuild@0.28.1
+          mv node_modules/seyfert node_modules/.seyfert-real
+          ln -s .seyfert-real node_modules/seyfert
+          bun esbuild.mjs
+          cd ..
+          SEYFERT_TEST_TOKEN=runtime node bot.cjs
 
   test:
     name: Test (node)
@@ -113,6 +209,12 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Typecheck test contracts (Node)
+        run: pnpm run test:types
+
+      - name: Verify packed consumer artifact
+        run: pnpm run test:pack
 
       - name: Test suites (Node)
         run: pnpm exec vitest run --config ./tests/vitest.config.mts ./tests/

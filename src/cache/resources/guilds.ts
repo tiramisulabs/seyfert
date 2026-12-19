@@ -166,14 +166,18 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 						channel.permission_overwrites &&
 						overwritesResource.filter(channel.permission_overwrites, channel.id, id, from)
 					) {
-						direct.writeEntry(
-							overwritesResource.namespace,
-							channel.id,
-							overwritesResource.parse(channel.permission_overwrites, channel.id, id),
-							id,
-							channel.id,
-							patch,
-						);
+						if (channel.permission_overwrites.length) {
+							direct.writeEntry(
+								overwritesResource.namespace,
+								channel.id,
+								overwritesResource.parse(channel.permission_overwrites, channel.id, id),
+								id,
+								channel.id,
+								patch,
+							);
+						} else if (direct.buckets.get(overwritesResource.namespace)?.has(channel.id)) {
+							direct.remove(`${overwritesResource.namespace}.${channel.id}`);
+						}
 					}
 				}
 			}
@@ -311,10 +315,15 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 			bulkData.push([from, 'roles', role, role.id, id]);
 		}
 
+		const emptyOverwriteIds: string[] = [];
 		for (const channel of data.channels ?? []) {
 			bulkData.push([from, 'channels', channel, channel.id, id]);
 			if (channel.permission_overwrites) {
-				bulkData.push([from, 'overwrites', channel.permission_overwrites, channel.id, id]);
+				if (channel.permission_overwrites.length) {
+					bulkData.push([from, 'overwrites', channel.permission_overwrites, channel.id, id]);
+				} else if (this.cache.overwrites?.filter(channel.permission_overwrites, channel.id, id, from)) {
+					emptyOverwriteIds.push(channel.id);
+				}
 			}
 		}
 
@@ -361,6 +370,9 @@ export class Guilds extends BaseResource<any, APIGuild | GatewayGuildCreateDispa
 
 		if (patch) await this.cache.bulkPatch(bulkData);
 		else await this.cache.bulkSet(bulkData);
+		if (emptyOverwriteIds.length) {
+			await this.cache.overwrites?.remove(emptyOverwriteIds, id);
+		}
 	}
 
 	override async set(from: CacheFrom, id: string, data: any) {

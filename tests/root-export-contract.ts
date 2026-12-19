@@ -28,6 +28,7 @@ import {
 	type GatewayMessageCreateDispatchData,
 	type GatewayPresenceClientStatus,
 	type GroupDMChannelStructure,
+	type HandlerModules,
 	type HandlerReloadResult,
 	HeadingLevel,
 	type HotReloadOptions,
@@ -52,6 +53,7 @@ import {
 	type ResolvedChannel,
 	type SerializedWorkerError,
 	type SerializedWorkerValue,
+	type SeyfertBuildPlugin,
 	SeyfertError,
 	type SeyfertErrorCode,
 	SeyfertErrorMessages,
@@ -60,6 +62,7 @@ import {
 	type ShardManagerOptions,
 	type StructPropState,
 	type StructStates,
+	seyfertBuildPlugin,
 	type TextChannelType,
 	type TextGuildChannelStructure,
 	type Timestamp,
@@ -109,6 +112,13 @@ const rootBotConfig = config.bot({
 });
 expectType<BotConfig>(rootBotConfig);
 expectType<number>(rootBotConfig.intents);
+
+expectType<SeyfertBuildPlugin>(seyfertBuildPlugin());
+declare const glob: Record<string, () => Promise<unknown>>;
+expectType<HandlerModules>(glob);
+expectType<WorkerClientOptions>({ modules: { commands: glob, components: glob, events: glob, langs: glob } });
+// @ts-expect-error Handler modules must be lazy so the loader controls evaluation order.
+expectType<HandlerModules>({ './ping.ts': Promise.resolve({}) });
 
 const rootHttpConfig = config.http({
 	token: 'token',
