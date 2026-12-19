@@ -1,6 +1,6 @@
 # Seyfert Agent Guidelines
 
-Project rules, contracts, and guardrails to follow in this repository. Read the current source, `package.json`, `tsconfig.json`, `biome.json`, and `veslint.json` for implementation details.
+Project rules, contracts, and guardrails to follow in this repository. Read the current source, `RULES.md` (canonical numbered index of enforced rules), `package.json`, `tsconfig.json`, `biome.json`, and `veslint.json` for implementation details.
 
 ## Public API & Compatibility
 
@@ -41,9 +41,9 @@ Project rules, contracts, and guardrails to follow in this repository. Read the 
 - **Shared state in Vitest**: `tests/vitest.config.mts` disables file parallelism and isolation. Always restore spies, mocks, globals, timers, and temp directories in `finally`/`afterEach`, and never rely on execution order.
 - **Test imports**: Do not normalize test import sources — `../src/...`, `../lib/...`, and `seyfert` intentionally target internal, emitted, and consumer surfaces.
 - **Verification commands & gotchas**:
-  - Read-only checks: `pnpm run check` (Biome), `pnpm run lint:types` (veslint), `pnpm run test:types`, `pnpm test`.
+  - Read-only checks: `pnpm run check` (Biome), `pnpm run lint:types` (veslint), `pnpm run conventions` (`RULES.md`, escapes, AST boundaries, knip), `pnpm run test:review-rules`, `pnpm run test:types` (build, contract tsconfigs, `skipLibCheck: false` `.d.ts` check, public API snapshot), `pnpm run test:pack`, `pnpm test`.
   - Mutating scripts: `check:write`, `check-h`, `lint`, and `format` pass `--write`. Use `./node_modules/.bin/biome check --write <file>` to format only touched files.
-  - When changing portability, workers, filesystem, Web APIs, or transport code, also verify the Bun CI path (`bun run build`, `bun check --no-script --project tests/tsconfig.json`, `bun check --no-script --project tests/exact-optional-tsconfig.json`, `bun --bun ./node_modules/vitest/vitest.mjs run --config ./tests/vitest.config.mts ./tests/`).
+  - When changing portability, workers, filesystem, Web APIs, or transport code, also verify the Bun CI path (`bun scripts/check-conventions.mjs`, `bun test scripts/review/*.test.mjs`, `bun run build`, `bun check --no-script --project tests/tsconfig.json`, `bun check --no-script --project tests/exact-optional-tsconfig.json`, `bun check --no-script --project tests/plugin-authoring-tsconfig.json`, `bun scripts/check-dts.mjs`, `bun scripts/check-public-api.mjs`, `bun --bun ./node_modules/vitest/vitest.mjs run --config ./tests/vitest.config.mts ./tests/`).
   - CI checks `.github/workflows/**` with Biome but cannot auto-fix them; format workflow edits locally.
 
 ## Git & Releases

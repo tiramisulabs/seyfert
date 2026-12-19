@@ -12,13 +12,17 @@ on:
       - 'veslint.json'
       - 'AGENTS.md'
       - 'README.md'
+      - 'RULES.md'
       - 'biome.json'
       - 'bun.lock'
       - 'bunfig.toml'
       - 'commitlint.config.js'
+      - 'knip.json'
+      - 'lib/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
+      - 'scripts/**'
       - 'src/**'
       - 'tests/**'
       - 'tsconfig.json'
@@ -31,13 +35,17 @@ on:
       - 'veslint.json'
       - 'AGENTS.md'
       - 'README.md'
+      - 'RULES.md'
       - 'biome.json'
       - 'bun.lock'
       - 'bunfig.toml'
       - 'commitlint.config.js'
+      - 'knip.json'
+      - 'lib/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
+      - 'scripts/**'
       - 'src/**'
       - 'tests/**'
       - 'tsconfig.json'
@@ -46,6 +54,36 @@ permissions:
   contents: read
 
 jobs:
+  conventions:
+    name: Conventions & Review Rules
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: check out code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.12.1'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+        env:
+          HUSKY: 0
+
+      - name: Run convention checks
+        run: pnpm run conventions
+
+      - name: Test review rules
+        run: pnpm run test:review-rules
+
   tooling:
     name: Tooling & Test (Bun)
     runs-on: ubuntu-latest
@@ -81,6 +119,9 @@ jobs:
         run: |
           bun check --no-script --project tests/tsconfig.json
           bun check --no-script --project tests/exact-optional-tsconfig.json
+          bun check --no-script --project tests/plugin-authoring-tsconfig.json
+          bun scripts/check-dts.mjs
+          bun scripts/check-public-api.mjs
 
       - name: Publish in pkg.pr.new
         run: bunx pkg-pr-new publish
@@ -168,6 +209,12 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Typecheck test contracts (Node)
+        run: pnpm run test:types
+
+      - name: Verify packed consumer artifact
+        run: pnpm run test:pack
 
       - name: Test suites (Node)
         run: pnpm exec vitest run --config ./tests/vitest.config.mts ./tests/

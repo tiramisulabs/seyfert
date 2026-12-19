@@ -1,0 +1,118 @@
+{
+	"src/builders/SelectMenu.ts": {
+		"counts": {
+			"tsExpectError": 1
+		},
+		"reason": "Pre-existing StringSelectMenu.data override mismatch with generic SelectMenu base."
+	},
+	"src/client/workerclient.ts": {
+		"counts": {
+			"lintIgnore": 1
+		},
+		"reason": "Re-throws worker request rejection payload verbatim (only-throw-error)."
+	},
+	"src/commands/applications/chat.ts": {
+		"counts": {
+			"tsExpectError": 1
+		},
+		"reason": "Pre-existing generic option resolution suppression in chat command handler."
+	},
+	"src/commands/handle.ts": {
+		"counts": {
+			"tsExpectError": 2
+		},
+		"reason": "Pre-existing dynamic command/context dispatch suppressions."
+	},
+	"src/common/it/utils.ts": {
+		"counts": {
+			"tsExpectError": 1,
+			"lintIgnore": 1
+		},
+		"reason": "Dynamic ESM import helper avoids static bundler rewrite and non-typed module fallback."
+	},
+	"src/common/shorters/interaction.ts": {
+		"counts": {
+			"tsExpectError": 2
+		},
+		"reason": "Pre-existing interaction response payload overload suppressions."
+	},
+	"src/common/shorters/members.ts": {
+		"counts": {
+			"tsExpectError": 1
+		},
+		"reason": "Pre-existing guild member patch payload suppression."
+	},
+	"src/components/handler.ts": {
+		"counts": {
+			"tsExpectError": 2
+		},
+		"reason": "Pre-existing generic component/modal handler dispatch suppressions."
+	},
+	"src/structures/Interaction.ts": {
+		"counts": {
+			"tsExpectError": 6
+		},
+		"reason": "Pre-existing interaction reply/modal payload narrowing suppressions."
+	},
+	"src/websocket/discord/basesocket.ts": {
+		"counts": {
+			"tsExpectError": 3
+		},
+		"reason": "Pre-existing Node vs Bun WebSocket event listener shape differences."
+	},
+	"src/websocket/discord/shard.ts": {
+		"counts": {
+			"tsExpectError": 1
+		},
+		"reason": "Uses native Bun WebSocket constructor when running under Bun."
+	},
+	"src/websocket/discord/socket/custom.ts": {
+		"counts": {
+			"tsExpectError": 1
+		},
+		"reason": "Accesses Node.js private zlib inflate handle."
+	},
+	"src/websocket/discord/workermanager.ts": {
+		"counts": {
+			"tsExpectError": 3,
+			"lintIgnore": 1
+		},
+		"reason": "Worker RPC method/tuple dispatch and dynamic shard ID stringification."
+	},
+	"tests/bitfield.test.mts": {
+		"counts": {
+			"tsExpectError": 3
+		},
+		"reason": "Negative compile-time assertions verifying invalid permission flags are rejected."
+	},
+	"tests/cache.test.mts": {
+		"counts": {
+			"lintIgnore": 1
+		},
+		"reason": "Preserves import order so root entrypoint initializes before BaseClient."
+	},
+	"tests/command-context-client-type.test.mts": {
+		"counts": {
+			"tsExpectError": 11
+		},
+		"reason": "Negative compile-time assertions inside embedded TypeScript fixture strings."
+	},
+	"tests/gateway-reconnect.test.mts": {
+		"counts": {
+			"moduleMock": 2
+		},
+		"reason": "Mocks node:https and BaseSocket to test reconnect backoff without real sockets."
+	},
+	"tests/workerclient-process-send.test.mts": {
+		"counts": {
+			"testModifier": 1
+		},
+		"reason": "Skips Node cluster transport test when running under Bun."
+	},
+	"tests/workermanager.test.mts": {
+		"counts": {
+			"testModifier": 1
+		},
+		"reason": "Skips Node-specific cluster worker test when running under Bun."
+	}
+}
