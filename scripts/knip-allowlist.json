@@ -1,0 +1,5 @@
+[
+	"exports src/events/utils.ts isGatewayEventName",
+	"exports src/websocket/constants/index.ts COMPRESS",
+	"unresolved tests/vitest.config.mts ./tests/setup.mts"
+]
