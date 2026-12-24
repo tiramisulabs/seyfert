@@ -349,6 +349,26 @@ describe('gateway reconnect lifecycle', () => {
 		expect(FakeBaseSocket.instances).toHaveLength(2);
 	});
 
+	test('latency keeps the last measured round trip while the next heartbeat is in flight', async () => {
+		vi.useFakeTimers();
+		const { shard, socket } = await createConnectedShard();
+		vi.mocked(Math.random).mockReturnValue(0);
+		socket.open();
+		socket.message(hello());
+		await vi.advanceTimersByTimeAsync(80);
+		expect(shard.latency).toBe(Number.POSITIVE_INFINITY);
+		socket.message(gatewayPacket(GatewayOpcodes.HeartbeatAck));
+		expect(shard.latency).toBe(80);
+
+		await vi.advanceTimersByTimeAsync(920);
+		expect(shard.heart.ack).toBe(false);
+		expect(shard.latency).toBe(80);
+
+		await vi.advanceTimersByTimeAsync(120);
+		socket.message(gatewayPacket(GatewayOpcodes.HeartbeatAck));
+		expect(shard.latency).toBe(120);
+	});
+
 	test('Opcode 7 opens a replacement immediately and resumes only after its HELLO', async () => {
 		vi.useFakeTimers();
 		const { shard, socket: first } = await createConnectedShard({ reconnectTimeout: 60_000 });

@@ -35,6 +35,8 @@ export interface ShardHeart {
 	nodeInterval?: NodeJS.Timeout;
 	lastAck?: number;
 	lastBeat?: number;
+	/** Round trip of the last acknowledged heartbeat, in milliseconds. */
+	latency?: number;
 	ack: boolean;
 }
 
@@ -112,9 +114,7 @@ export class Shard {
 	}
 
 	get latency() {
-		return this.heart.lastAck && this.heart.lastBeat
-			? this.heart.lastAck - this.heart.lastBeat
-			: Number.POSITIVE_INFINITY;
+		return this.heart.latency ?? Number.POSITIVE_INFINITY;
 	}
 
 	get isOpen() {
@@ -465,6 +465,7 @@ export class Shard {
 				{
 					this.heart.ack = true;
 					this.heart.lastAck = Date.now();
+					if (this.heart.lastBeat) this.heart.latency = this.heart.lastAck - this.heart.lastBeat;
 				}
 				break;
 			case GatewayOpcodes.Heartbeat:
